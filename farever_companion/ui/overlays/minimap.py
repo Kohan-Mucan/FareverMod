@@ -29,6 +29,9 @@ from . import minimap_render as render
 
 POLL_MS = 300     # POI rescan (heavy)
 FAST_MS = 33      # position/heading repaint (cheap) -> smooth pan + rotation
+# How far the player must walk from the spot where a tracker pan was set
+# before the map lets go and re-centres on them (world units).
+PAN_RELEASE_DIST = 0.5
 
 # States meaning an event orb (ChestOrb / TimerCollectRun) is NOT available:
 # disabled/inactive, or already done (opened/looted/completed).
@@ -49,7 +52,7 @@ class _Canvas(QtWidgets.QWidget):
         self._pan_x = self._pan_y = 0.0
         self._pan_start_x = self._pan_start_y = 0.0
         self._right_click_panned = False
-        self._last_player_pos = None
+        self._pan_anchor = None     # player pos when pan_to() set the pan
         self._tracking_pan = False  # True when pan was set by pan_to() (tracker)
         self._coord_str = ""
         self._zone_name = ""
@@ -58,6 +61,36 @@ class _Canvas(QtWidgets.QWidget):
     def set_model(self, model) -> None:
         self.model = model
         self.refresh()
+
+    def apply_shape(self) -> None:
+        """Circle = the widget itself is ROUND, not a square with a circle
+        drawn inside it.
+
+        The old Circle option only clipped the painting to an ellipse and drew
+        its border, so the panel's four corners stayed on screen and the HUD
+        read as a faded square box around a circle — the outside was never
+        removed. An elliptical widget MASK takes those corners away for real:
+        Qt paints nothing there and stops hit-testing them, so the minimap is
+        a circle over the game and a click in an old corner goes to the game.
+        Square clears the mask (and the full rectangle is the window again).
+        """
+        circle = getattr(self.s, "minimap_shape", "Square") != "Square"
+        self._shape_circle = circle
+        if not circle:
+            self.clearMask()
+            return
+        r = self.rect()
+        # -8 so the mask edge lands exactly on the painted ring (`_draw` clips
+        # at min(w, h) / 2 - 4): a matching mask leaves no transparent sliver
+        # between the map's border and where the widget ends.
+        d = max(1, min(r.width(), r.height()) - 8)
+        self.setMask(QtGui.QRegion(r.center().x() - d // 2,
+                                   r.center().y() - d // 2, d, d,
+                                   QtGui.QRegion.Ellipse))
+
+    def resizeEvent(self, e) -> None:
+        super().resizeEvent(e)
+        self.apply_shape()
 
     def _read_player(self) -> bool:
         if self.model is None:
@@ -70,21 +103,36 @@ class _Canvas(QtWidgets.QWidget):
                 self._pan_x = self._pan_y = 0.0
                 self._tracking_pan = False
                 self.update()
-            self._last_player_pos = None
+            self._pan_anchor = None
             return False
 
-        if (self._pan_x != 0.0 or self._pan_y != 0.0) and self._last_player_pos is not None:
-            dx, dy = xyz[0] - self._last_player_pos[0], xyz[1] - self._last_player_pos[1]
-            if math.hypot(dx, dy) > 0.5 and self._tracking_pan:
-                # Only TRACKER pans auto-clear on move; a user's right-drag
-                # pan sticks until right-double-click or a zone transition.
+        panned = self._pan_x != 0.0 or self._pan_y != 0.0
+        if panned and self._pan_anchor is None:
+            # A pan with no anchor yet: anchor it on the player now, so the
+            # release test measures against where they stood when the map
+            # stopped following them.
+            self._pan_anchor = (xyz[0], xyz[1])
+        if panned and self._pan_anchor is not None and (
+                self._tracking_pan
+                or bool(getattr(self.s, "minimap_snap_player", True))):
+            # "Moved" is measured from where the pan was set, never from the
+            # previous frame: at FAST_MS a walking player covers only ~0.1
+            # world units per read, so a per-frame test never reached the
+            # threshold and a pan held the map for good. Against the anchor,
+            # the first real step snaps the view back to the player.
+            #
+            # TRACKER pans (pan_to) always release - they exist to show a
+            # target once. A manual right-drag pan releases too while
+            # `minimap_snap_player` is on (the default: the radar follows
+            # you), and sticks until right-double-click or a zone change
+            # when it is off (reading a corner of the zone while walking).
+            if math.hypot(xyz[0] - self._pan_anchor[0],
+                          xyz[1] - self._pan_anchor[1]) > PAN_RELEASE_DIST:
                 self._pan_x = self._pan_y = 0.0
                 self._tracking_pan = False
+                self._pan_anchor = None
                 self.update()
 
-        # Keep _last_player_pos current so the movement check is accurate every
-        # frame (not just from when the right-click drag started).
-        self._last_player_pos = xyz
         self._px, self._py, self._pz = xyz
         self._coord_str = f"x {self._px:.0f} y {self._py:.0f} z {self._pz:.0f}"
         self._heading = self.model.player_heading() if self.model is not None else 0.0
@@ -242,8 +290,10 @@ class _Canvas(QtWidgets.QWidget):
         # 3. Gatherables
         if s.minimap_gatherables:
             for g in self.model.gatherables(player_zone=p_zone, max_dist=max_d, use_2d=True):
+                if not geo_gatherables.is_size_enabled(s, g.elem_id or ""):
+                    continue
                 if (geo_gatherables.get_type_key(g.elem_id or "") or "") in s.show_gatherable_types:
-                    self._add_poi(pois, g.x, g.y, g.z, "ore" if any(x in (g.elem_id or "").lower() for x in ("ore", "tungstene", "tin", "copper")) else "flower", g.elem_id or "?", f"gl{g.addr}")
+                    self._add_poi(pois, g.x, g.y, g.z, "ore" if geo_gatherables.is_ore(g.elem_id) else "flower", g.elem_id or "?", f"gl{g.addr}")
             for g in geo_gatherables.load_nodes():
                 # Avoid heavy zone resolution for every node; only resolve if limit_z is active
                 if p_area:
@@ -252,8 +302,10 @@ class _Canvas(QtWidgets.QWidget):
                         continue
                 if any(math.hypot(g.x - p[0], g.y - p[1]) < 2.0 for p in pois if p[3] in ("ore", "flower")):
                     continue
+                if not geo_gatherables.is_size_enabled(s, g.name):
+                    continue
                 if (geo_gatherables.get_type_key(g.name) or "") in s.show_gatherable_types:
-                    self._add_poi(pois, g.x, g.y, g.z, "ore" if any(x in g.name.lower() for x in ("ore", "tungstene", "tin", "copper")) else "flower", g.name, f"g{g.x}{g.y}", max_dist=max_d)
+                    self._add_poi(pois, g.x, g.y, g.z, "ore" if geo_gatherables.is_ore(g.name) else "flower", g.name, f"g{g.x}{g.y}", max_dist=max_d)
 
         # 4. Obelisks / Respawns / Checkpoints
         if s.minimap_obelisks:
@@ -344,16 +396,26 @@ class _Canvas(QtWidgets.QWidget):
                     # Prioritize target_activity (technical ID) for dungeons so Entity HUD can look up boss info
                     label = p.target_activity or p.name
                     if p.sub_kind == "rift":
+                        # Name the ZONE the gate stands in, not the activity
+                        # id. All three gates carry the same generic
+                        # name/activity (`POI Rift 01` / `POI_Rift_01`), so
+                        # the waypoint read "Rift POI_Rift_01" for Talitha
+                        # Falls, Tiocha and the Obral gate alike. The zone is
+                        # the gate's real identity - the same one the Entity
+                        # HUD's rift row shows.
+                        zone_label = names.zone_name(p.zone) if p.zone else ""
+                        if zone_label:
+                            label = f"Rift {zone_label}"
+                        elif label:
+                            if not label.lower().startswith("rift"):
+                                label = f"Rift {label}"
+                        else:
+                            label = "Rift"
                         # If a rift is active/warning/closing, hide non-active rift POI icons from the minimap
                         if rst and rst.state in ("WARNING", "ACTIVE", "CLOSING") and rst.in_range and rst.rift_name:
                             act_n = rst.rift_name.lower()
-                            poi_n = (p.name or p.target_activity or "").lower()
-                            if act_n not in poi_n and poi_n not in act_n:
+                            if act_n not in label.lower() and label.lower() not in act_n:
                                 continue
-                        if not label and p.zone:
-                            label = names.zone_name(p.zone)
-                        if label and not label.lower().startswith("rift"):
-                            label = f"Rift {label}"
 
                     if not label:
                         label = p.sub_kind.capitalize()
@@ -376,10 +438,9 @@ class _Canvas(QtWidgets.QWidget):
                         h_cls = (getattr(e, "hero_class", None) or udata.resolve_hero_class(e.cls, e.unit_id) or "warrior").lower()
                         self._add_poi(pois, e.x, e.y, e.z, f"hero_{h_cls}", e.unit_id or "?", f"hero{e.addr}")
             elif tk == "pos" and tid:
-                coords, _, lbl = tid.partition("|")
-                tx, ty, tz = (float(v) for v in coords.split(","))
+                tx, ty, tz, lbl, poi_id = render.tracked_pos_poi(tid)
                 if not any(abs(p[0] - tx) < 0.5 and abs(p[1] - ty) < 0.5 for p in pois):
-                    pois.append((tx, ty, tz, "pos", lbl or "Waypoint", "tracked_pos"))
+                    pois.append((tx, ty, tz, "pos", lbl or "Waypoint", poi_id))
             elif tk == "chest" and tid and any(s in tid.lower() for s in ("timercollectrun", "chestorb", "chest_orb")):
                 # ChestOrb / TimerCollectRun event orbs are not chests: only
                 # shown live via the chest_orb section while active, never as
@@ -436,6 +497,7 @@ class _Canvas(QtWidgets.QWidget):
         dx, dy = self._rel(wx, wy, scale, phi)
         self._pan_x, self._pan_y = -dx, dy
         self._tracking_pan = True
+        self._pan_anchor = (self._px, self._py)
         self.update()
 
     def paintEvent(self, _e):
@@ -526,7 +588,8 @@ class _Canvas(QtWidgets.QWidget):
             if is_wp:
                 sz += 1
 
-            pm = render.poi_pixmap(self, orig_kind, label, sz, done, tracked=tracked) if (self.s.minimap_icons or (render.USE_HERO_SVGS and orig_kind.startswith("hero_"))) else None
+            pm = render.poi_pixmap(self, orig_kind, label, sz, done, tracked=tracked,
+                                   poi_id=poi_id) if (self.s.minimap_icons or (render.USE_HERO_SVGS and orig_kind.startswith("hero_"))) else None
 
             # Base radius for ground circle/dot
             rad = (5 if edge else 6) if kind == "hero" else (3 if edge else 4)
@@ -625,6 +688,9 @@ class _Canvas(QtWidgets.QWidget):
             self._pan_start_x, self._pan_start_y = self._pan_x, self._pan_y
             self._right_click_panned = False
             self._tracking_pan = False  # User is manually dragging; clear tracker flag
+            # Where the player stands as the drag starts: the release test
+            # measures from here, so walking off snaps the view back.
+            self._pan_anchor = (self._px, self._py)
             return
         if e.button() == QtCore.Qt.LeftButton and not getattr(self.window(), "_locked", False):
             tr, poi = self._tracker, render.poi_at(self, e.position())
@@ -755,6 +821,7 @@ class _Canvas(QtWidgets.QWidget):
             if self._pan_x != 0.0 or self._pan_y != 0.0:  # back to follow
                 self._pan_x = self._pan_y = 0.0
                 self._tracking_pan = False
+                self._pan_anchor = None
                 self.update()
 
 
@@ -764,6 +831,7 @@ class MinimapOverlay(OverlayWindow):
         self._page_key = "settings:HUD's"
         self.model = model
         self.s, self._tracker, self._sync_fn, self._zoom_sync_fn = settings, None, None, None
+        self._snap_sync_fn = None
 
         zin, zout, hbtn = QtWidgets.QPushButton("+"), QtWidgets.QPushButton("−"), QtWidgets.QPushButton()
         for b, o, s, c in [(zin, "Icon", "color: #22c55e; font-size: 20px; font-weight: bold; margin-bottom: 2px;", lambda: self._zoom(0.8)), (zout, "Icon", "color: #38bdf8; font-size: 20px; font-weight: bold; margin-bottom: 2px;", lambda: self._zoom(1.25)), (hbtn, "Icon", "", self._toggle_hide_collected)]:
@@ -775,6 +843,15 @@ class MinimapOverlay(OverlayWindow):
         self._update_hide_btn()
         for w in (zout, zin, self._hide_btn): self.titlebar.extra.insertWidget(self.titlebar.extra.count() - 2, w)
 
+        # Snap-to-player (the header switch for `minimap_snap_player`, the
+        # same setting the HUD settings grid writes).
+        self._snap_btn = QtWidgets.QPushButton("◎")
+        self._snap_btn.setObjectName("Icon")
+        self._snap_btn.setFixedSize(22, 22)
+        self._snap_btn.clicked.connect(self._toggle_snap)
+        self._update_snap_btn()
+        self.titlebar.extra.insertWidget(self.titlebar.extra.count() - 2, self._snap_btn)
+
         self.canvas = _Canvas(model, settings)
         self.content.addWidget(self.canvas, 1)
         self._hint = QtWidgets.QLabel("Double click to hide/show border")
@@ -783,12 +860,37 @@ class MinimapOverlay(OverlayWindow):
         self.content.addWidget(self._hint)
 
         self.resize(settings.minimap_size, settings.minimap_size + 40)
+        self.apply_shape()
         self._fast, self._slow = QtCore.QTimer(self), QtCore.QTimer(self)
         self._fast.timeout.connect(self.canvas.refresh_fast)
         self._fast.start(FAST_MS)
         self._slow.timeout.connect(self.canvas.refresh)
         self._slow.start(POLL_MS)
         self.canvas.refresh()
+
+    # --- shape (Circle / Square) ----------------------------------------
+    def _circle_shape(self) -> bool:
+        s = getattr(self, "s", None) or getattr(self, "_settings", None)
+        return getattr(s, "minimap_shape", "Square") != "Square"
+
+    def _update_appearance(self) -> None:
+        """Circle mode also drops the panel BEHIND the map.
+
+        The canvas masks itself to a circle (see `_Canvas.apply_shape`), so any
+        frame fill and content margin left around it would still draw a square
+        box — the thing the Circle shape is asked to remove. Transparent frame,
+        no margins, so only the round map is painted.
+        """
+        super()._update_appearance()
+        if self._circle_shape():
+            self._frame.setStyleSheet("background:transparent;border:0;")
+            self.content.setContentsMargins(0, 0, 0, 0)
+
+    def apply_shape(self) -> None:
+        """Re-apply the Circle/Square choice to the LIVE window (settings
+        switch), not just at construction."""
+        self._update_appearance()
+        self.canvas.apply_shape()
 
     def set_bare(self, on: bool) -> None:
         super().set_bare(on)
@@ -818,6 +920,38 @@ class MinimapOverlay(OverlayWindow):
         self._hide_btn.setIcon(QtGui.QIcon(icons.ui_icon("eye-off" if on else "eye", self.s.hud_accent if on else theme.MUTED, 18)))
         self._hide_btn.setIconSize(QtCore.QSize(18, 18))
         self._hide_btn.setToolTip("Show collected orbs & chests" if on else "Hide collected orbs & chests")
+
+    def _toggle_snap(self):
+        self.set_snap(not getattr(self.s, "minimap_snap_player", True))
+
+    def set_snap(self, on: bool) -> None:
+        """Follow the player with the radar, or leave a pan where it is.
+
+        Turning it ON also re-centres: the switch is about the view under
+        the player, so leaving a stale pan on screen would still read as
+        "not snapping".
+        """
+        self.s.minimap_snap_player = on
+        self.s.save()
+        if on:
+            self.canvas._pan_x = self.canvas._pan_y = 0.0
+            self.canvas._tracking_pan = False
+            self.canvas._pan_anchor = None
+        self._update_snap_btn()
+        self.canvas.update()
+        if self._snap_sync_fn:
+            self._snap_sync_fn(on)
+
+    def _update_snap_btn(self) -> None:
+        on = getattr(self.s, "minimap_snap_player", True)
+        self._snap_btn.setStyleSheet(
+            f"font-size: 15px; margin-bottom: 2px; color: "
+            f"{self.s.hud_accent if on else theme.MUTED};")
+        self._snap_btn.setToolTip(
+            "Snap to player: ON — the radar re-centres when you walk "
+            "(click to keep a panned view instead)" if on else
+            "Snap to player: OFF — a panned view stays where you put it "
+            "(click to follow the player again)")
 
     def set_tracker(self, tracker) -> None:
         self._tracker = tracker

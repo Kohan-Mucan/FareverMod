@@ -47,6 +47,9 @@ class CodexGridMixin:
             nearby_info = self._codex_nearby_info() if status_filter == "NEARBY" else {}
             dungeon_tab = current_rid == "Bosses"
             collection_tab = current_rid == "Pets" or tab_label == "Collection"
+            # A query on the Collection tab searches the whole collection
+            # instead of the lit sub-view (see the regions block below).
+            collection_search = collection_tab and bool(query) and not is_global
             others_tab = current_rid == "Z0" or tab_label in ("Others", "Other")
 
             grid_row = 0
@@ -69,30 +72,51 @@ class CodexGridMixin:
                 grid_row, total_shown = self._render_dungeon_list(grid_row)
             else:
                 if collection_tab and not is_global:
-                    # Collection sub-view: pets, mounts, gliders, or all three
-                    regions_to_show = self._codex_collection_regions()
+                    # Collection sub-view: pets, mounts, gliders, or all three.
+                    # A search looks through all three: filtering the hits by the
+                    # lit sub-view made a glider search on Pets come back empty.
+                    regions_to_show = self._codex_collection_regions(
+                        all_sub=collection_search)
                 for rid, rname in regions_to_show.items():
                     items = codex.units_by_region(rid, ingame_order=True)
                     matches = self._codex_item_matches(rid, items, query, status_filter,
                                                        nearby_info, hidden_units, hidden_comps,
-                                                       dungeon_tab, collection_tab)
+                                                       dungeon_tab, collection_tab,
+                                                       collection_search)
                     if not matches:
                         continue
                     self._sort_codex_matches(matches, rid, status_filter, query, collection_tab)
                     grid_row = self._render_codex_region(rid, rname, matches, grid_row,
                                                          is_global, status_filter, current_rid,
-                                                         collection_tab)
+                                                         collection_tab, collection_search)
                     total_shown += len(matches)
 
-            self._codex_grid.setRowStretch(grid_row, 1)
-            self._update_codex_count(total_shown, is_global)
+            # No trailing stretch row: it used to hold "push the cards up",
+            # but an empty stretched row swallows every spare pixel, and when
+            # the body grew after a rebuild (clearing a search -> 291 cards)
+            # that row took the whole height while every card row stayed 0px
+            # tall — the grid then painted one overlapping row of cards and
+            # nothing else. Top alignment already keeps short views at the top
+            # (the layout is created with Qt.AlignTop).
+            self._update_codex_count(total_shown, is_global, current_rid, tab_label)
             self._update_plot_pins_button(current_rid, tab_label)
             self._update_bulk_buttons_state()
         finally:
             self._codex_grid.parentWidget().setUpdatesEnabled(True)
             if hasattr(self, "_codex_scroll") and self._codex_scroll:
-                if self._codex_scroll.widget():
-                    self._codex_scroll.widget().setMinimumHeight(0)
+                body = self._codex_scroll.widget()
+                if body:
+                    # The rebuild itself is synchronous, the relayout is not:
+                    # the body kept the previous view's height, so the fresh
+                    # cards were measured against a too-short box (their rows
+                    # collapsed to 0px and they all landed on y=0). Asking for
+                    # the new size explicitly, then pinning the body to the
+                    # content height, makes the grid lay out for real.
+                    body.setMinimumHeight(0)
+                    self._codex_grid.invalidate()
+                    self._codex_grid.activate()
+                    body.setMinimumHeight(self._codex_grid.sizeHint().height())
+                    body.updateGeometry()
                 sb = self._codex_scroll.verticalScrollBar()
                 if reset_scroll:
                     sb.setValue(0)
@@ -208,8 +232,8 @@ class CodexGridMixin:
             for b in view_btns:
                 b.blockSignals(False)
 
-        # Collection sub-tabs: Pets/Mounts/Gliders/Chests/Orbs. The checked
-        # button mirrors the active sub-view; leaving the tab resets to Pets
+        # Collection sub-tabs: All/Pets/Mounts/Gliders/Chests/Orbs. The checked
+        # button mirrors the active sub-view; leaving the tab resets to All
         # (and drops the chest/orb mode) so nothing leaks across tabs.
         is_collection_tab = current_rid == "Pets" or tab_label == "Collection"
         if hasattr(self, "_collection_sub_bar"):
@@ -221,7 +245,7 @@ class CodexGridMixin:
                     btn.setChecked(lbl.lower() == target)
                     btn.blockSignals(False)
             else:
-                self._collection_sub = "pets"
+                self._collection_sub = "all"
                 self._chest_orb_kind = None
 
         # Collection species-group sub-menu (the second sub-bar per unit
@@ -381,7 +405,8 @@ class CodexGridMixin:
 
     def _codex_item_matches(self, rid: str, items: list[dict], query: str, status_filter: str,
                             nearby_info: dict, hidden_units: set, hidden_comps: set,
-                            dungeon_tab: bool, collection_tab: bool = False) -> list[tuple]:
+                            dungeon_tab: bool, collection_tab: bool = False,
+                            collection_search: bool = False) -> list[tuple]:
         """Filter one region's items; returns (uid, item, is_active, is_pet, dist) tuples."""
         cur_rid, _tab_label = self._codex_current_region()
         matches = []
@@ -430,8 +455,9 @@ class CodexGridMixin:
             # Collection species-group filter (the secondary Pets/Mounts/
             # Gliders sub-menu): when a family key is active, keep only that
             # family's cards.
+            # (a search overrides it — it looks through every family)
             group_filter = getattr(self, "_codex_group_filter", "All")
-            if collection_tab and group_filter != "All" \
+            if collection_tab and not collection_search and group_filter != "All" \
                     and self._codex_sub_group(item, rid, rid == "Z0") != group_filter:
                 continue
 
@@ -443,7 +469,8 @@ class CodexGridMixin:
             # there either.
             if rid == "Z0":
                 if collection_tab:
-                    sub_tag = self._codex_collection_sub_tag()
+                    sub_tag = ("all" if collection_search
+                               else self._codex_collection_sub_tag())
                     if not self._codex_collection_ok(item, sub_tag):
                         continue
                 elif hasattr(self, "_others_btn_group"):
@@ -483,14 +510,19 @@ class CodexGridMixin:
 
     def _render_codex_region(self, rid: str, rname: str, matches: list, grid_row: int,
                              is_global: bool, status_filter: str, current_rid: str,
-                             collection_tab: bool = False) -> int:
+                             collection_tab: bool = False,
+                             collection_all: bool = False) -> int:
         """Render one region's cards into the grid; returns the next grid row."""
         cols = 4
         compact_mobs = self.s.codex_compact if hasattr(self.s, "codex_compact") else False
         compact_pets = self.s.codex_pets_compact if hasattr(self.s, "codex_pets_compact") else True
         is_collection_view = self._codex_is_collection_view(current_rid, rname)
 
-        if is_global:
+        # The Collection tab's All view renders two regions back to back, so it
+        # keeps the section headers there too — otherwise the pets simply run
+        # into the first mount family with nothing saying where you are.
+        if is_global or (collection_tab and (
+                collection_all or self._codex_collection_sub_tag() == "all")):
             header = C.SectionHeader(rname)
             self._codex_grid.addWidget(header, grid_row, 0, 1, cols)
             grid_row += 1
@@ -547,6 +579,11 @@ class CodexGridMixin:
             card.selected.connect(lambda uid_arg, it=item: self._on_codex_mob_selected(uid_arg, it))
 
             self._codex_grid.addWidget(card, grid_row, curr_col)
+            # A card added while the grid is being rebuilt counts as "empty"
+            # to the layout until it is shown, so the row it sits in measured
+            # 0px tall and every card landed on y=0 for a frame. Showing it as
+            # it is added keeps the first layout pass honest.
+            card.show()
             self._codex_cards.append(card)
             curr_col += 1
             if curr_col >= cols:
@@ -701,15 +738,18 @@ class CodexGridMixin:
             return is_g and not is_unreleased
         return (is_m or is_g) and not is_unreleased  # 'all'
 
-    def _codex_collection_regions(self) -> dict[str, str]:
+    def _codex_collection_regions(self, all_sub: bool = False) -> dict[str, str]:
         """{region_id: header label} rendered by the Collection tab's active
-        sub-view: Pets region for 'pets', Z0 (type-filtered) for the rest.
-        Pets is the default (there's no 'All' Collection view)."""
-        sub = self._codex_collection_sub_tag()
+        sub-view: Pets region for 'pets', Z0 (type-filtered) for the rest, and
+        both for 'all' — the default view. `all_sub` forces the all view for a
+        search, which looks through every sub-view."""
+        sub = "all" if all_sub else self._codex_collection_sub_tag()
         if sub == "mounts":
             return {"Z0": "Mounts"}
         if sub == "gliders":
             return {"Z0": "Gliders"}
+        if sub == "all":
+            return {"Pets": "Pets", "Z0": "Collection"}
         return {"Pets": "Pets"}  # 'pets' (and the safe default)
 
     def _codex_type_header(self, rid: str, ttype: str | None) -> str:
@@ -890,12 +930,18 @@ class CodexGridMixin:
             self._collection_sub = mode
         self._refresh_codex_grid(reset_scroll=True)
 
-    def _update_codex_count(self, total_shown: int, is_global: bool) -> None:
+    def _update_codex_count(self, total_shown: int, is_global: bool,
+                            current_rid: str = "", tab_label: str = "") -> None:
         if hasattr(self, "_codex_count"):
             # Same label in both Dungeon views: the list keeps 'ZONE TOTAL'
-            # instead of swapping to a separate 'DUNGEON LIST' count.
+            # instead of swapping to a separate 'DUNGEON LIST' count. The
+            # Collection tab isn't a zone — its sub-views span the Pets region
+            # and Z0 at once — so it reads 'TOTAL'. When the query spans every
+            # region the count is the hit set, not a zone's own total.
             if is_global:
                 lbl_text = f"SEARCH MATCHES: {total_shown}"
+            elif current_rid == "Pets" or tab_label == "Collection":
+                lbl_text = f"TOTAL: {total_shown}"
             else:
                 lbl_text = f"ZONE TOTAL: {total_shown}"
             self._codex_count.setText(lbl_text)

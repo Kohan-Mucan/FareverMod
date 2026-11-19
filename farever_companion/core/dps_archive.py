@@ -43,7 +43,9 @@ INDEX_NAME = "index.json"
 #: Bumped to 5 for the same reason: the summary gained the recorded party and
 #: the client build (`dps_records._party_and_build`), which only reach a row
 #: that is described again.
-PAYLOAD_VERSION = 5
+#: Bumped to 6 for the summary's `kinds` (the Fights list's Test Dummy filter),
+#: which likewise only reaches a row that is described again.
+PAYLOAD_VERSION = 6
 _ME_SUFFIXES = (" (you)", " (You)")
 
 
@@ -357,5 +359,10 @@ def refresh_index(base: Path) -> list[dict]:
         if d:
             rows.append(d)
     rows.sort(key=lambda r: r.get("mtime") or 0.0, reverse=True)
-    write_index(base, rows)
+    # Only a real difference touches the disk. `persist()` runs refresh_index
+    # after every archived fight, and most of those runs rebuild exactly the
+    # rows that are already on disk (same files, same mtime/size) - writing
+    # the file anyway was a temp+replace per fight for nothing.
+    if rows != (read_index(base) or []):
+        write_index(base, rows)
     return rows

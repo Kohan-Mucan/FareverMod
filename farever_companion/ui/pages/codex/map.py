@@ -82,7 +82,14 @@ class CodexZoneMapCanvas(QtWidgets.QWidget):
         is_rift = bool(item.get("is_rift"))
         is_dung = bool(item.get("is_dungeon") and not is_rift and not is_vendor and not is_chest)
 
-        if is_chest:
+        # A chest drop that also names its droppers (WorldChest 66 rolls the
+        # Swarowl table the mobs themselves roll) keeps the gold chest pin for
+        # its own coord only; the mob spawn pins read as ordinary spawns.
+        chest_only = is_chest and not (
+            item.get("drops_from") or item.get("mob_id")
+            or item.get("drop_mob") or item.get("mob_name"))
+
+        if chest_only:
             m_col = QtGui.QColor(theme.GOLD)
         elif is_vendor:
             m_col = QtGui.QColor(theme.ACCENT)
@@ -103,16 +110,24 @@ class CodexZoneMapCanvas(QtWidgets.QWidget):
             # its pin on the map — everything else stays anonymous to avoid
             # painting the same spawn-mob name dozens of times.
             pin_name = c.get("name") or name or ""
+            # A coord can override the card's dungeon flag: a unit that both
+            # spawns in the open world and sits in an instance resolves to its
+            # world spawns PLUS one entrance coord flagged `is_dungeon`, so
+            # only the gate pin wears the dungeon sprite.
+            pin_dung = bool(c.get("is_dungeon", is_dung))
+            # The resolver tags a chest coord so a mixed card can plot one
+            # chest next to the mob spawns that drop the same item.
+            pin_chest = bool(c.get("is_chest", chest_only))
             self.pins.append({
                 "x": c.get("x", 0),
                 "y": c.get("y", 0),
-                "color": m_col,
+                "color": QtGui.QColor(theme.GOLD) if pin_chest else m_col,
                 "name": pin_name,
                 "show_label": bool(c.get("name")),
-                "is_dungeon": is_dung,
+                "is_dungeon": pin_dung,
                 "is_rift": is_rift,
                 "is_vendor": is_vendor,
-                "is_chest": is_chest
+                "is_chest": pin_chest
             })
         self.update()
 

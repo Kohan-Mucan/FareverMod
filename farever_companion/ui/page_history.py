@@ -21,6 +21,12 @@ class PageHistory:
             self._back.append(current)
         self._forward.clear()
 
+    def peek(self) -> str | None:
+        """The entry BACK would restore, without consuming it — a page's own
+        back handler asks first whether the next step is still inside the
+        page (a sub-tab hop) before it lets the button leave."""
+        return self._back[-1] if self._back else None
+
     def back(self, current: str | None) -> None:
         """Restore previous page."""
         if self._back:

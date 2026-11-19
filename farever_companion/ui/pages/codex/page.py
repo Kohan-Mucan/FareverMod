@@ -32,8 +32,8 @@ class CodexPageBase:
         self._dungeon_list_mode = True  # Dungeons tab defaults to the list view
         self._soulstones_mode = False  # Dungeons-tab Soulstones list view
         self._chest_orb_kind: str | None = None  # 'chests' / 'orbs' remaining-list view
-        self._collection_sub = "pets"  # Collection-tab sub-view (pets/mounts/gliders/chests/orbs)
-        self._dungeon_zone = "All"  # Dungeons-tab zone filter (All / Z1 / Z2 / Z3)
+        self._collection_sub = "all"  # Collection-tab sub-view (all/pets/mounts/gliders/chests/orbs)
+        self._dungeon_zone = "All"  # Dungeons-tab zone filter (All / Z1..Z4)
         self._zone_pins_active = False  # zone-filter pins currently on the map
         self._codex_group_filter = "All"  # Collection species-family filter (All or one family)
         self._codex_group_sub_tag = None  # sub-view the group bar was last built for
@@ -273,8 +273,9 @@ class CodexPageBase:
         """Pets/Mounts/Gliders/Chests/Orbs sub-view toggles for the
         Collection tab — pets (and mounts/gliders) render as card grids, the
         Chests/Orbs toggles swap to the profile-driven remaining lists (which
-        use the dungeon zone block instead of the source keys). Pets is the
-        default view."""
+        use the dungeon zone block instead of the source keys). All is the
+        default view (Pets + Mounts + Gliders), so the Collection tab opens on
+        everything a player can collect, not just pets."""
         self._collection_sub_bar = QtWidgets.QFrame()
         self._collection_sub_bar.setStyleSheet("QFrame { background: transparent; border: 0; }")
         sub_lay = QtWidgets.QHBoxLayout(self._collection_sub_bar)
@@ -284,14 +285,14 @@ class CodexPageBase:
         self._collection_btn_group = QtWidgets.QButtonGroup(self)
         self._collection_btn_group.setExclusive(True)
         self._collection_sub_btns = {}
-        for label in ("Pets", "Mounts", "Gliders", "Chests", "Orbs"):
+        for label in ("All", "Pets", "Mounts", "Gliders", "Chests", "Orbs"):
             btn = QtWidgets.QPushButton(label)
             btn.setCheckable(True)
             btn.setFixedHeight(24)
             btn.setCursor(QtCore.Qt.PointingHandCursor)
             btn.setStyleSheet(_CODEX_TOGGLE_QSS)
-            if label == "Pets":
-                btn.setChecked(True)  # default to Pets on the Collection tab
+            if label == "All":
+                btn.setChecked(True)  # default to All on the Collection tab
             self._collection_btn_group.addButton(btn)
             self._collection_sub_btns[label] = btn
             sub_lay.addWidget(btn)
@@ -511,7 +512,11 @@ class CodexPageBase:
         self._zone_btns.setExclusive(True)
         self._zone_widgets = {}
         zone_names = codex.region_names()
-        for tag, row, col in (("All", 0, 1), ("Z1", 0, 2), ("Z2", 1, 1), ("Z3", 1, 2)):
+        # One key per open-world zone the sheet defines ('All' first), so a new
+        # realm (Z4 Obral Summit) filters its dungeons like the older zones
+        # instead of having no key at all.
+        for i, tag in enumerate(["All", *codex.zone_region_ids()]):
+            row, col = i // 2, 1 + i % 2
             full = zone_names.get(tag, tag) if tag != "All" else ""
             label = "All" if tag == "All" else (full.split()[0] if full else tag)
             btn = QtWidgets.QPushButton(label)
@@ -580,7 +585,9 @@ class CodexPageBase:
         """Clear the plotted map pins when switching tabs (they belong to the
         previous tab's context) — the live tracker (overlay compass / HUD
         waypoint) persists. Switch to 'All' status automatically when entering
-        the Dungeons tab."""
+        the Dungeons tab, and to 'Visible' when entering Collection (both
+        lists open on what the tab is about: every dungeon, but only the
+        companions the user has not hidden)."""
         self._clear_codex_map_selection()
         self._zone_pins_active = False
         tab_label = self._codex_tabs.currentText().strip() if hasattr(self, "_codex_tabs") else ""
@@ -588,19 +595,36 @@ class CodexPageBase:
         if record_history and old_tab and tab_label and old_tab != tab_label and hasattr(self, "_nav_history") and not getattr(self._nav_history, "_restoring", False):
             self._nav_history.record(f"codex:{old_tab}", f"codex:{tab_label}")
         self._codex_active_tab = tab_label
-        if tab_label == "Dungeons":
-            if hasattr(self, "_status_widgets"):
-                self._status_widgets["All"].setChecked(True)
+        # each tab opens on its own status: Dungeons on All (a dungeon the
+        # user hid is still a dungeon to look up), Collection on Visible
+        # (its list is the roster, so hidden companions stay out of the way
+        # until the user asks for them)
+        default_status = {"Dungeons": "All", "Collection": "Visible"}.get(
+            tab_label)
+        if default_status:
+            btn = getattr(self, "_status_widgets", {}).get(default_status)
+            if btn is not None:
+                btn.setChecked(True)
         self._refresh_codex_grid(reset_scroll=True)
 
     def _on_search_changed(self, text: str) -> None:
-        """Type-to-search automatically switches to ALL status to show hidden matches with 150ms debounce."""
+        """Type-to-search automatically switches to ALL status to show hidden
+        matches, with a 150ms debounce while typing. Clearing the box rebuilds
+        right away (see below) so the old hit set never lingers."""
         if not hasattr(self, "_search_timer"):
             self._search_timer = QtCore.QTimer(self)
             self._search_timer.setSingleShot(True)
             self._search_timer.timeout.connect(lambda: self._refresh_codex_grid(reset_scroll=True))
 
-        if text.strip() and hasattr(self, "_status_btns"):
+        if not text.strip():
+            # Clearing is a "show everything again" action, so it rebuilds right
+            # away instead of waiting out the debounce (the old hit set used to
+            # stay on screen for those 150ms).
+            self._search_timer.stop()
+            self._refresh_codex_grid(reset_scroll=True)
+            return
+
+        if hasattr(self, "_status_btns"):
             checked = self._status_btns.checkedButton()
             if checked and (checked.property("statusKey") or checked.text()).lower() != "all":
                 for btn in self._status_btns.buttons():

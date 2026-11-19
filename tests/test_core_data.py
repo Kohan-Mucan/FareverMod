@@ -18,6 +18,7 @@ from __future__ import annotations
 
 
 # --- shared imports ---
+import math
 import struct
 import pytest
 from tests import fakemem
@@ -1197,6 +1198,51 @@ def test_group_member_zones_survives_a_raising_zone_resolver(monkeypatch):
     monkeypatch.setattr("farever_companion.geo.zones.resolve_zone", _boom)
     m = _Model__group_member_zones(_roster(GroupMember(hero=0x10, name="Ann", xyz=(1.0, 1.0, 1.0))))
     assert m.group_member_zones() == {}
+def _rift_pois_for_names(monkeypatch):
+    from farever_companion.geo.pois import POI
+    rows = [
+        POI(id="POI_Rift_Entrance_1", kind="poi", sub_kind="rift",
+            x=1550.3, y=999.6, z=211.5, name="POI Rift 01",
+            zone="Z2_Krisomal_North", target_activity="POI_Rift_01"),
+        POI(id="POI_Rift_Entrance_3", kind="poi", sub_kind="rift",
+            x=-1133.6, y=451.1, z=177.8, name="POI Rift 01",
+            zone="Z1_Enripit_Falls", target_activity="POI_Rift_01"),
+    ]
+    monkeypatch.setattr("farever_companion.core.rift_tracker._get_rift_pois",
+                        lambda: rows)
+
+
+def test_live_entrance_poi_names_its_zone_not_the_poi_id(monkeypatch):
+    """The world-event slot names the entrance POI (`POI_Rift_Entrance_3`), not
+    the zone; humanizing that id put "Rift . POI Rift Entrance 3 Starting In"
+    in the HUD while the rift page read "Talitha Falls" from the chat zone.
+    """
+    _rift_pois_for_names(monkeypatch)
+    monkeypatch.setattr("farever_companion.core.rift_tracker.predict_rift_zone_id",
+                        lambda ts: pytest.fail("a live entrance is not predicted"))
+    from farever_companion.core.rift_tracker import RiftTracker
+    subzone = RiftTracker(None)._resolve_rift_info("POI_Rift_Entrance_3")[0]
+    assert subzone == "Talitha Falls"
+
+
+def test_live_entrance_poi_with_the_zone_appended_resolves_the_zone(monkeypatch):
+    """Some builds append the zone as `POI_Rift_Entrance_1@Z2_Krisomal_North`."""
+    _rift_pois_for_names(monkeypatch)
+    from farever_companion.core.rift_tracker import RiftTracker
+    subzone = RiftTracker(None)._resolve_rift_info(
+        "POI_Rift_Entrance_1@Z2_Krisomal_North")[0]
+    assert subzone and "POI" not in subzone.upper()
+
+
+def test_split_rift_zone_separates_the_entrance_id():
+    from farever_companion.core.rift_tracker import split_rift_zone
+    assert split_rift_zone("POI_Rift_Entrance_3") == ("POI_Rift_Entrance_3", "")
+    assert split_rift_zone("POI_Rift_Entrance_1@Z2_Krisomal_North") == (
+        "POI_Rift_Entrance_1", "Z2_Krisomal_North")
+    assert split_rift_zone("Z1_Enripit_Falls") == ("", "Z1_Enripit_Falls")
+    assert split_rift_zone(None) == ("", "")
+
+
 if __name__ == "__main__":       # pragma: no cover
     pytest.main([__file__])
 
@@ -1274,3 +1320,421 @@ def test_a_decoded_group_resets_the_backoff_and_never_sweeps():
     assert [s.group for s in out] == [0x4000]
     assert r._remap_wait == REMAP_EMPTY_S   # reset
     assert len(remaps) == 3                 # …and no sweep for a hit
+
+def test_hourly_prediction_counts_every_rift_gate_in_entrance_id_order():
+    """All three gates count, and the LCG indexes them by entrance id.
+
+    The report behind this ("the last two rifts were the new zone") fixes only
+    half the order. Two rifts in a row can only share a zone where two
+    NEIGHBOURING hours land on the same LCG residue, and 2026-12-04
+    08:00/09:00/10:00 UTC all give residue 1 - so the Z4 gate is at index 1.
+    Of the six orders exactly two satisfy that: (E1, E2, E3) and its mirror
+    (E3, E2, E1); the middle slot is pinned by the report, the outer pair is
+    not. The tie-break is the pre-Obral behaviour: with the two known gates the
+    app predicted in `poi_locs` order (E1 Tiocha, then E3 Talitha) and was not
+    reported wrong, which keeps E1 first. If a rift lands somewhere this
+    predicts wrong, `_RIFT_GATE_IDS` in `core/rift_tracker.py` is the one thing
+    to change (a Tiocha/Talitha miss means swapping the two outer ids only).
+    """
+    from farever_companion.core import rift_tracker as rt
+    gates = rt._rift_gates()
+    assert [g.id for g in gates] == ["POI_Rift_Entrance_1",
+                                     "POI_Rift_Entrance_2",
+                                     "POI_Rift_Entrance_3"]
+    assert [g.zone for g in gates] == ["Z2_Krisomal_North",
+                                       "Z4_Almaz_LowMountain",
+                                       "Z1_Enripit_Falls"]
+    for ts in (1796371200.0, 1796374800.0, 1796378400.0):
+        assert rt.predict_rift_zone_id(ts) == "Z4_Almaz_LowMountain", ts
+
+    # And each gate is NAMED by its own zone: the sheet gives all of them the
+    # same activity name (`POI Rift 01` / `POI_Rift_01`), so every gate's marker
+    # read the identical "Rift POI_Rift_01" and nothing said which gate it was.
+    labels = [p.name for p in rt._get_rift_pois()]
+    assert len(set(labels)) == len(labels), labels
+    assert not any("_01" in (n or "") for n in labels), labels
+
+
+def test_minimap_hover_names_dungeons_and_mobs():
+    """A hovered entrance or mob pin spells the game's name, never an id.
+
+    The pin LABEL stays technical on purpose - a unit id is the sprite name
+    `poi_pixmap` outlines out of 'Units', and a dungeon's activity id is the
+    Entity HUD's boss key - so the readable name is resolved at hover time.
+    Rift gates already carry their `Rift <Zone>` label and keep it.
+    """
+    from farever_companion.data import names
+    from farever_companion.geo import pois
+    from farever_companion.ui.overlays.minimap_render import poi_tooltip_label
+
+    all_pois = list(pois.load_pois())
+
+    # Rift gates: the label the pin builds from the zone comes back unchanged.
+    gates = [p for p in all_pois if p.sub_kind == "rift"]
+    assert len(gates) == 3
+    for p in gates:
+        label = f"Rift {names.zone_name(p.zone)}"
+        assert poi_tooltip_label("rift", label, p.id) == label
+
+    rails = next(p for p in all_pois
+                 if (p.target_activity or "") == "Z4_POI_Dungeon_RailsCrystal")
+    assert poi_tooltip_label("dungeon", rails.target_activity, rails.id) \
+        == "Crystalline Galleries"
+
+    # Every dungeon entrance that has a row shows its TITLE: no raw activity
+    # ids (`Z4_POI_Dungeon_...`) and no sheet names ('Z4 POI Dungeon ...').
+    for p in all_pois:
+        if p.sub_kind != "dungeon":
+            continue
+        shown = poi_tooltip_label("dungeon", p.target_activity or p.name, p.id)
+        assert shown and "POI_" not in shown, (p.id, shown)
+        assert shown != p.target_activity, (p.id, shown)
+
+    # Mobs: the sheet's name when it has one, else the id in words.
+    assert poi_tooltip_label("enemy", "Bear_Z4W", "e1") == "Brown Bear"
+    assert poi_tooltip_label("companion", "DemonDog_Beige", "c1") \
+        == names.unit_name("DemonDog_Beige")
+    assert poi_tooltip_label("enemy", "Nope_Unknown", "e2") == "Nope Unknown"
+    # Unknown kinds and plain labels are untouched.
+    assert poi_tooltip_label("chest", "World Chest 3", "x") == "World Chest 3"
+def test_every_overworld_gatherable_node_is_filterable():
+    """Nothing the node table ships may be invisible to the type filter.
+
+    A base name with no `_GATHER_TYPE_KEYS` entry has no type key, and every
+    surface skips a node whose key is missing from `show_gatherable_types` - so
+    the Z4 (Obral Summit) additions (Iron, Chrome and Frostite ore; Everweiss,
+    Arnica, Tulipear, Peppermint and Birdock plants) sat in the data and could
+    never be drawn or ticked. The picker and the saved default must cover the
+    same keys, and ore-vs-plant comes from the type, not from the spelling.
+    """
+    from farever_companion.config import ALL_GATHER_TYPES
+    from farever_companion.geo import gatherables as geo
+    from farever_companion.ui.pages.settings._shared import _GATHER_GROUPS
+
+    unfilterable = sorted({geo.get_base_name(n.name) for n in geo.load_nodes()
+                           if geo.get_type_key(n.name) is None})
+    assert unfilterable == [], unfilterable
+
+    # The picker lists exactly the canonical keys, each with its own label.
+    assert [k for _grp, keys in _GATHER_GROUPS for k in keys] \
+        == list(ALL_GATHER_TYPES)
+    labels = [geo.get_display_name(k) for k in ALL_GATHER_TYPES]
+    assert all(lbl[:1].isupper() for lbl in labels), labels
+    assert len(set(labels)) == len(labels), labels
+
+    # The Z4 types are registered, and named the way the picker shows them.
+    assert geo.get_type_key("Iron_Small") == "ironore"       # same ore…
+    assert geo.get_type_key("IronOre_Small") == "ironore"    # …two bases
+    assert geo.get_display_name("ironore") == "IronOre"
+    assert [geo.get_display_name(geo.get_type_key(n)) for n in
+            ("Chrome_Rare", "Frostite_Rare", "Everweiss_Small",
+             "Arnica_Large", "Tulipear_Small", "Peppermint_Rare_Small",
+             "Birdock_Rare_Small")] == ["Chrome", "Frostite", "Everweiss",
+                                        "Arnica", "Tulipear", "Peppermint",
+                                        "Birdock"]
+
+    # Ore vs plant: from the key. `Chrome`/`Frostite`/`Iron` spell no "ore".
+    assert geo.is_ore("Chrome_Rare") and geo.is_ore("Frostite_Rare")
+    assert geo.is_ore("Iron_Large") and geo.is_ore("CopperOre_Small")
+    assert not geo.is_ore("Everweiss_Small")
+    assert not geo.is_ore("Tulipear_Large")
+    # A label no table knows still reads as ore when its name says so.
+    assert geo.is_ore("MysteryOre_Large") and not geo.is_ore("MysteryWeed")
+def test_gatherable_size_filter_reads_the_node_name_tier():
+    """Small / Medium / Large comes from the node's own name, per group.
+
+    The size rows under the picker's type rows have to cover every node the
+    placement table ships: `_Small` and `_Large` (plus the older `_Big`) are
+    tiers, and a name with neither (Tungstene, Chrome_Rare) is the game's
+    plain node, offered as Medium. Flowers and ore keep separate size sets,
+    and a settings object without the dict (an older settings.json, or a test
+    double) reads as "every size on" so no node vanishes.
+    """
+    from farever_companion.config import ALL_GATHER_SIZES, Settings
+    from farever_companion.geo import gatherables as geo
+
+    assert geo.get_size_key("CopperOre_Small_Generic") == "small"
+    assert geo.get_size_key("TinOre_Large_1") == "large"
+    assert geo.get_size_key("Iron_Big") == "large"
+    assert geo.get_size_key("Tungstene_4") == "medium"
+    assert geo.get_size_key("Chrome_Rare") == "medium"
+    assert geo.get_size_key("Birdock_Rare_Small") == "small"
+
+    s = Settings()
+    assert s.show_gatherable_sizes == {"flowers": list(ALL_GATHER_SIZES),
+                                       "ore": list(ALL_GATHER_SIZES)}
+    s.show_gatherable_sizes["ore"] = ["large"]
+    assert geo.is_size_enabled(s, "CopperOre_Large_Generic")
+    assert not geo.is_size_enabled(s, "CopperOre_Small_Generic")
+    # ...and the flower row is unchanged by an ore-only choice.
+    assert geo.is_size_enabled(s, "Lavendula_Small")
+
+    class _NoSizes:
+        pass
+
+    assert geo.is_size_enabled(_NoSizes(), "Lavendula_Small")
+
+
+class _LiveNode:
+    """One live scene gatherable: what `LiveModel.gatherables()` yields."""
+
+    def __init__(self, x, y, z, elem_id, addr, hp=60.0):
+        self.x, self.y, self.z = x, y, z
+        self.elem_id = elem_id
+        self.addr = addr
+        self.harvest_hp = hp      # Gatherable.hitPoints: 0 = picked
+
+    def dist2d(self, x, y):
+        return math.hypot(self.x - x, self.y - y)
+
+
+class _GatherModel(_Model):
+    """`_Model` at a chosen spot, with a settable live gatherable list."""
+
+    def __init__(self, xyz=(0.0, 0.0, 0.0), live=()):
+        self._xyz = xyz
+        self.live = list(live)
+
+    def player_xyz(self):
+        return self._xyz
+
+    def gatherables(self, player_zone=None, max_dist=0.0, use_2d=False):
+        from farever_companion.core.scene import is_picked
+        return [g for g in self.live if not is_picked(g)
+                and (not max_dist
+                     or g.dist2d(self._xyz[0], self._xyz[1]) <= max_dist)]
+
+
+def test_gather_assist_skips_a_size_tier_that_is_switched_off():
+    """The size rows reach the needle too: an unticked tier is not walked.
+
+    Same rule as the type rows - a node the Layers picker hides must not be
+    the one Gather Assist keeps pointing at.
+    """
+    from farever_companion.ui.tracker import GATHER_NEXT, TrackController
+
+    s = _Settings()
+    s.show_gatherable_types = ["copperore"]
+    s.show_gatherable_sizes = {"flowers": ["small", "medium", "large"],
+                               "ore": ["large"]}
+    s.gather_assist = False
+    model = _GatherModel(live=[
+        _LiveNode(2.0, 0.0, 0.0, "CopperOre_Small_Generic", 0x9101),
+        _LiveNode(40.0, 0.0, 0.0, "CopperOre_Large_Generic", 0x9102)])
+    tr = TrackController(s)
+    tr.set_model(model)
+    try:
+        tr.track("gather", GATHER_NEXT)
+        tgt = tr._target()
+        assert tgt[:3] == (40.0, 0.0, 0.0), tgt
+        assert tgt[3] == "CopperOre", tgt
+    finally:
+        tr.shutdown()
+
+
+def test_gather_assist_walks_the_ticked_types_and_drops_a_picked_node():
+    """Gather Assist targets the nearest node of a TICKED type, then the next.
+
+    The loop is a target (`GATHER_NEXT`), so nothing has to clear it: the node
+    you harvest leaves live memory, and the very next resolve picks the next
+    one. Types that are not ticked are never walked, even when nearer.
+    """
+    from farever_companion.ui.tracker import GATHER_NEXT, TrackController
+
+    s = _Settings()
+    s.show_gatherable_types = ["chrome"]
+    s.gather_assist = False
+    model = _GatherModel(live=[_LiveNode(5.0, 0.0, 0.0, "Chrome_Rare", 0x9001),
+                               _LiveNode(1.0, 0.0, 0.0, "Everweiss_Small", 0x9002)])
+    tr = TrackController(s)
+    tr.set_model(model)
+    try:
+        tr.track("gather", GATHER_NEXT)
+        assert (s.track_kind, s.track_id) == ("gather", GATHER_NEXT)
+        assert s.gather_assist is True        # the switch follows the target
+        tgt = tr._target()
+        assert tgt[:3] == (5.0, 0.0, 0.0), tgt   # Everweiss is nearer, unticked
+        assert tgt[3] == "Chrome"
+        assert tr.is_tracked("gather", "Chrome")         # the row it is heading to
+        assert not tr.is_tracked("gather", "Everweiss")
+
+        # Picked: it leaves the scene scan, and the loop turns to the next node.
+        model.live = [_LiveNode(60.0, 0.0, 0.0, "Chrome_Rare", 0x9004)]
+        nxt = tr._target()
+        assert nxt[:3] == (60.0, 0.0, 0.0), nxt
+        assert nxt[3] == "Chrome", nxt        # still only the ticked type
+
+        # Nothing of a ticked type in the scene: the table gives a direction.
+        model.live = []
+        far = tr._target()
+        assert far[0] != "searching" and far[3] == "Chrome", far
+    finally:
+        tr.shutdown()
+
+
+def test_gather_assist_trusts_the_scene_scan_over_the_node_table():
+    """A table entry the scene does not hold is gone - at ANY distance.
+
+    The scan is the one `scene.elements` walk the red orbs and chest orbs use,
+    so there is no distance at which the placement table may overrule it: a
+    Chrome spot 8 m away that the scene does not have is a picked node, and the
+    next LIVE Chrome node (60 m away) is the target instead.
+    """
+    from farever_companion.geo import gatherables as geo
+    from farever_companion.ui.tracker import GATHER_NEXT, TrackController
+
+    node = next(n for n in geo.load_nodes()
+                if geo.get_type_key(n.name) == geo.get_type_key("Chrome_Rare"))
+    s = _Settings()
+    s.show_gatherable_types = ["chrome"]
+    s.gather_assist = False
+    model = _GatherModel(xyz=(node.x + 8.0, node.y, node.z),
+                         live=[_LiveNode(60.0, 0.0, 0.0, "Chrome_Rare", 0x9005)])
+    tr = TrackController(s)
+    tr.set_model(model)
+    try:
+        tr.track("gather", GATHER_NEXT)
+        tgt = tr._target()
+        assert tgt[:3] == (60.0, 0.0, 0.0), tgt
+        # The 8 m table entry is not offered even though it is nearer.
+        assert math.hypot(tgt[0] - node.x, tgt[1] - node.y) > 8.0, tgt
+    finally:
+        tr.shutdown()
+
+
+def test_gather_assist_falls_back_to_the_table_when_the_scene_is_empty():
+    """No ticked type in the loaded scene: point at the nearest placement.
+
+    That is the loading-screen / other-zone case - the needle still has a
+    direction instead of saying "searching" over a zone it cannot see into.
+    """
+    from farever_companion.geo import gatherables as geo
+    from farever_companion.ui.tracker import GATHER_NEXT, TrackController
+
+    s = _Settings()
+    s.show_gatherable_types = ["chrome"]
+    s.gather_assist = False
+    tr = TrackController(s)
+    tr.set_model(_GatherModel(live=[]))
+    try:
+        tr.track("gather", GATHER_NEXT)
+        tgt = tr._target()
+        assert tgt[0] != "searching", tgt
+        assert tgt[3] == "Chrome", tgt
+        assert any(math.hypot(n.x - tgt[0], n.y - tgt[1]) < 0.01
+                   for n in geo.load_nodes()
+                   if geo.get_type_key(n.name) == "chrome"), tgt
+    finally:
+        tr.shutdown()
+
+
+def test_clearing_turns_the_gather_assist_switch_off():
+    """The switch is the target, so dropping the target drops the switch."""
+    from farever_companion.ui.tracker import GATHER_NEXT, TrackController
+
+    s = _Settings()
+    s.gather_assist = False
+    tr = TrackController(s)
+    try:
+        tr.track("gather", GATHER_NEXT)
+        assert s.gather_assist is True
+        tr.clear()
+        assert s.gather_assist is False
+        assert (s.track_kind, s.track_id) == ("", "")
+        # ... and any other target means the same thing.
+        tr.track("gather", GATHER_NEXT)
+        tr.track("pos", "1.0,2.0,3.0|Someone|NPC_1")
+        assert s.gather_assist is False
+    finally:
+        tr.shutdown()
+def test_gather_assist_never_points_at_a_picked_node_in_the_players_area():
+    """The ghost bug: a table node in YOUR area that the scan does not have.
+
+    Everyone standing in the player's own area is in the scan, so a table entry
+    there that is missing was picked. It must not be offered at any distance -
+    the needle says "searching" instead of parking on the emptied spot (the
+    live report: "still pointing to the old collected one that is gone").
+    """
+    from farever_companion.geo import gatherables as geo
+    from farever_companion.ui.tracker import GATHER_NEXT, TrackController
+
+    spot = next(n for n in geo.load_nodes()
+                if geo.get_type_key(n.name) == "chrome")
+    s = _Settings()
+    s.show_gatherable_types = ["chrome"]
+    s.gather_assist = False
+    model = _GatherModel(xyz=(spot.x + 8.0, spot.y, spot.z), live=[])
+    tr = TrackController(s)
+    tr.set_model(model)
+    try:
+        tr.track("gather", GATHER_NEXT)
+        tgt = tr._target()
+        # Every other Chrome node is in this same area, so none may be offered.
+        assert tgt == ("searching", "Gatherable"), tgt
+    finally:
+        tr.shutdown()
+
+
+def test_a_clicked_gather_type_resolves_from_the_scan_not_the_table():
+    """A row click pins one TYPE, and it too resolves from the live scan.
+
+    The old per-type path merged the placement table and only skipped entries
+    within 25 m, which is how a picked node stayed the target. Now the entry
+    that is not live is simply not a candidate.
+    """
+    from farever_companion.geo import gatherables as geo
+    from farever_companion.ui.tracker import TrackController
+
+    spot = next(n for n in geo.load_nodes()
+                if geo.get_type_key(n.name) == "everweiss")
+    s = _Settings()
+    s.show_gatherable_types = ["chrome"]     # the click wins over the tick set
+    s.gather_assist = False
+    model = _GatherModel(xyz=(spot.x + 6.0, spot.y, spot.z),
+                         live=[_LiveNode(80.0, 0.0, 0.0, "Everweiss_Small", 0x9006),
+                               _LiveNode(2.0, 0.0, 0.0, "Chrome_Rare", 0x9007)])
+    tr = TrackController(s)
+    tr.set_model(model)
+    try:
+        tr.track("gather", "Everweiss")
+        tgt = tr._target()
+        assert tgt[:3] == (80.0, 0.0, 0.0), tgt
+        assert tgt[3] == "Everweiss", tgt
+    finally:
+        tr.shutdown()
+def test_a_picked_gatherable_is_not_a_target_any_more():
+    """The live report: the needle kept pointing at a picked node.
+
+    A collected gatherable is NOT removed from the scene (it stays with
+    hitPoints 0, no state, no fx), so only that flag says it is gone. The
+    nearest node here is picked; the needle must move on to the next one.
+    """
+    from farever_companion.ui.tracker import GATHER_NEXT, TrackController
+
+    s = _Settings()
+    s.show_gatherable_types = ["chrome"]
+    s.gather_assist = False
+    model = _GatherModel(
+        live=[_LiveNode(2.0, 0.0, 0.0, "Chrome_Picked", 0x9001, hp=0.0),
+              _LiveNode(40.0, 0.0, 0.0, "Chrome_Fine", 0x9002)])
+    tr = TrackController(s)
+    tr.set_model(model)
+    try:
+        tr.track("gather", GATHER_NEXT)
+        tgt = tr._target()
+        assert tgt[:3] == (40.0, 0.0, 0.0), tgt
+        assert tgt[3] == "Chrome", tgt
+    finally:
+        tr.shutdown()
+
+
+def test_a_picked_gatherable_is_not_in_the_live_list():
+    """One rule for every layer: a picked node is not a live gatherable."""
+    from farever_companion.core.scene import is_picked
+
+    picked = _LiveNode(0.0, 0.0, 0.0, "Chrome_Picked", 0x9003, hp=0.0)
+    fine = _LiveNode(0.0, 0.0, 0.0, "Chrome_Fine", 0x9004)
+    assert is_picked(picked)
+    assert not is_picked(fine)
+    assert [g.elem_id for g in _GatherModel(live=[picked, fine]).gatherables()] \
+        == ["Chrome_Fine"]

@@ -256,7 +256,7 @@ class LoadoutTotalsMixin:
             weapon2_id=self._loadout_w2,
             arsenal_id=self._loadout_ars,
             slot_items=self._loadout_slots,
-            level=25,
+            level=idata.GEAR_LEVEL,
             upgrades=getattr(self, "_loadout_upgrades", {}),
         )
         # The same build read with the ranks dropped: the gap is exactly what
@@ -267,7 +267,7 @@ class LoadoutTotalsMixin:
             weapon2_id=self._loadout_w2,
             arsenal_id=self._loadout_ars,
             slot_items=self._loadout_slots,
-            level=25,
+            level=idata.GEAR_LEVEL,
             upgrades={},
         )
         bonus = {k: round(totals[k] - unranked.get(k, 0.0), 2) for k in totals}
@@ -682,7 +682,7 @@ class LoadoutMixin(LoadoutCollectionMixin, LoadoutWeaponsMixin,
                                                   self._loadout_ars) if i),
                     class_filter=cls,
                     candidate_pool=pool,
-                    level=25,
+                    level=idata.GEAR_LEVEL,
                     upgrades=upg,
                     role=role,
                     prefer_one_handed=bool(shields),
@@ -712,7 +712,7 @@ class LoadoutMixin(LoadoutCollectionMixin, LoadoutWeaponsMixin,
                     weapon1_id=self._loadout_w1,
                     class_filter=cls,
                     candidate_pool=shields,
-                    level=25,
+                    level=idata.GEAR_LEVEL,
                     role=role,
                 ) if shields else None
                 if pick and idata.is_shield(pick):
@@ -730,7 +730,7 @@ class LoadoutMixin(LoadoutCollectionMixin, LoadoutWeaponsMixin,
             arsenal_id=self._loadout_ars,
             class_filter=cls,
             candidate_pool=pool,
-            level=25,
+            level=idata.GEAR_LEVEL,
             upgrades=upg,
             role=role,
         ))
@@ -743,7 +743,7 @@ class LoadoutMixin(LoadoutCollectionMixin, LoadoutWeaponsMixin,
                     slot_items=self._loadout_slots,
                     class_filter=cls,
                     candidate_pool=pool,
-                    level=25,
+                    level=idata.GEAR_LEVEL,
                     upgrades=upg,
                     role=role,
                 )
@@ -804,7 +804,7 @@ class LoadoutMixin(LoadoutCollectionMixin, LoadoutWeaponsMixin,
             # filled — the optimizer picked them, this prune deleted them and
             # the totals never saw them.
             selected_id = self._loadout_slots.get(label)
-            stat_txt = idata.format_item_stats_summary(selected_id, level=25) \
+            stat_txt = idata.format_item_stats_summary(selected_id, level=idata.GEAR_LEVEL) \
                 if selected_id else ""
             if selected_id:
                 sel_item = idata.item(selected_id) or {}
@@ -959,7 +959,7 @@ class LoadoutMixin(LoadoutCollectionMixin, LoadoutWeaponsMixin,
                 return "—"
             it = idata.item(iid) or {}
             rar = idata.item_display_rarity(iid)
-            stats = idata.format_item_stats_summary(iid, level=25, upgrades=rank)
+            stats = idata.format_item_stats_summary(iid, level=idata.GEAR_LEVEL, upgrades=rank)
             tag = f" +{rank}" if rank else ""
             return f"{it.get('name') or iid} [{rar}]{tag} ({iid}) — {stats}"
         cls = getattr(self, "_loadout_class_filter", "") or "—"
@@ -975,7 +975,7 @@ class LoadoutMixin(LoadoutCollectionMixin, LoadoutWeaponsMixin,
                 getattr(self, "_loadout_w2", None),
                 getattr(self, "_loadout_ars", None),
                 getattr(self, "_loadout_slots", {}),
-                level=25,
+                level=idata.GEAR_LEVEL,
                 upgrades=upg,
             )
             lines.append("Totals: " + " · ".join(f"+{v:g} {k}" for k, v in totals.items()))
@@ -996,7 +996,7 @@ class LoadoutMixin(LoadoutCollectionMixin, LoadoutWeaponsMixin,
                 class_filter=getattr(self, "_loadout_class_filter", "") or None,
                 candidate_pool=(pdata.load_global_loadout().get("collection")
                                 if getattr(self, "_loadout_mode", "bis") == "owned" else None),
-                level=25,
+                level=idata.GEAR_LEVEL,
                 upgrades=getattr(self, "_loadout_upgrades", {}),
             )
         except Exception:

@@ -127,15 +127,17 @@ def test_item_stats_summary_is_a_compact_line_of_labeled_values():
 def test_item_stats_summary_defaults_to_max_level_and_upgrades_raise_values():
     base = _parse_summary(
         idata.format_item_stats_summary("Chest_RDemon_Ass"))
-    at25 = _parse_summary(
-        idata.format_item_stats_summary("Chest_RDemon_Ass", level=25))
-    assert base == at25                       # default level is the max, 25
+    at_cap = _parse_summary(
+        idata.format_item_stats_summary("Chest_RDemon_Ass",
+                                        level=idata.GEAR_LEVEL))
+    assert base == at_cap                     # default level is the cap (35)
     ranked = _parse_summary(
-        idata.format_item_stats_summary("Chest_RDemon_Ass", level=25,
+        idata.format_item_stats_summary("Chest_RDemon_Ass",
+                                        level=idata.GEAR_LEVEL,
                                         upgrades=3))   # Rare cap +3
-    assert set(ranked) == set(at25)           # the same stat lines
-    assert ranked["Armor"] > at25["Armor"]    # each rank = +10 iLevel
-    assert ranked["Dexterity"] > at25["Dexterity"]
+    assert set(ranked) == set(at_cap)         # the same stat lines
+    assert ranked["Armor"] > at_cap["Armor"]  # each rank = +10 iLevel
+    assert ranked["Dexterity"] > at_cap["Dexterity"]
     # non-gear / unknown items have nothing to summarize
     assert idata.format_item_stats_summary("CopperIngot", level=25) == ""
     assert idata.format_item_stats_summary("NoSuchItem", level=25) == ""

@@ -794,12 +794,12 @@ class DummyTestControlMixin:
         Reads the tracker's own radius predicate — the same one the overlay
         manager's Rule F uses through `_at_training_dummy` — so the HUD can
         never prompt "attack the dummy" while the visibility gate is hiding it.
-        The 5 fallback mirrors the `dps_dummy_range` default, so a settings
+        The 10 fallback mirrors the `dps_dummy_range` default, so a settings
         double behaves like a fresh install rather than like the 0 = uncapped
         radius. A STOPPED test gets its own line: inviting the player to attack a
         dummy the tracker has been told to ignore is how a HUD looks broken.
         """
-        rng = getattr(self.s, "dps_dummy_range", 5) if self.s else 5
+        rng = getattr(self.s, "dps_dummy_range", 10) if self.s else 10
         try:
             if self.tracker.dummy_within(rng):
                 if not bool(getattr(self.tracker, "dummy_test_armed", True)):

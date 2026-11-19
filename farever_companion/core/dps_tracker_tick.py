@@ -1328,6 +1328,14 @@ class DpsTrackerTick:
                                       or tick.in_instance_now))
             except Exception as exc:
                 self._log_capture_failure("note_watched", exc)
+            # The DLL-free fallback: a bridge that stays loaded but
+            # stops feeding a live fight is outdated (the game's
+            # offsets moved), so capture moves to the memory scanner
+            # once, with the reason kept for the Top DPS badge.
+            try:
+                src.check_fallback()
+            except Exception as exc:
+                self._log_capture_failure("check_fallback", exc)
             # Feed the local-hero addr to the memory reader so decoded hits
             # on you flag incoming (taken channel); harmless for bridge mode.
             try:
@@ -1348,7 +1356,22 @@ class DpsTrackerTick:
         unresolved = 0
         filtered = 0
         self._buff_snap = _snapshot_status_carriers(self, tick)
+        # Dec-2026 build: DamageInfo carries server numeric ids, not scene
+        # addrs (live hunt 2026-12-04). Translate once per batch so the
+        # addr-keyed routing inside _apply_event sees real addrs.
+        id_map = self._server_id_addr_map(
+            tick.pa, tick.heroes, tick.current_foes) if events else {}
+        # Kept for the kill matcher: a numeric uid on a kill line names its unit
+        # through this table (see `_events_confirm_boss_kill`). Kept ACROSS
+        # drains, not just this one: the line that reports a death arrives after
+        # the corpse has left the scene, so the batch that carries it may hold no
+        # entry for the boss at all and the id has to be remembered from the
+        # ticks where the unit was still scannable. Cleared with the rest of the
+        # per-fight routing state in `reset()`.
+        self._drain_server_ids.update(id_map)
         for ev in events:
+            if id_map:
+                self._resolve_server_ids(ev, id_map)
             try:
                 disposition = self._apply_event(
                     ev, tick.pa, tick.heroes, tick.current_foes, now)

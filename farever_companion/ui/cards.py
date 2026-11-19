@@ -136,10 +136,12 @@ class OverlayCard(QtWidgets.QFrame):
         # behaviour switches live on the page that owns the feature).
         self._bare_toggle = None
         self._transparent_toggle = None
+        self._opt_row = None
         if has_bare or has_transparent:
             opt_row = QtWidgets.QHBoxLayout()
             opt_row.setSpacing(6)
             opt_row.addStretch(1)
+            self._opt_row = opt_row
 
             if has_bare:
                 self._bare_toggle = QtWidgets.QPushButton(bare_label)
@@ -164,6 +166,22 @@ class OverlayCard(QtWidgets.QFrame):
                 opt_row.addWidget(self._transparent_toggle)
 
             main_v.addLayout(opt_row)
+
+    def add_option_widget(self, widget: QtWidgets.QWidget) -> bool:
+        """Put `widget` at the LEFT end of the Borderless/Transparent row.
+
+        Used for a per-window status hint that belongs on the same line as the
+        chrome pills instead of taking a row of its own (a card that grows a
+        row for one sentence pushes every card in its grid down). Left, before
+        the row's stretch, so the hint reads first and the pills keep their
+        right-hand alignment. Returns whether the row existed; the caller can
+        fall back to the card layout.
+        """
+        row = getattr(self, "_opt_row", None)
+        if row is None:
+            return False
+        row.insertWidget(0, widget, 0, QtCore.Qt.AlignVCenter)
+        return True
 
     def _pill_qss(self) -> str:
         return (

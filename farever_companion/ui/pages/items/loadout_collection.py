@@ -515,7 +515,7 @@ class LoadoutCollectionMixin:
         iname.setStyleSheet(f"color: {col}; font-weight: 700; font-size: 13px;")
         ilay.addWidget(iname)
 
-        stat_txt = idata.format_item_stats_summary(item_id, level=25,
+        stat_txt = idata.format_item_stats_summary(item_id, level=idata.GEAR_LEVEL,
                                                    upgrades=max_rank)
         # One capped line, never a wrap — and no tooltip: the gear page is
         # part of a game-companion HUD, so nothing here reacts to hover.

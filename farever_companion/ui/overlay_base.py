@@ -418,6 +418,41 @@ class OverlayWindow(QtWidgets.QWidget):
             self._settings.geometry[self._geo_key] = g
             self._settings.save()
 
+    #: How much of a restored window must land on a screen to count as "there".
+    _MIN_VISIBLE = 64
+
+    def _clamp_restored_geometry(self) -> None:
+        """Bring a restored position back onto a screen that exists NOW.
+
+        A HUD remembers its x,y and is put back there on launch. When the
+        display that position belonged to is gone — a second monitor
+        unplugged, the game switched to a lower resolution, a position saved
+        at x=2120 on a 2048-wide desktop — the window is still shown and still
+        "open"; it is just nowhere the user can see it. That is what a minimap
+        that never appears, while the Entity HUD beside it is fine, looks
+        like: its saved geometry was 2120,40.
+
+        Overlap is measured against each screen's AVAILABLE geometry, so a
+        window remembered under the taskbar is nudged clear of it, and the
+        biggest overlap wins (a HUD parked on a second monitor stays there).
+        A window matching no screen is moved onto the primary screen, keeping
+        its own coordinates when they fit there and clamping them when they
+        do not.
+        """
+        screens = QtWidgets.QApplication.screens()
+        if not screens:
+            return
+        x, y, w, h = self.x(), self.y(), self.width(), self.height()
+        for sc in screens:
+            a = sc.availableGeometry()
+            ov_w = min(x + w, a.x() + a.width()) - max(x, a.x())
+            ov_h = min(y + h, a.y() + a.height()) - max(y, a.y())
+            if ov_w >= self._MIN_VISIBLE and ov_h >= self._MIN_VISIBLE:
+                return                      # a real corner of it is on screen
+        a = QtWidgets.QApplication.primaryScreen().availableGeometry()
+        self.move(max(a.x(), min(x, a.x() + a.width() - w)),
+                  max(a.y(), min(y, a.y() + a.height() - h)))
+
     def _restore_geometry(self) -> None:
         if self._settings is None:
             return
@@ -425,13 +460,14 @@ class OverlayWindow(QtWidgets.QWidget):
         if g:
             try:
                 parts = [int(v) for v in g.split(",")]
-                self.move(parts[0], parts[1])
                 if len(parts) == 4 and parts[2] >= 120 and parts[3] >= 80:
                     # stash for the subclass's first apply_scale (which would
                     # otherwise resize to base*scale over this) + apply now for
                     # overlays that never call apply_scale
                     self._saved_size = (parts[2], parts[3])
                     self.resize(parts[2], parts[3])
+                self.move(parts[0], parts[1])
+                self._clamp_restored_geometry()
                 return
             except ValueError:
                 pass

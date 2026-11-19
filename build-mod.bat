@@ -115,6 +115,24 @@ REM missing tool in a single run; :preflight_ok skips the summary when none is.
 set "_MISS_RUST="
 set "_MISS_MSVC="
 set "_MISS_SDK="
+REM -- Rust lives on D:\AI (RUSTUP_HOME / CARGO_HOME), not in %USERPROFILE% --
+REM The toolchain was installed there to keep ~1.5GB off C:, and rustup was
+REM told not to modify PATH. A cmd window opened before that install (or an
+REM Explorer/double-click session that never re-read the user environment)
+REM therefore reports Rust as missing even though it is installed. Fall back
+REM to the known location before declaring that, so a plain double-click
+REM works without a reboot. A real toolchain elsewhere is still found first.
+if not defined CARGO_HOME if exist "D:\AI\cargo\bin\rustc.exe" set "CARGO_HOME=D:\AI\cargo"
+if not defined RUSTUP_HOME if exist "D:\AI\rustup\toolchains" set "RUSTUP_HOME=D:\AI\rustup"
+REM Flattened with gotos, not one `||`-chained line: `if ... echo ... | findstr
+REM ... || set` lets the || fire on the outer `if` being false as well, which
+REM would rewrite PATH with an empty CARGO_HOME.
+if not defined CARGO_HOME goto :rust_path_done
+if not exist "%CARGO_HOME%\bin\rustc.exe" goto :rust_path_done
+echo;"%PATH%"| findstr /I /C:"%CARGO_HOME%\bin" >nul
+if not errorlevel 1 goto :rust_path_done
+set "PATH=%CARGO_HOME%\bin;%PATH%"
+:rust_path_done
 REM Flattened with a skip label rather than nested if/else: the "no rustup" and
 REM "rustup default stable failed" arms must NOT fall through into the arm below
 REM them now that they record a failure instead of aborting the whole script.
@@ -317,18 +335,14 @@ set "EXE_NAME=FareverMod-%GIT_VER%-%GIT_REV%"
 .venv\Scripts\python.exe -m PyInstaller --noconfirm FareverMod.spec
 if errorlevel 1 goto err
 
-:: Rename output to versioned name
-if exist "dist\FareverMod.exe" (
-    echo.
-    echo Renaming dist\FareverMod.exe to dist\%EXE_NAME%.exe
-    move /y "dist\FareverMod.exe" "dist\%EXE_NAME%.exe" >nul
-    if errorlevel 1 (
-        echo.
-        echo ERROR: could not rename dist\FareverMod.exe to dist\%EXE_NAME%.exe.
-        echo Close any running FareverMod instance and re-run the build.
-        goto err
-    )
-)
+:: The build IS dist\: dist\FareverMod.exe beside dist\_internal\\. The spec
+:: builds straight into that folder (COLLECT name=".") and its COLLECT
+:: subclass leaves already-identical files alone, so a rebuild only writes what
+:: it actually remade instead of re-copying all ~72 MB of bundled DLLs. Nothing
+:: is moved, renamed or copied before packaging - the archive is made from
+:: these very files. (The old per-build rename would have defeated the reuse by
+:: starting every build from an empty folder.)
+set "BUILT_PATH=dist\FareverMod.exe"
 
 echo.
 echo [5/5] Validating Build Integrity...
@@ -348,8 +362,70 @@ if errorlevel 1 (
     powershell -Command "Write-Host '--------------------------------------------------' -ForegroundColor Green"
     powershell -Command "Write-Host '    100%% DONE - ALL ASSETS VERIFIED \o/           ' -ForegroundColor Green -BackgroundColor Black"
     powershell -Command "Write-Host '--------------------------------------------------' -ForegroundColor Green"
-    echo If it built, the exe is in dist\%EXE_NAME%.exe
 )
+
+:: One downloadable file: pack the build AFTER verification passed, so a bad
+:: build is never packaged. dist\ IS the build (FareverMod.exe + _internal\,
+:: reused in place by FareverMod.spec), and the archive is made FROM those
+:: files - nothing is copied or unpacked to get there.
+::
+:: .7z ONLY. With -mx=9 the same files that make a ~34 MB zip make a ~27 MB
+:: .7z, so there is no reason to spend the extra time and disk on a zip as
+:: well. Consequence: Windows 10 cannot open a .7z without 7-Zip installed
+:: (Windows 11 23H2+ can), so the release notes must say "needs 7-Zip".
+set "SEVENZIP="
+set "PF86=%ProgramFiles(x86)%"
+if exist "%ProgramFiles%\7-Zip\7z.exe" set "SEVENZIP=%ProgramFiles%\7-Zip\7z.exe"
+if not defined SEVENZIP if exist "%PF86%\7-Zip\7z.exe" set "SEVENZIP=%PF86%\7-Zip\7z.exe"
+if not defined SEVENZIP (
+    echo.
+    echo [WARN] 7-Zip not found - release archive skipped.
+    echo        Install 7-Zip ^(7-zip.org^) and re-run to get dist\%EXE_NAME%.7z
+    goto :package_skipped
+)
+if not exist "dist\FareverMod.exe" (
+    echo If it built, the app is in %BUILT_PATH%
+    goto :package_skipped
+)
+
+REM Nothing in dist\ is ever deleted. Every archive is kept so older builds can
+REM be unpacked and compared, and an archive that already exists is NOT updated
+REM or overwritten: that is the signal this exact version is already packaged.
+REM Delete the file yourself when you really want to rebuild it.
+if exist "dist\%EXE_NAME%.7z" (
+    echo.
+    echo Already packaged: dist\%EXE_NAME%.7z
+    echo Archive step skipped - delete that file to rebuild this version.
+    goto :package_skipped
+)
+
+echo.
+echo Packaging dist\%EXE_NAME%.7z ...
+REM Run from INSIDE dist and name ONLY the build's files, so everything else
+REM living in dist\ (older archives, moddata\, dev-moddata\) stays out of the
+REM package. Both names land at the ARCHIVE ROOT - no wrapper folder - so
+REM extract-here puts FareverMod.exe beside _internal\ where the bootloader
+REM looks for it.
+pushd "dist"
+"%SEVENZIP%" a -t7z -mx=9 -bso0 -bsp0 "%EXE_NAME%.7z" "FareverMod.exe" "_internal"
+REM `if errorlevel` reads the code at RUN time. Capturing it in a variable with
+REM %ERRORLEVEL% would expand when its block is parsed, i.e. before 7-Zip ever
+REM ran - the same trap the transcript block at the top of this file documents,
+REM and it made this step report a false failure.
+if errorlevel 1 (
+    popd
+    echo.
+    echo ERROR: 7-Zip could not create dist\%EXE_NAME%.7z
+    pause
+    exit /b 1
+)
+popd
+
+echo.
+echo Download file: dist\%EXE_NAME%.7z
+echo App inside:   %BUILT_PATH%
+
+:package_skipped
 
 echo.
 pause

@@ -74,7 +74,9 @@ def show_faction(page, g: dict, boss_id: str = "") -> None:
     dg = QtWidgets.QLabel(
         f"{n_bosses} dungeons · {boss['boss']} only · click it again for all"
         if boss else
-        f"{n_bosses} dungeons · {n_epic_bosses} with Epic drops")
+        (f"{n_bosses} dungeons · shared set + Epic pool TODO"
+         if g.get("todo") else
+         f"{n_bosses} dungeons · {n_epic_bosses} with Epic drops"))
     dg.setObjectName("Mono")
     dg.setStyleSheet(
         f'color:{theme.MUTED};font-family:"{theme.MONO_FONT}", monospace;'
@@ -82,6 +84,44 @@ def show_faction(page, g: dict, boss_id: str = "") -> None:
     info.addWidget(dg)
     head.addLayout(info, 1)
     lay.addLayout(head)
+
+    if g.get("todo") and not g.get("shared"):
+        # A section the game's data cannot fill (the Z4 Obral Summit when the
+        # sheet carries no set at all): the dungeons and bosses are real rows,
+        # so the pane states the TODO instead of drawing a "0 pieces" shared
+        # set and an "0 with Epic drops" line as if the pool were merely
+        # empty. A family WITH set pieces but no loot table (both Z4 factions
+        # today) takes the normal path below — the pieces are real, only the
+        # pool size is missing, and `pool_note` says exactly that.
+        # a boss pick still carries that boss's own weapons (Mary'Lyn's two
+        # 1% rolls) — only the shared set / Epic half is unknowable
+        if boss:
+            arms = [w for w in (boss.get("weapons") or ())
+                    if _usable(page, w, ignore_rarity=True)]
+            if arms:
+                lay.addWidget(_epic_header(
+                    f"⚔ {boss['boss']} · SIGNATURE WEAPONS · {len(arms)}",
+                    boss["dungeon"] if boss.get("dungeon")
+                    else f"drops from {boss['boss']}"))
+                lay.addWidget(_locked_grid(page, arms))
+        # the three dungeons themselves ARE known (name, boss, entrance), so
+        # they get the same 2-column jump grid every other family's pane
+        # carries — the missing half is only the set/Epic pool below it
+        lw, lv = _pool_block(
+            page, fac,
+            f"{_FACTION_EMOJI.get(fac, '🏰')} DUNGEONS · {n_bosses}",
+            clickable=False)
+        lv.addWidget(_dungeon_grid(
+            page, g, fac, getattr(page, "_items_dungeon_view", None)))
+        lay.addWidget(lw)
+        tw, _tv = _pool_block(
+            page, fac,
+            f"{_FACTION_EMOJI.get(fac, '🏰')} SHARED SET & EPIC POOL · TODO",
+            clickable=False, note=g["todo"])
+        lay.addWidget(tw)
+        lay.addStretch(1)
+        page._items_refresh_scroll()
+        return
 
     shared = [iid for iid in g["shared"]
               if _usable(page, iid, ignore_rarity=True)]
@@ -121,6 +161,9 @@ def show_faction(page, g: dict, boss_id: str = "") -> None:
         pool_title = (
             f"{_FACTION_EMOJI.get(fac, '🏰')} SHARED SET · {len(shared)} pieces"
             + (" · drops in:" if g["bosses"] else ""))
+        # the Z4 families say what the dump can't (one pool per faction, so
+        # both dungeons hand out the same pieces; no pool size -> no odds)
+        pool_note = g.get("pool_note") or ""
 
     pool_w, pool_v = _pool_block(page, fac, pool_title, note=pool_note)
     if not vendor:
@@ -261,14 +304,21 @@ def _dungeon_grid(page, g: dict, fac: str, dv) -> QtWidgets.QWidget:
     dgrid.setVerticalSpacing(1)
     col = 0
     for b in g["bosses"]:
-        if not b.get("dungeon"):
-            continue
-        btn = _dungeon_jump_button(b)
-        dgrid.addWidget(btn, col // 2, col % 2)
-        if dv is not None:
-            btn.clicked.connect(
-                lambda _=False, d=dv, f=fac, i=b["boss_id"]: d.toggle(f, i))
-        col += 1
+        # EVERY door the boss guards gets its own line: a boss with a second
+        # dungeon (Yet'Ina: Crystalline Galleries + Yetina's Den) would
+        # otherwise list only the first, so the second stayed hidden from the
+        # pane while the Codex Dungeons list carried it
+        doors = tuple(b.get("doors") or ())
+        if not doors and b.get("dungeon"):
+            doors = (b["dungeon"],)
+        for name in doors:
+            btn = _dungeon_jump_button({**b, "dungeon": name})
+            dgrid.addWidget(btn, col // 2, col % 2)
+            if dv is not None:
+                btn.clicked.connect(
+                    lambda _=False, d=dv, f=fac, i=b["boss_id"]:
+                    d.toggle(f, i))
+            col += 1
     dgrid.setColumnStretch(0, 1)
     dgrid.setColumnStretch(1, 1)
     return w

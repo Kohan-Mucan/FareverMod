@@ -726,6 +726,86 @@ def test_first_tile_copy_menu_finds_text():
     assert text == li.text()
 
 
+@_SECTION_MARK_1
+def test_unreleased_gear_sits_in_its_own_bar():
+    """Unreleased gear sits in ONE UNRELEASED bar per tab, not mixed into
+    its slot sections: 208 of the 762 armour pieces have no loot table in
+    the game data, so filing them into Head/Chest/Legs/… made those
+    sections read as if the drops existed. The Weapons tab has always
+    grouped them; the same rule now covers armour and jewelry."""
+    p = _page()
+    for text, cat, total, n_un, n_shown in (("Armor", "Armor", 762, 208, 48),
+                                           ("Jewelry", "Accessory", 68, 4, 2)):
+        support.quick_pick(p, text)
+        sec = bar_header = bar_cat = None
+        bar: list = []
+        slot_rows = 0
+        for i in range(p._items_list.count()):
+            li = p._items_list.item(i)
+            if li.data(support.TYPE_HEADER_ROLE):
+                sec = li.data(support.TYPE_ROLE)
+                bar_cat = li.data(support.CAT_ROLE)
+                if (sec == support.UNRELEASED_TYPE
+                        and li.data(support.CAT_ROLE) == cat):
+                    bar_header = li
+                continue
+            iid = li.data(support.ID_ROLE)
+            if sec == support.UNRELEASED_TYPE and bar_cat == cat:
+                bar.append(li)
+                continue
+            if li.data(support.CAT_ROLE) == cat:
+                slot_rows += 1
+                assert not idata.item_unreleased(iid), \
+                    f"{iid} has no source but sits in its {sec} section"
+        unrel = {it["id"] for it in idata.items()
+                 if idata.category(it.get("type") or "") == cat
+                 and support.is_listable_item(it)
+                 and idata.item_unreleased(it["id"])}
+        assert len(unrel) == n_un, len(unrel)
+        assert {li.data(support.ID_ROLE) for li in bar} == unrel
+        assert slot_rows == total - n_un, slot_rows
+        # the bar is the one heading the tab keeps: it shows with the
+        # pieces the rarity floor leaves visible, and counts them
+        assert bar_header is not None and not bar_header.isHidden()
+        assert bar_header.text() == \
+            f"{support.UNRELEASED_HEADER} · {n_shown}"
+        assert sum(1 for li in bar if not li.isHidden()) == n_shown
+
+
+def test_the_unreleased_mark_sits_on_the_icon_not_the_name():
+    """The tile's UNRELEASED mark belongs on the ICON's bottom edge.
+
+    It used to be a caption on the tile's bottom edge, which is exactly
+    where a short name's single line runs — the two overlapped on the
+    one-line names. The plate is now clipped to the icon band, which the
+    name (always below the icon) can never reach.
+    """
+    from farever_companion.ui import theme
+    h = support.tile_height("A")
+    pm = QtGui.QPixmap(support.TILE_W, h)
+    pm.fill(QtGui.QColor(0, 0, 0))
+    opt = QtWidgets.QStyleOptionViewItem()
+    opt.rect = QtCore.QRect(0, 0, support.TILE_W, h)
+    opt.font = QtGui.QFont()
+    painter = QtGui.QPainter(pm)
+    support._paint_unreleased(painter, opt)
+    painter.end()
+    img = pm.toImage()
+    gold = QtGui.QColor(theme.GOLD)
+
+    def near(c):
+        return (abs(c.red() - gold.red()) < 60
+                and abs(c.green() - gold.green()) < 60
+                and abs(c.blue() - gold.blue()) < 60)
+
+    hits = [(x, y) for y in range(h) for x in range(support.TILE_W)
+            if near(img.pixelColor(x, y))]
+    assert hits, "the mark painted nothing"
+    icon_band = support._TILE_PAD + support.TILE_ICON
+    assert max(y for _x, y in hits) <= icon_band, \
+        "the mark reached down into the name line"
+
+
 # ======================================================================
 # test_items_chips
 # ======================================================================
@@ -832,12 +912,16 @@ def _chip_counts(p):
 
 
 def _visible_by_family(p):
+    """Visible tiles per family, resolved from the ITEM's type: a tile's
+    section type is the bar's pseudo type for unreleased gear, which is
+    still a member of its real family for the type chips."""
     out = {}
     for i in range(p._items_list.count()):
         li = p._items_list.item(i)
         if li.data(support.TYPE_HEADER_ROLE) or li.isHidden():
             continue
-        fam = support.type_family(li.data(support.TYPE_ROLE))
+        it = idata.item(li.data(support.ID_ROLE) or "") or {}
+        fam = support.type_family(it.get("type"))
         out[fam] = out.get(fam, 0) + 1
     return out
 
@@ -1236,6 +1320,13 @@ def test_rarity_button_counts_follow_the_active_dungeon_faction():
         dv._pick(faction)
         want = expect(faction)
         assert texts() == {r: f"{r} · {n}" for r, n in want.items()}, faction
+        g = dv._groups[faction]
+        if g.get("todo") and not any(b.get("weapons") for b in g["bosses"]):
+            # a Z4 faction with bosses but no set, Epic or weapon table
+            # (Bagon today) has a genuinely empty pool — the row must agree
+            # with that instead of promising a tier
+            assert sum(want.values()) == 0, faction
+            continue
         assert sum(want.values()) > 0                                      , faction
 
 
@@ -2287,7 +2378,7 @@ def test_auto_fill_keeps_every_slot_the_optimizer_filled():
 
     filled = idata.optimize_loadout_build(
         weapon1_id=p._loadout_w1, weapon2_id=p._loadout_w2,
-        class_filter="Fighter", level=25)
+        class_filter="Fighter", level=idata.GEAR_LEVEL)
     assert len(filled) == 11
     for label, iid in filled.items():
         assert p._loadout_slots.get(label) == iid, label
@@ -2560,8 +2651,9 @@ def test_weapon_cards_read_at_max_upgrade_and_every_tier_is_clickable():
     # of segments, and a full-string compare would only prove the elision.
     from farever_companion.ui.components import ElideLabel
     stat_lines = [lbl.text() for lbl in holder.findChildren(ElideLabel)]
-    maxed = idata.format_item_stats_summary(weapon, level=25, upgrades=rank)
-    plain = idata.format_item_stats_summary(weapon, level=25)
+    maxed = idata.format_item_stats_summary(weapon, level=idata.GEAR_LEVEL,
+                                            upgrades=rank)
+    plain = idata.format_item_stats_summary(weapon, level=idata.GEAR_LEVEL)
     if maxed != plain:
         head_maxed = maxed.split(" · ")[0]
         head_plain = plain.split(" · ")[0]
@@ -2792,21 +2884,32 @@ def test_the_weapon_card_says_why_the_role_picked_that_weapon():
     w1 = p._loadout_w1
     assert w1 and p._loadout_w1_auto is True
     why = p._w1_card._why_lbl
-    assert not why.isHidden(), "the main hand has no reason on the card"
+    # The line mirrors the DATA for the ACTIVE role: shown with that role's
+    # own phrases when the fill's pick carries them, hidden when it carries
+    # none (at the 35 cap the Fighter tank fill lands on a kit with no tank
+    # phrase, and the card must say nothing rather than invent a reason —
+    # see _update_weapon_role_why).
+    tank_reasons = idata.weapon_role_reasons(w1, "tank")
+    assert why.isHidden() == (not tank_reasons), (w1, tank_reasons)
     # `_full`, not `text()`: the label elides to fit the card, and the
     # reason has to survive being read whole
-    txt = why._full
-    assert txt.startswith("◆ TANK FIT"), txt
-    for r in idata.weapon_role_reasons(w1, "tank"):
-        assert r in txt, (r, txt)
+    if tank_reasons:
+        assert why._full.startswith("◆ TANK FIT"), why._full
+        for r in tank_reasons:
+            assert r in why._full, (r, why._full)
 
     # the reason tracks the role: a different chip, a different explanation
     p._loadout_toggle_role("damage", True)
     for _ in range(4):
         app.processEvents()
+    dmg_w1 = p._loadout_w1
+    dmg_reasons = idata.weapon_role_reasons(dmg_w1, "damage")
+    assert dmg_reasons, f"no damage-fit phrase for the Fighter fill ({dmg_w1})"
     dmg_txt = p._w1_card._why_lbl._full
+    assert not p._w1_card._why_lbl.isHidden()
     assert dmg_txt.startswith("◆ DAMAGE FIT"), dmg_txt
-    assert dmg_txt != txt, (txt, dmg_txt)
+    for r in dmg_reasons:
+        assert r in dmg_txt, (r, dmg_txt)
 
     # a hand-picked weapon is the user's call and has no recommendation
     p._on_weapon_picked(1, w1 if p._loadout_w1 == w1 else p._loadout_w1)
@@ -3018,7 +3121,11 @@ def test_the_role_chips_only_offer_roles_the_class_can_play():
     # and the weapons WE picked followed the class, instead of leaving a
     # Rogue holding the Cleric's staff
     assert cleric_w1 and p._loadout_w1 != cleric_w1
-    assert "Cleric" not in (idata.item(p._loadout_w1) or {}).get("classes", [])
+    # the new pick has to be one the ROGUE can wield (a dual-class weapon
+    # that also lists Cleric is still legal — the old assertion demanded a
+    # Cleric-free kit, which the 35-cap fill no longer happens to give)
+    assert "Assassin" in (idata.item(p._loadout_w1) or {}).get("classes", []), \
+        "the Rogue kept a weapon its class cannot wield"
 
     # the data layer refuses too, and refuses to the DEFAULT build rather
     # than to a bare stat sum
@@ -3062,10 +3169,10 @@ def test_the_totals_say_how_much_came_from_the_upgrade_ranks():
 
     ranked = idata.loadout_stat_totals(
         p._loadout_w1, p._loadout_w2, p._loadout_ars, p._loadout_slots,
-        level=25, upgrades=p._loadout_upgrades)
+        level=idata.GEAR_LEVEL, upgrades=p._loadout_upgrades)
     unranked = idata.loadout_stat_totals(
         p._loadout_w1, p._loadout_w2, p._loadout_ars, p._loadout_slots,
-        level=25, upgrades={})
+        level=idata.GEAR_LEVEL, upgrades={})
     want = {k: round(v - unranked.get(k, 0.0), 2)
             for k, v in ranked.items() if round(v - unranked.get(k, 0.0), 2)}
 
@@ -3154,12 +3261,14 @@ def test_the_collection_rarity_chips_mean_different_things_per_slot():
         # just its own reading back.
         weapon = next(i["id"] for i in idata.items()
                       if idata.category(i.get("type")) == "Weapons")
-        want = idata.format_item_stats_summary(weapon, level=25,
+        want = idata.format_item_stats_summary(weapon,
+                                               level=idata.GEAR_LEVEL,
                                                upgrades=cap)
         own = idata.item_display_rarity(weapon)
         if tier != own:
             assert want != idata.format_item_stats_summary(
-                weapon, level=25, upgrades=idata.upgrade_cap(own)), tier
+                weapon, level=idata.GEAR_LEVEL,
+                upgrades=idata.upgrade_cap(own)), tier
         assert any(t.startswith(want.split(" · ")[0])
                    for t in [e.text() for e in holder.findChildren(C.ElideLabel)]), \
             (tier, want)
@@ -3206,10 +3315,11 @@ def test_each_weapon_card_shows_the_ladder_max_the_totals_count():
             continue
         cap = p._weapon_max_upgrades(iid)
         assert cap > 0, iid
-        want = idata.format_item_stats_summary(iid, level=25, upgrades=cap)
+        want = idata.format_item_stats_summary(iid, level=idata.GEAR_LEVEL,
+                                                upgrades=cap)
         assert f"+{cap} · {want}" in _lines(box), (iid, _lines(box))
         # ...and that is the item page's ladder end state, stat for stat
-        rung = idata.upgrade_ladder(idata.item(iid), level=25)[0]
+        rung = idata.upgrade_ladder(idata.item(iid), level=idata.GEAR_LEVEL)[0]
         end = {s["label"]: s["value"] for s in rung["base"]}
         for step in rung["steps"]:
             for g in step["gains"]:
@@ -3843,3 +3953,179 @@ def test_effect_path_trait_paints_every_rarity_in_one_ordered_run():
         want = f"{rar} {val}"
         assert any(want in t and theme.rarity_color(rar) in t
                    for t in glyph), (want, glyph)
+
+def test_z4_dungeon_panes_list_the_same_doors():
+    """Yet'Ina guards two dungeons (Crystalline Galleries and Yetina's Den).
+    The pane keys its boss rows by the boss, so a second ROW replaced one and
+    Yetina's Den never appeared. The row carries every door instead, and both
+    panes list every Z4 dungeon that has a loot table: Ismud's Hot Springs
+    (boss Yet'Iri Anri) is included because the boss adopts the weapons its
+    entrance unit (`YetiriEntrance`) rolls, so its row is not a TODO one."""
+    from farever_companion.data import dungeons
+
+    p = _page()
+    support.quick_pick(p, "Dungeons")
+    dv = p._items_dungeon_view
+    dv._pick("Bagon")
+    yetina = next(b for b in dv._groups["Bagon"]["bosses"]
+                  if b["boss_id"] == "Yetina")
+    assert sorted(yetina["doors"]) == ["Crystalline Galleries",
+                                      "Yetina's Den"]
+    # Yet'Iri Anri's weapons are filed under the entrance unit, and the boss
+    # still carries them on its own row (Ismud's Hot Springs)
+    yetiri = next(b for b in dv._groups["Bagon"]["bosses"]
+                  if b["boss_id"] == "Yetiri")
+    assert yetiri["dungeon"] == "Ismud's Hot Springs", yetiri["dungeon"]
+    assert sorted(yetiri["weapons"]) == ["Crescent_Dance", "Mace_Ice"]
+    row = dv._rows[("Bagon", "Yetina")]
+    tip = row.toolTip()
+    assert "Crystalline Galleries" in tip and "Yetina's Den" in tip
+    assert len(dv._rows) == len(dv._groups["Bagon"]["bosses"])
+    z4 = {d["boss_id"] for d in dungeons.load_dungeons()
+          if dungeons.zone_tag(d) == "Z4" and d.get("boss_id")}
+    pane = {n for g in dv._groups.values() for b in g["bosses"]
+            if b["boss_id"] in z4
+            for n in (b.get("doors") or (b["dungeon"],))}
+    codex = {d.get("name") or d["id"] for d in dungeons.load_dungeons()
+             if dungeons.zone_tag(d) == "Z4" and dungeons.is_listable(d)
+             and d.get("boss_id")}
+    # every listable Z4 dungeon, Ismud's Hot Springs included
+    assert pane == codex, pane ^ codex
+    # the pane's own dungeon list (the 2-column jump grid) draws one line
+    # per door too, so Yetina's Den is a button, not just a tooltip
+    from farever_companion.ui.pages.items.dungeon_render import _dungeon_grid
+    buttons = set()
+    for g in dv._groups.values():
+        if g["faction"] not in ("Bagon", "Swarowl"):
+            continue
+        grid = _dungeon_grid(p, g, g["faction"], dv)
+        buttons |= {w.text()
+                    for w in grid.findChildren(QtWidgets.QPushButton)}
+        grid.deleteLater()
+    assert buttons == codex, buttons ^ codex
+    # and no boss row says TODO any more
+    assert not any("TODO" in w.text()
+                   for row in dv._rows.values()
+                   for w in row.findChildren(QtWidgets.QLabel))
+
+
+def test_a_page_open_decodes_each_atlas_sheet_once():
+    """Opening a page must not thrash the atlas sheets behind its tiles.
+
+    With a one-sheet cache the gear page's item sheets evicted each other on
+    every alternating tile (200+ re-decodes, ~10s of blocked UI, measured),
+    and the Craft page pre-built all ~290 Jobs rows on a 50-ms timer after
+    opening. So this guards the cache size, one decode per sheet per page,
+    and that the Jobs tab is built only when opened — then streamed.
+    """
+    import functools
+
+    from PySide6.QtTest import QTest
+
+    from farever_companion.data import icons
+    from farever_companion.ui.pages.craft import CraftPageMixin
+
+    sheet_fn = icons._get_cached_atlas_sheet
+    size = sheet_fn.cache_parameters()["maxsize"]
+    assert size >= 5, ("the sheet cache must hold the widest real page "
+                       f"(5 sheets), not {size}")
+    decodes: dict[str, int] = {}
+    decode = sheet_fn.__wrapped__
+
+    def counting(path: str):
+        name = path.replace("\\", "/").split("/")[-1]
+        decodes[name] = decodes.get(name, 0) + 1
+        return decode(path)
+
+    def cold(build):
+        icons.trim_caches()      # cold, as after an idle sweep or a restart
+        decodes.clear()
+        return build()
+
+    app = QtWidgets.QApplication.instance()
+
+    class _Craft(CraftPageMixin):
+        def _page_container(self, title=None):
+            page = QtWidgets.QWidget()
+            return page, QtWidgets.QVBoxLayout(page)
+
+    saved = icons._get_cached_atlas_sheet
+    icons._get_cached_atlas_sheet = functools.lru_cache(maxsize=size)(counting)
+    try:
+        cold(_page)                       # opening the gear page
+        assert set(decodes.values()) == {1}, decodes
+
+        host = _Craft()
+        # keep the page alive with a real reference: an unreferenced page's
+        # C++ widgets are freed and the Jobs visit would hit a deleted stack
+        craft_page = cold(host._page_craft)      # opening the Craft page
+        # a REAL event loop, not a processEvents spin: the removed eager Jobs
+        # pre-build ran on a 50-ms timer, which a spin can leave un-fired
+        QTest.qWait(80)
+        assert set(decodes.values()) == {1}, decodes
+        # the eager pre-build is what froze the page the user had just asked
+        # for, so the Jobs tab must not exist yet
+        assert not host._jobs_page_built, "the Craft page pre-built its Jobs tab"
+        assert not getattr(host, "_jobs_rows", []), (
+            "the Craft page built Jobs rows on open")
+
+        # first visit: the table streams instead of building in one pass
+        cold(lambda: None)
+        host._craft_tab_changed("Jobs")
+        total = len(host._jobs_pending)
+        assert total and not host._jobs_rows, (
+            "the Jobs tab built every row before returning to the event loop")
+        for _ in range(80):              # drain the 0-ms streaming batches
+            if not host._jobs_pending:
+                break
+            app.processEvents()
+        assert len(host._jobs_rows) == total
+        assert set(decodes.values()) == {1}, decodes
+        assert craft_page is host._craft_stack.parentWidget()
+    finally:
+        icons._get_cached_atlas_sheet = saved
+        icons.trim_caches()
+
+
+def test_opening_jobs_keeps_the_table_as_wide_as_its_viewport():
+    """The Jobs tab is one column grid: the header bar above and the rows
+    below. A long stat summary under a recipe name ('Faith 10 · Strength
+    10 · Armor 378 · …') carried a ~1000px single-line minimum, so the
+    scroll body was forced WIDER than the viewport (1756 vs 1546) and the
+    columns sat past the window edge under a header that could not line up
+    with them; the vertical scrollbar then appeared on the first streamed
+    batch, narrowing the body a frame after the tab opened and re-spacing
+    every column. The body now matches the viewport from the first frame
+    through the whole stream."""
+    from farever_companion.ui.pages.craft import CraftPageMixin
+
+    class _Craft(QtWidgets.QWidget, CraftPageMixin):
+        def _page_container(self, title=None):
+            page = QtWidgets.QWidget()
+            return page, QtWidgets.QVBoxLayout(page)
+
+    host = _Craft()
+    QtWidgets.QVBoxLayout(host).addWidget(host._page_craft())
+    host.resize(1600, 900)
+    host.show()
+    for _ in range(5):
+        QtCore.QCoreApplication.processEvents()
+
+    host._craft_tab_changed("Jobs", record_history=False)
+    sc = host._craft_stack.currentWidget().findChild(QtWidgets.QScrollArea)
+    view = sc.viewport().width()
+    widths = [sc.widget().width()]
+    for _ in range(60):
+        if not host._jobs_pending:
+            break
+        QtCore.QCoreApplication.processEvents()
+        widths.append(sc.widget().width())
+        assert sc.viewport().width() == view, (
+            "the viewport narrowed while the rows streamed in")
+    assert len(host._jobs_rows) == len(host._craft_all)
+    # no row (nor its wrapped stat line) pushes the grid past the viewport,
+    # and no batch moves it: one width for the whole stream
+    assert set(widths) == {view}, (min(widths), max(widths), view)
+    assert sc.verticalScrollBar().isVisible(), (
+        "the scrollbar is not reserved, so the body width can still jump")
+    host.close()

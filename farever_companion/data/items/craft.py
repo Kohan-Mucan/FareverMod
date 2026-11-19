@@ -208,6 +208,11 @@ def recipe_unlocked_by(recipe_item_id: str) -> dict | None:
     return _enrich(r) if r else None
 
 
+def recipe_scroll_name(item_id: str) -> str:
+    """Readable scroll name — the sheet id minus its `Recipe_` prefix."""
+    return item_id.replace("Recipe_", "", 1).replace("_", " ") + " Scroll"
+
+
 @lru_cache(maxsize=1)
 def _recipes_using_index() -> dict[str, list[dict]]:
     out: dict[str, list[dict]] = {}

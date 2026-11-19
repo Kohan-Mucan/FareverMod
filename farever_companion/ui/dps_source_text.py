@@ -120,6 +120,12 @@ def source_status(dm) -> tuple[str, str]:
     if st == "meter":
         return (f"SOURCE: LIVE — group meter ({rows} rows)"
                 + _timing_suffix(dm), theme.GOOD)
+    fb = getattr(dm, "fallback_reason", "")
+    if fb:
+        note = f"DLL outdated ({fb}) — using the memory scanner (Option 3)"
+        if st == "live":
+            return f"SOURCE: LIVE · {note}", theme.GOOD
+        return f"SOURCE: ⚠ {note}", theme.ORANGE
     if st == "missing_proxy":
         return ("SOURCE: ⚠ Option 1 — proxy DLL missing from game folder", theme.ORANGE)
     if st == "need_inject":
@@ -233,6 +239,15 @@ def capture_badge(dm) -> tuple[str, str, str]:
         st = dm.status()
     except Exception:
         return "", theme.MUTED, ""
+    # A one-way fallback is the badge's own story: the bridge was loaded
+    # but outdated, so capture moved to the scanner. It keeps saying so for
+    # the rest of the run, because only a restart brings the DLL back.
+    fb = getattr(dm, "fallback_reason", "") or ""
+    if fb:
+        tip = f"DLL outdated — {fb}; using the memory scanner (Option 3)"
+        if st == "live":
+            return "LIVE", theme.GOOD, f"Capture live — {tip}"
+        return "⚠", theme.ORANGE, f"Capture: {tip}"
     if st == "live":
         try:
             n, _rows = dm.counts()

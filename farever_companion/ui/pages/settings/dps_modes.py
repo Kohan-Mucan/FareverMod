@@ -28,8 +28,20 @@ states."""
     def _reject_dps_mode_for_proxy(self, mode: str) -> None:
         self._dps_pending_mode = None
         self._dps_mode_retry_pending = False
-        # The disabled Option 2/3 buttons already show the required action;
-        # keep the card click quiet and leave only a concise audit line.
+        # Two very different refusals land here. A REAL proxy conflict needs no
+        # words (the disabled Option 2/3 buttons already show the action), but
+        # an empty snapshot only means the folder check has not finished yet —
+        # typically the first click after launch, before the game is running.
+        # Saying so keeps that click from looking like a hang while the folder
+        # scan runs.
+        if not (getattr(self, "_dps_diag_binfo", None) or {}):
+            self._set_dps_feedback(
+                "Checking the game folder before switching capture — "
+                "this clears in a moment.", theme.MUTED)
+            if hasattr(self, "log"):
+                self.log("DPS mode change waiting on the first game-folder check.")
+            self._update_dps_card_highlights()
+            return
         self._set_dps_feedback("")
         if hasattr(self, "log"):
             self.log("DPS mode blocked: remove Option 1 DLL first.")
@@ -45,9 +57,25 @@ states."""
         and never perform a second synchronous probe on the GUI thread.
         """
         mode = (mode or "proxy").strip().lower()
-        if mode not in ("proxy", "injector", "memory"):
+        if mode not in ("proxy", "injector", "memory", "off"):
             mode = "proxy"
-        if self._dps_proxy_blocks_non_proxy(mode):
+        if mode in getattr(self, "_DPS_RETIRED_MODES", frozenset()):
+            # Option 3 cannot read this game build any more. Selecting it would
+            # leave the meter attached and silently deaf, so the key is refused
+            # at the one place every caller lands (card click, Select button,
+            # restored intent) and the reason is said out loud.
+            self._set_dps_feedback(
+                "Option 3 (Memory Reader) is no longer usable on this game "
+                "build — use Option 1 or Option 2.",
+                getattr(self, "_DPS_FEEDBACK_ERR", "#EF4444"))
+            if hasattr(self, "log"):
+                self.log("DPS mode refused: Option 3 (Memory Reader) is no "
+                         "longer usable on this game build.")
+            self._update_dps_card_highlights()
+            return
+        # "Don't use any" is always allowed, whatever is installed: a proxy
+        # file left in the game folder must not trap capture on.
+        if mode != "off" and self._dps_proxy_blocks_non_proxy(mode):
             self._reject_dps_mode_for_proxy(mode)
             return
         # Persist the user's selection immediately, but delay touching the
@@ -93,11 +121,22 @@ states."""
                 tracker.reset_foe_max_hp()
         self._update_dps_card_highlights()
         self._refresh_dps_diagnostics()
+        if mode == "off":
+            # Said on the diagnostics feedback line too: the cards are the
+            # choice, and this line is where the outcome of a choice appears.
+            self._set_dps_feedback(
+                "DPS capture is off — no engine is attached. Pick Option 1 "
+                "or Option 2 to start recording again.", theme.MUTED)
         if hasattr(self, "log"):
-            opt_n = 1 if mode == "proxy" else 2 if mode == "injector" else 3
-            self.log(f"DPS Capture mode changed to Option {opt_n} ({mode.capitalize()}).")
+            if mode == "off":
+                self.log("DPS capture disabled — no engine attached "
+                         "(Settings > DPS).")
+            else:
+                opt_n = 1 if mode == "proxy" else 2 if mode == "injector" else 3
+                self.log(f"DPS Capture mode changed to Option {opt_n} "
+                         f"({mode.capitalize()}).")
             proc = getattr(self, "proc", None)
-            if proc:
+            if proc and mode != "off":
                 # Use only the latest asynchronous diagnostics result here.
                 # Calling detect_combat_bridge synchronously during a live mode
                 # transition was an avoidable native-process race.
@@ -240,6 +279,36 @@ states."""
         mode_badges = {k: v.upper() for k, v in self._DPS_MODE_NAMES.items()}
         proxy_installed = self._dps_proxy_installed()
 
+        # The master switch sits in Option 3's action slot: clickable while
+        # capture is on, a plain "Capture is off" state once it is off (an
+        # option card is the way back on, so a second click here would do
+        # nothing). Its slot is unfaded even though Option 3's copy is dimmed.
+        off_btn = getattr(self, "_dps_off_btn", None)
+        if off_btn is not None and _is_valid(off_btn):
+            try:
+                capture_off = (current_mode == "off")
+                off_btn.setText("✓ Capture is off" if capture_off
+                                else "✕ Don't use any")
+                off_btn.setEnabled(not capture_off)
+                off_btn.setCursor(QtCore.Qt.ArrowCursor if capture_off
+                                  else QtCore.Qt.PointingHandCursor)
+                off_btn.setStyleSheet(
+                    "QPushButton { background: rgba(245, 158, 11, 0.12); "
+                    "border: 1px solid rgba(245, 158, 11, 0.45); "
+                    "color: #FBBF24; font-weight: 800; "
+                    "border-radius: 6px; font-size: 12px; padding: 0 12px; } "
+                    "QPushButton:hover { background: rgba(245, 158, 11, 0.22); } "
+                    "QPushButton:disabled { background: rgba(255, 255, 255, 0.04); "
+                    "border-color: rgba(245, 158, 11, 0.25); color: #FBBF24; }")
+            except Exception:
+                pass
+        # Capture off has no data for either HUD window: close and lock the two
+        # switches until an engine is picked again (the meter card owns them).
+        try:
+            self._sync_dps_hud_switches_to_capture(current_mode == "off")
+        except Exception:
+            pass
+
         # Option 2's Uninject button only exists when the DLL is actually
         # detected in the running game (option 2 = injector module loaded).
         # Anything else - game closed, another mode's DLL detected - and the
@@ -258,6 +327,40 @@ states."""
                 continue
             is_active = (mode_key == current_mode)
             accent = mode_colors.get(mode_key, "#38BDF8")
+
+            if mode_key in getattr(self, "_DPS_RETIRED_MODES", frozenset()):
+                # A retired option keeps its card as the explanation, pinned
+                # muted with no hover: it must not invite a click it refuses.
+                # Its action slot holds the master OFF switch instead of a
+                # Select button (built in `_build_option3_card`), so there is
+                # no `_dps_mode_select_btns["memory"]` to repaint here.
+                try:
+                    card.setCursor(QtCore.Qt.ArrowCursor)
+                    card.setStyleSheet(
+                        f"QFrame#{card.objectName()} {{ background-color: {theme.PANEL}; "
+                        f"border: 1px solid {theme.BORDER}; border-top: 3px solid "
+                        f"rgba(239, 68, 68, 0.30); border-radius: 8px; }}")
+                    badge = (getattr(self, "_dps_mode_badges", None) or {}).get(mode_key)
+                    if badge is not None and _is_valid(badge):
+                        badge.setText(mode_badges.get(mode_key, ""))
+                        badge.setStyleSheet(
+                            "font-size: 15px; font-weight: 800; color: #F87171; "
+                            "background: rgba(255, 255, 255, 0.05); "
+                            "border: 1px solid rgba(239, 68, 68, 0.30); "
+                            "border-radius: 6px; padding: 3px 10px;")
+                    btn = (getattr(self, "_dps_mode_select_btns", None)
+                           or {}).get(mode_key)
+                    if btn is not None and _is_valid(btn):
+                        btn.setText("✕ No longer usable")
+                        btn.setEnabled(False)
+                        btn.setStyleSheet(
+                            "QPushButton { background: rgba(255, 255, 255, 0.04); "
+                            "border: 1px solid rgba(239, 68, 68, 0.30); "
+                            "color: #F87171; font-weight: 700; "
+                            "border-radius: 6px; font-size: 13px; }")
+                except Exception:
+                    pass
+                continue
 
             # Update card frame styling with header top highlight
             try:

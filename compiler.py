@@ -1,4 +1,6 @@
+import ast
 import base64
+import hashlib
 import json
 import re
 import zlib
@@ -17,9 +19,9 @@ from pathlib import Path
 # one place the package's directory name is written down.
 from game_rules import (
     RATING_ATTR_LABELS, SPARK_PROXY_FLAG_BIT, UNIQUE_FLAG_BIT, crafted_item_ids,
-    heroic_boss_items, is_guild_merchant_source, is_no_codex, is_premium_shop_id,
-    is_special_flag, is_unreleased_kind, recipe_output_ids_from_payload,
-    shop_item_ids_from_payload)
+    heroic_boss_items, is_dungeon_only_unit, is_guild_merchant_source,
+    is_no_codex, is_premium_shop_id, is_special_flag, is_unreleased_kind,
+    recipe_output_ids_from_payload, shop_item_ids_from_payload)
 
 #: The app package's directory name — written down ONCE, here, because the
 #: compiler may not import the package to ask. `tests/test_compiler.py` pins it
@@ -70,6 +72,26 @@ except (ValueError, zlib.error) as _e:
 '''
 
 
+# The Z<n> tag a zone id / unit id carries ('Z4_Almaz_Lake',
+# 'Bagon_Heavy_Z4W_2H' -> 'Z4'). The Obral Summit update added Z4, and a fixed
+# Z1/Z2/Z3 chain here filed the new realm's mobs under Skover Island.
+_ZONE_TAG_RE = re.compile(r"(?i)(?:^|[_-])z(\d+)")
+
+
+def _zone_region_tag(zone_id: str) -> str | None:
+    """Region id from a zone or unit id ('Z4'), or None when it names none.
+
+    Crimson Island folds to Z3 — the codex treats it as Ramburg even where the
+    metadata names its zones Z2_CrimsonIsland_*.
+    """
+    if not zone_id:
+        return None
+    if "Crimson" in zone_id:
+        return "Z3"
+    m = _ZONE_TAG_RE.search(zone_id)
+    return f"Z{m.group(1)}" if m else None
+
+
 def _payload_meta() -> dict:
     """Provenance stamp embedded in every compiled shim: which game-data
     version this payload was built from. `data_version` mirrors
@@ -102,6 +124,121 @@ def _payload_meta() -> dict:
     }
 
 
+def _read_shim_payload(path: Path):
+    """Payload of an already-written shim, or None if there is not one yet.
+
+    Parsed rather than regex'd: the payload is a chain of byte literals, and
+    only the assignment target tells them apart from any other literal in the
+    module.
+    """
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "_PAYLOAD"
+                for target in node.targets):
+            chunks = [n.value for n in ast.walk(node.value)
+                      if isinstance(n, ast.Constant) and isinstance(n.value, bytes)]
+            try:
+                payload = base64.b85decode(b"".join(chunks))
+                return json.loads(zlib.decompress(payload).decode("utf-8"))
+            except Exception:
+                return None
+    return None
+
+
+def _shim_row_index(payload: dict) -> dict:
+    """{collection: {row id: row digest}} for every id-bearing row list.
+
+    The delta needs the row BODY, not only its id: a flag-only build (the Z4
+    `is_dungeon` dungeon fix flipped 45 rows) adds and removes nothing, and
+    comparing id sets alone then announced "no changes" about a shim that had
+    just changed 45 rows. Rows are keyed and digested exactly as the old id
+    walk keyed them, so a list whose rows carry no id is still skipped instead
+    of being reported positionally on every reorder.
+
+    Nested one level, because raw_locs stores {"mob_locs": {"mobs": [...]}}.
+    """
+    found = {}
+
+    def walk(name: str, value) -> None:
+        if isinstance(value, list):
+            digests = {}
+            for row in value:
+                if not isinstance(row, dict):
+                    continue
+                rid = row.get("id", row.get("name"))
+                if rid is None:
+                    continue
+                body = json.dumps(row, sort_keys=True, ensure_ascii=False, default=str)
+                digests[str(rid)] = hashlib.sha1(body.encode("utf-8")).hexdigest()
+            if digests:
+                found[name] = digests
+        elif isinstance(value, dict):
+            for k, v in value.items():
+                walk(f"{name}.{k}" if name else str(k), v)
+
+    for key, value in payload.items():
+        if key == "__meta__":
+            continue
+        walk(str(key), value)
+    return found
+
+
+def _delta_report(old_payload, new_payload):
+    """(headline, detail lines): this shim against the copy it replaces.
+
+    Ids AND row bodies. Ids alone answer "what appeared or vanished", but the
+    builds that matter here also rewrite values in place — the Z4 dungeon fix
+    flipped `is_dungeon` on rows without touching one id, and an id-only delta
+    called that "no changes". Content edits are reported as "~N changed", so a
+    rebuild states what moved even when the row count does not.
+    """
+    if old_payload is None:
+        return " | first copy, nothing to compare", []
+    old_index, new_index = _shim_row_index(old_payload), _shim_row_index(new_payload)
+    rows, seen = [], {}
+    for name, new_digests in new_index.items():
+        # A collection the previous shim did not have AT ALL is the biggest
+        # change there is — the new zone (Z4) arrived as a whole new list and
+        # the old `continue` swallowed it, so a build that added 45 rows
+        # still printed 'no changes' and looked like the update never came.
+        old_digests = old_index.get(name) or {}
+        added, removed = set(new_digests) - set(old_digests), set(old_digests) - set(new_digests)
+        changed = sum(1 for rid in new_digests.keys() & old_digests.keys()
+                      if new_digests[rid] != old_digests[rid])
+        if not added and not removed and not changed:
+            continue
+        fingerprint = (frozenset(added), frozenset(removed), len(new_digests), changed)
+        if fingerprint in seen:
+            # Same ids twice (raw_skills carries "skills" and "skill_rows"):
+            # report it once, under the plainer of the two names.
+            entry = rows[seen[fingerprint]]
+            if len(name) < len(entry[0]):
+                entry[0] = name
+            continue
+        seen[fingerprint] = len(rows)
+        rows.append([name, len(old_digests), len(new_digests), len(added), len(removed), changed])
+    if not rows:
+        return " | no changes", []
+    lines = []
+    for name, old_len, new_len, added, removed, changed in rows:
+        note = f"+{added} new, -{removed} removed"
+        if changed:
+            note += f", ~{changed} changed"
+        lines.append(f"    {name:22} {old_len:>6} -> {new_len:<6} ({note})")
+    totals = []
+    added_total = sum(r[3] for r in rows)
+    removed_total = sum(r[4] for r in rows)
+    changed_total = sum(r[5] for r in rows)
+    if added_total or removed_total:
+        totals.append(f"+{added_total} new, -{removed_total} removed")
+    if changed_total:
+        totals.append(f"~{changed_total} row{'s' if changed_total != 1 else ''} changed")
+    return " | " + ", ".join(totals), lines
+
 def _write_embedded_data(output_dir: Path, stem: str, payload: dict,
                          dev_dir: Path | None = None) -> None:
     """Write {stem}.py (embedded payload), plus {stem}.json as a dev-only
@@ -111,15 +248,21 @@ def _write_embedded_data(output_dir: Path, stem: str, payload: dict,
     payload = dict(payload)
     payload["__meta__"] = _payload_meta()
     p = output_dir / f"{stem}.py"
+    previous = _read_shim_payload(p) if p.exists() else None
     p.write_text(_embed_shim(stem, payload), encoding="utf-8")
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    headline, details = _delta_report(previous, payload)
     if dev_dir is None:
-        print(f"Written: {p.name} ({len(raw) / 1024:.0f} KB)")
+        print(f"Written: {p.name} ({len(raw) / 1024:.0f} KB){headline}")
+        for line in details:
+            print(line)
         return
     dev_dir.mkdir(parents=True, exist_ok=True)
     json_p = dev_dir / f"{stem}.json"
     json_p.write_bytes(raw)
-    print(f"Written: {p.name} (+{json_p.name} dev copy in {dev_dir.name}/, {len(raw) / 1024:.0f} KB)")
+    print(f"Written: {p.name} (+{json_p.name} dev copy in {dev_dir.name}/, {len(raw) / 1024:.0f} KB){headline}")
+    for line in details:
+        print(line)
 
 
 # --- the shared-rules bundle ------------------------------------------------#
@@ -598,11 +741,10 @@ def _compile_standard_sheets(data_new: Path, data_clean: Path,
                         uid = line.get("id")
                         rid = unit_region_map.get(uid)
                         if not rid:
-                            if "_D_" in uid or uid.endswith("_D") or uid.startswith("D_") or "Z1D" in uid or "Z2D" in uid or "Z3D" in uid:
+                            if "_D_" in uid or uid.endswith("_D") or uid.startswith("D_"):
                                 rid = "Dungeon"
-                            elif "Z3" in uid: rid = "Z3"
-                            elif "Z2" in uid: rid = "Z2"
-                            elif "Z1" in uid: rid = "Z1"
+                            else:
+                                rid = _zone_region_tag(uid)
                         row["region"] = rid
                 elif name == "zone":
                     zname = line.get("name") or (line.get("texts") or {}).get("name") or KNOWN_REGION_NAMES.get(line.get("id"))
@@ -817,6 +959,97 @@ def _compile_loc_datasets(data_new: Path, data_clean: Path) -> dict:
     return out
 
 
+def _dungeon_boss_from_poi(d: dict, mob_names: dict[str, str]) -> tuple[str, str]:
+    """(boss id, boss name) for a dungeon row that does not state its boss.
+
+    A row's own POI id says which boss the dungeon holds:
+    `Z4_POI_Boss_BagonKing_POI_Def` ("Yet'Ibear's Throne") ships with no
+    `boss_id`, but its id names `BagonKing` and its own mob roster lists
+    that unit — so the boss is a fact of the row, not a guess made here.
+    Nothing is taken unless the id segment and the roster (or the codex row)
+    agree; a row the sheets leave bossless stays bossless.
+    """
+    tail = str(d.get("id") or "").split("POI_Boss_", 1)
+    if len(tail) != 2:
+        return "", ""
+    bid = tail[1]
+    for suffix in ("_POI_Def", "_POI"):
+        if bid.endswith(suffix):
+            bid = bid[:-len(suffix)]
+            break
+    roster = {mid for mid in (d.get("mobs") or []) if isinstance(mid, str)}
+    if bid not in roster and bid not in mob_names:
+        return "", ""
+    return bid, mob_names.get(bid, "")
+
+
+def _merge_codex_dungeons(rows: list[dict], data_new: Path,
+                          data_clean: Path) -> list[dict]:
+    """The Dungeons payload, built from BOTH sheets.
+
+    `dungeons.json` is the world scan; `codex.json`'s dungeons list is the
+    dumper's boss roster. Neither is complete on its own, and the payload
+    used to ship only what the scan happened to catch:
+
+      * `Z4_POI_Boss_Yetina` ("Yetina's Den") has NO world row — the sheet
+        files the boss room only in codex.json — so neither the Codex
+        Dungeons tab nor the gear Dungeons pane ever showed it.
+      * `Z4_POI_Boss_BagonKing_POI_Def` ("Yet'Ibear's Throne") ships with
+        no boss on its map row, so its Codex row drew a bare `?` in place
+        of the boss name and its gear group could resolve no boss at all
+        (see `_dungeon_boss_from_poi`).
+
+    A row that already states its boss is left exactly as it ships, and a
+    codex row only adds a dungeon the scan has no row for at all.
+    """
+    codex_rows: list[dict] = []
+    for p in (data_clean / "codex.json", data_new / "codex.json"):
+        if not p.exists():
+            continue
+        try:
+            codex_rows = (json.loads(p.read_text(encoding="utf-8"))
+                          .get("dungeons") or [])
+        except Exception:
+            codex_rows = []
+        break
+    mob_names: dict[str, str] = {}
+    for c in codex_rows:
+        for m in c.get("mobs") or []:
+            if isinstance(m, dict) and m.get("id"):
+                mob_names[m["id"]] = m.get("name") or ""
+    out = list(rows)
+    for d in out:
+        if d.get("boss_id") or d.get("boss_name"):
+            continue
+        bid, bname = _dungeon_boss_from_poi(d, mob_names)
+        if bid:
+            d["boss_id"], d["boss_name"] = bid, bname
+    by_id = {d.get("id"): d for d in out if d.get("id")}
+    for c in codex_rows:
+        cid = c.get("id")
+        if not cid or cid in by_id:
+            continue
+        row = {
+            "id": cid,
+            "name": c.get("name") or "",
+            "level": c.get("level"),
+            "boss_id": c.get("boss_id") or "",
+            "boss_name": c.get("boss_name") or "",
+            "entrance_zone": c.get("entrance_zone"),
+            "dungeon_loc": c.get("dungeon_loc"),
+            "mobs": [m.get("id") if isinstance(m, dict) else m
+                     for m in (c.get("mobs") or [])],
+            "kind": "dungeon",
+            "is_rift": bool(c.get("is_rift")),
+        }
+        if not row["boss_id"]:
+            row["boss_id"], row["boss_name"] = _dungeon_boss_from_poi(
+                row, mob_names)
+        by_id[cid] = row
+        out.append(row)
+    return out
+
+
 def compile_to_py(raw_data_path: Path, manifest_path: Path, output_file: Path,
                   dev_dir: Path | None = None):
     """
@@ -854,12 +1087,8 @@ def compile_to_py(raw_data_path: Path, manifest_path: Path, output_file: Path,
                     if entry.get("unit"):
                         uids.append(entry.get("unit"))
                     
-                    rid = entry.get("region")
                     zone = entry.get("zone", "") or ""
-                    if "CrimsonIsland" in zone or "Ramburg" in zone:
-                        rid = "Z3"
-                    elif any(k in zone for k in ("Azuram", "Nescent", "Krisomal", "Eksod")):
-                        rid = "Z2"
+                    rid = _zone_region_tag(zone) or entry.get("region")
                     
                     if rid:
                         for uid in uids:
@@ -1082,6 +1311,10 @@ def compile_to_py(raw_data_path: Path, manifest_path: Path, output_file: Path,
 
     # 4b. Map Location datasets compilation (POI, Chesto, Gatherables, Orbs, Dungeons)
     all_data.update(_compile_loc_datasets(data_new, data_clean))
+    # 4c. Dungeons from BOTH sheets: the world scan's rows plus the
+    # dumper's boss roster (see _merge_codex_dungeons)
+    all_data["dungeons"] = _merge_codex_dungeons(
+        all_data.get("dungeons") or [], data_new, data_clean)
 
     # 5. Atlas sprite-sheet coordinates (Merged into specific modules)
     enemies_atlas = _load_atlas_map(atlas_dir, "enemies")
@@ -1133,6 +1366,12 @@ def compile_to_py(raw_data_path: Path, manifest_path: Path, output_file: Path,
         try:
             c_order = json.loads(codex_order_p.read_text(encoding="utf-8"))
             all_coords = {}
+            # Per-zone split of the same rows. A shared mob (`Elemental_Z2W_Lava`
+            # is a Z2 world spawn Mountain Core reuses as its boss) is listed by
+            # the game in BOTH zone tabs, but a row only names the spawns of the
+            # zone it sits in. Merging every row per uid painted the 29 Z2 cave
+            # spawns on the Z4 tab's map, so each tab reads its own zone's rows.
+            coords_by_zone: dict[str, dict[str | None, list]] = {}
             for fname, key in [("mob_locs.json", "mobs"), ("critter_locs.json", "critters")]:
                 p = data_new / fname
                 if p.exists():
@@ -1140,6 +1379,7 @@ def compile_to_py(raw_data_path: Path, manifest_path: Path, output_file: Path,
                     for entry in ml_data.get(key, []):
                         uids = set(entry.get("units", []))
                         if entry.get("unit"): uids.add(entry.get("unit"))
+                        ztag = _zone_region_tag(entry.get("zone") or "") or entry.get("region")
                         for uid in uids:
                             if not uid: continue
                             if uid not in all_coords: all_coords[uid] = []
@@ -1148,6 +1388,9 @@ def compile_to_py(raw_data_path: Path, manifest_path: Path, output_file: Path,
                             c = {"x": round(wp["x"], 4), "y": round(wp["y"], 4)}
                             if c not in all_coords[uid]:
                                 all_coords[uid].append(c)
+                            per = coords_by_zone.setdefault(uid, {}).setdefault(ztag, [])
+                            if c not in per:
+                                per.append(c)
 
             unit_map = {u["id"]: u for u in all_data.get("units", [])}
 
@@ -1209,7 +1452,10 @@ def compile_to_py(raw_data_path: Path, manifest_path: Path, output_file: Path,
                     tp = u.get("type", "Unknown")
                     disp_name = u.get("name") or nm
 
-                    nu = {"id": uid, "name": disp_name, "type": tp}
+                    # `zone` is the tab this entry sits in, baked so a card
+                    # resolves its pins from ITS region even while another tab
+                    # (or a cross-region search) is the open one.
+                    nu = {"id": uid, "name": disp_name, "type": tp, "zone": zone}
                     is_boss = u.get("isBoss")
                     if is_boss: nu["is_boss"] = True
                     if u.get("isElite"): nu["is_elite"] = True
@@ -1227,7 +1473,13 @@ def compile_to_py(raw_data_path: Path, manifest_path: Path, output_file: Path,
                     # wrongly flagged named world mobs (Sparkling variants,
                     # brawlers, patrol dogs, Crimson captains) as dungeon mobs
                     # even though they spawn in the open world.
-                    is_dungeon = uid in dungeon_ids or any(k in uid for k in ("_Z1D_", "_Z2D_", "_Z3D_"))
+                    # Dungeon-ONLY, not "appears in a dungeon": the shared
+                    # rule (game_rules.is_dungeon_only_unit) keeps the world
+                    # variants out - `Bear_Z4W` has 15 open-world spawns and
+                    # must not be drawn as a dungeon gate (nor hide behind a
+                    # Bosses-tab flag) just because an instance lists it too.
+                    is_dungeon = is_dungeon_only_unit(
+                        uid, uid in dungeon_ids, all_coords.get(uid))
                     # ...except: a unit carrying the Dungeon bit that has NO
                     # open-world spawn at all is instance/event-only (FS/event
                     # variants, soulstone demons, dungeon elites like the Slick
@@ -1263,7 +1515,18 @@ def compile_to_py(raw_data_path: Path, manifest_path: Path, output_file: Path,
                     # - removed 2026-09-27 alongside v0.3.2's
                     # ICON_DUNGEON/ICON_SPARK constants (commit 92959ec), same
                     # never-read history.
-                    coords = all_coords.get(uid, [])
+                    # Only THIS tab's zone's spawns. The in-game order lists a
+                    # shared mob under every tab it spawns in (`Elemental_Z2W_
+                    # Lava` sits in Z2, Z4 and the Bosses tab as Mountain
+                    # Core's boss), while its rows only carry the Z2 cave — so
+                    # reading every row per uid drew another region's dots on the
+                    # Z4 card. A row with no zone tag stays on every tab: it
+                    # doesn't say which zone it belongs to.
+                    per_zone = coords_by_zone.get(uid) or {}
+                    if per_zone:
+                        coords = per_zone.get(zone) or per_zone.get(None) or []
+                    else:
+                        coords = all_coords.get(uid, [])
                     # Curated codex.json can supply spawn coords the game dump
                     # misses (e.g. a named mob standing next to its sibling).
                     if not coords:
@@ -1330,6 +1593,7 @@ def compile_to_py(raw_data_path: Path, manifest_path: Path, output_file: Path,
                         if item.get("drops_from"): entry["drops_from"] = item["drops_from"]
                         if item.get("group"): entry["group"] = item["group"]
                         if item.get("kind"): entry["kind"] = item["kind"]
+                        if item.get("shop"): entry["shop"] = True
                         if item.get("lvl") is not None: entry["lvl"] = item["lvl"]
                         if item.get("mob_id"): entry["mob_id"] = item["mob_id"]
                         if item.get("drop_mob"): entry["drop_mob"] = item["drop_mob"]
@@ -1403,19 +1667,22 @@ def compile_to_py(raw_data_path: Path, manifest_path: Path, output_file: Path,
                     # Bosses do NOT drop Spark Dust in the game (verified: none of
                     # the spark-dust loot tables are boss tables) — the spark badge
                     # on boss cards was a false positive.
+                    coords = all_coords.get(bid, [])
                     b_entry = {
                         "id": bid,
                         "name": nm,
                         "type": dname,
                         "is_boss": True,
                         "level": d.get("level"),
-                        "is_dungeon": True
+                        # Dungeon-ONLY, same rule as the zone rows: a unit the
+                        # open world also spawns keeps its world pins and gets
+                        # the entrance added as one extra pin at runtime.
+                        "is_dungeon": is_dungeon_only_unit(bid, True, coords)
                     }
                     if is_r: b_entry["is_rift"] = True
                     if d_loc:
                         b_entry["dungeon_loc"] = d_loc
                         b_entry["dungeon_name"] = dname
-                    coords = all_coords.get(bid, [])
                     if coords: b_entry["coords"] = coords
                     bosses_mobs.append({k: v for k, v in b_entry.items() if v is not False and v is not None and v != "" and v != []})
 
@@ -1424,19 +1691,19 @@ def compile_to_py(raw_data_path: Path, manifest_path: Path, output_file: Path,
                     mid = m.get("id") if isinstance(m, dict) else m
                     u = unit_map.get(mid, {})
                     nm = (m.get("name") if isinstance(m, dict) else None) or u.get("name") or mid
+                    coords = all_coords.get(mid, [])
                     m_entry = {
                         "id": mid,
                         "name": nm,
                         "type": dname,
                         "level": d.get("level"),
-                        "is_dungeon": True
+                        "is_dungeon": is_dungeon_only_unit(mid, True, coords)
                     }
                     if u.get("isElite"): m_entry["is_elite"] = True
                     if is_r: m_entry["is_rift"] = True
                     if d_loc:
                         m_entry["dungeon_loc"] = d_loc
                         m_entry["dungeon_name"] = dname
-                    coords = all_coords.get(mid, [])
                     if coords: m_entry["coords"] = coords
                     bosses_mobs.append({k: v for k, v in m_entry.items() if v is not False and v is not None and v != "" and v != []})
 

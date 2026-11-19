@@ -46,7 +46,11 @@ class DpsOverlay(OverlayWindow):
     log = QtCore.Signal(str)
 
     def __init__(self, model, settings, parent=None):
-        super().__init__("Top DPS", settings, geo_key="dps", parent=parent)
+        # "DPS HUD", not "Top DPS": the window has been the meter plus the
+        # capture badge and the mode pill for a while, and the entity window
+        # (and Settings) now call it the same thing, so a reader does not have
+        # to map two names onto one window.
+        super().__init__("DPS HUD", settings, geo_key="dps", parent=parent)
         install_dense_chrome(self)     # dense meter: more rows fit
         install_dps_sources(self, model, settings)
         self._page_key = "settings:dps"

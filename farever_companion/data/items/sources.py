@@ -1313,6 +1313,15 @@ def mog_exchange() -> tuple[dict, ...]:
     return tuple(out)
 
 
+# Item types the sheet ships as real pieces but whose rows have no source: the
+# Z4 bag and demon sigils joined the sheet with no loot table behind them, and
+# a toy weapon is gear you equip (Snowball). They get the TODO readout below
+# instead of a blank "no sources" line; mounts/gliders deliberately do not
+# (they are family representatives, not missing rows).
+_SHIPPED_NO_SOURCE_TYPES = frozenset({"Bag", "AugmentDemon",
+                                      "AugmentDemonSigil", "ToyWeapon"})
+
+
 @lru_cache(maxsize=None)
 def no_source_reason(item_id: str) -> str:
     """The human reason an item's Drops From is empty, so the page says WHY
@@ -1443,9 +1452,15 @@ def no_source_reason(item_id: str) -> str:
         if kin:
             return ("Unused base row — never dropped or crafted; the "
                     f"obtainable rings are {', '.join(kin)}.")
-    # Everything else gets the plain readout — no invented mechanics text:
-    # the mount/glider family, the WorldLoot gear and the generic non-gear
-    # fallback all just say the scan recorded no sources.
+    # Equipable gear with no mechanism above is the update's own gap: the game
+    # ships the piece (name, stats, skills) but no loot table hands it out
+    # yet. Say that plainly — a bare "no sources" implies the data is complete
+    # and the piece just isn't used, which is not what the sheet says. Mounts,
+    # gliders and non-gear keep the plain readout below.
+    if (itype in _GEAR_TYPES or itype in _SHIPPED_NO_SOURCE_TYPES) \
+            and itype not in ("Mount", "GearGlider"):
+        return ("UNRELEASED — no drop source in the current game data "
+                "(TODO: the piece is not in any loot table yet).")
     return "No drop sources found."
 
 
@@ -1729,9 +1744,11 @@ def _generation_roll_rungs(level: int | None) -> frozenset[str]:
 def _dungeon_weapon_levels() -> dict[str, int]:
     """Signature-weapon id -> the highest level that drops it: its bosses'
     dungeon levels (a weapon shared by two bosses rolls at the higher one).
-    A boss the dungeon sheet never claims (rift demons) falls back to its
-    unit level; a weapon with neither keeps no level and rolls nothing.
-    Live-read, so a patch that re-levels a dungeon moves the rungs."""
+    A source the dungeon sheet never claims (rift demons, or an entrance
+    twin that carries a boss's weapon rows) falls back to its unit level,
+    but never overrides a dungeon boss's level for the same weapon; a weapon
+    with neither keeps no level and rolls nothing. Live-read, so a patch
+    that re-levels a dungeon moves the rungs."""
     from .. import dungeons
     by_boss: dict[str, int] = {}
     for d in dungeons.load_dungeons():
@@ -1740,13 +1757,19 @@ def _dungeon_weapon_levels() -> dict[str, int]:
         if bid and isinstance(lvl, int):
             by_boss[bid] = max(by_boss.get(bid, 0), lvl)
     units = _unit_levels()
-    out: dict[str, int] = {}
+    boss_lvls: dict[str, int] = {}
+    other_lvls: dict[str, int] = {}
     for bid, iids in _boss_weapon_ids().items():
-        lvl = by_boss.get(bid) or units.get(bid)
+        lvl = by_boss.get(bid)
+        target = boss_lvls if lvl is not None else other_lvls
+        if lvl is None:
+            lvl = units.get(bid)
         if not isinstance(lvl, int):
             continue
         for iid in iids:
-            out[iid] = max(out.get(iid, 0), lvl)
+            target[iid] = max(target.get(iid, 0), lvl)
+    out = dict(other_lvls)
+    out.update(boss_lvls)      # a dungeon boss's level beats a non-boss source
     return out
 
 
@@ -2868,7 +2891,14 @@ def epic_cache(faction: str, claimed: frozenset[str] = frozenset()) -> dict:
 @lru_cache(maxsize=1)
 def _boss_weapon_ids() -> dict[str, tuple[str, ...]]:
     """Boss id -> signature weapon item ids: weapon-type gear whose drop
-    rows reference the boss as a source (each boss rolls its own 2)."""
+    rows reference the boss as a source (each boss rolls its own 2).
+
+    A dungeon's weapons can be filed under its ENTRANCE unit instead:
+    Ismud's Hot Springs' boss is `Yetiri`, while both of its weapons drop
+    from `YetiriEntrance` — the two units read the same display name
+    ('Yet'Iri Anri'). A boss with no rows of its own adopts the weapons of
+    its same-display-name twins; without that it read as carrying no
+    weapons and the Z4 section left its dungeon out entirely."""
     srcs = _sources()
     out: dict[str, list[str]] = {}
     for iid, it in _data().get("items", {}).items():
@@ -2880,6 +2910,20 @@ def _boss_weapon_ids() -> dict[str, tuple[str, ...]]:
             s = srcs[dr["s"]] if 0 <= dr["s"] < len(srcs) else {}
             if s.get("kind") == "unit" and s.get("id"):
                 out.setdefault(s["id"], []).append(iid)
+    from .. import dungeons
+    by_name: dict[str, list[str]] = {}
+    for uid, iids in out.items():
+        nm = str(names.unit_name(uid) or "").strip().casefold()
+        if nm:
+            by_name.setdefault(nm, []).extend(iids)
+    for d in dungeons.load_dungeons():
+        bid = d.get("boss_id")
+        if not bid or bid in out:
+            continue
+        nm = str(names.unit_name(bid) or "").strip().casefold()
+        twins = by_name.get(nm) or ()
+        if twins:
+            out[bid] = list(dict.fromkeys(twins))
     return {k: tuple(v) for k, v in out.items()}
 
 
@@ -2899,16 +2943,14 @@ def _unit_faction(unit_id: str) -> str:
 
 
 def _dungeon_label(d: dict) -> str:
-    """A dungeon's display name: `ingame_name` whenever the sheet spells
-    one out ('Crimson Sacristy'), else its `name`. The two Nightling rifts
-    are the only rows whose `ingame_name` is the raw key ('maat' /
-    'shaarlize') while `name` carries the real title, so a single-token
-    value falls back to it rather than printing the key."""
-    ig = str(d.get("ingame_name") or "").strip()
-    nm = str(d.get("name") or "").strip()
-    if ig and (" " in ig or not nm):
-        return ig
-    return nm or ig
+    """A dungeon's display name — `dungeons.display_name` is the rule.
+
+    Kept as a local name because every call site in this module reads it;
+    the minimap's hover text asks the same function, so the Dungeons tab
+    and a hovered gate can never disagree about what an instance is
+    called."""
+    from .. import dungeons
+    return dungeons.display_name(d)
 
 
 # Heroic-mode Infusion Patterns: one guaranteed drop per heroic boss, on
@@ -3083,6 +3125,20 @@ def heroic_infusions() -> tuple[dict, ...]:
     return tuple(out)
 
 
+def item_unreleased(item_id: str) -> bool:
+    """True when the game ships the item but no sheet hands it out yet.
+
+    One rule, one place: the reason line is the TODO branch above ('UNRELEASED —
+    no drop source in the current game data'). A piece stops being unreleased
+    the moment a scan records a real source for it — no id list to maintain.
+    Mounts/gliders are excluded by that branch on purpose (they are family
+    representatives, not missing rows).
+    """
+    if not item_id or has_drops(item_id):
+        return False
+    return no_source_reason(item_id).startswith("UNRELEASED — no drop source")
+
+
 def shared_source(group: dict) -> dict:
     """Where a faction group's SHARED pool actually comes from, read from
     the pool's own resolved rows rather than declared for it.
@@ -3199,6 +3255,156 @@ def dungeon_drop_groups() -> tuple[dict, ...]:
                 # the family's Epic pieces no boss of its own dungeons drops
                 "epic_unknown": tuple(i for i in _epic_set_ids(table)
                                       if i not in claimed),
+            })
+    return tuple(out)
+
+
+# --- the Z4 dungeon section (Obral Summit) -------------------------------
+# "Obral Summit" is the ZONE's name (assets/data/zone.json: Z4 -> Obral
+# Summit), not a faction — the mobs and bosses of its dungeons carry the
+# game's own factions, `Swarowl` (the Blackbird clan: Gustwind Canyon) and
+# `Bagon` (Mountain Core, Crystalline Galleries, Yet'Ibear's Throne,
+# Yetina's Den). So the section is split the way the Infusions tab already
+# splits it, one group per REAL faction, and each carries the same TODO:
+# the patch ships no set or Epic loot table for either of them. Kept OUT of
+# `dungeon_drop_groups` on purpose — that tuple is the five ITEM-SHEET set
+# families and its shared-pool contract is asserted against exactly those
+# five.
+@lru_cache(maxsize=1)
+def _z4_dungeons() -> tuple[tuple[str, str], ...]:
+    """(faction, dungeon id) for every Z4 dungeon, read from the payload.
+
+    A hand list of three rows used to sit here and went stale the moment
+    the patch added Crystalline Galleries, Yet'Ibear's Throne and
+    Egglektra's Nest — none of them ever reached the gear Dungeons pane
+    (and Yetina's Den had no dungeon row to resolve against at all). The
+    rule is `dungeon_drop_groups`'s: a dungeon belongs to its BOSS unit's
+    faction. One row per BOSS: the pane keys its boss rows by the boss, so
+    a second row would replace the first (and list its weapons twice on
+    the tiles); the doors a boss guards ride the row instead (`doors` in
+    `z4_dungeon_groups`), so Yetina's Den stays visible next to
+    Crystalline Galleries. The row leaves the plottable entrance (then the
+    higher level) as the row's own dungeon; a row the sheets give no boss,
+    or a boss with no faction, is skipped rather than filed under a guess,
+    and the five ITEM-SHEET families stay with `dungeon_drop_groups`.
+    """
+    from .. import dungeons as _d
+    # one row per BOSS again: two Z4 dungeons can guard the same one
+    # (Crystalline Galleries and Yetina's Den are both Yet'Ina's), and the
+    # pane keys its boss rows by the boss. List the door the app can point
+    # to — one with a plottable `dungeon_loc`, then the higher level —
+    # while `z4_dungeon_groups` keeps every door on that row.
+    best: dict[tuple[str, str], tuple[tuple[int, int], str]] = {}
+    for d in _d.load_dungeons():
+        if _d.zone_tag(d) != "Z4":
+            continue
+        bid = d.get("boss_id") or ""
+        if not bid:
+            continue
+        fac = _unit_faction(bid)
+        if not fac or fac in _FACTION_SET_TABLES:
+            continue
+        # the family's chip label, spelled like the item-sheet families
+        key = (fac.title(), bid)
+        rank = (1 if d.get("dungeon_loc") else 0, d.get("level") or 0)
+        if key not in best or rank > best[key][0]:
+            best[key] = (rank, d["id"])
+    return tuple(sorted((fac, did)
+                        for (fac, _bid), (_rank, did) in best.items()))
+
+# What the dump can and cannot say about the Z4 pool. The PIECES are real
+# rows (23 Rare set pieces per faction, the same armour-only shape the four
+# old families use), and the token that hands them out is real too — the
+# `Swarowls` mob table rolls WorldLoot at 0.01/0.05 and `WorldCrate` at 0.35.
+# What is NOT in the dump is the pool's SIZE, so unlike Manfish/Kobold/Bee/
+# Crimson no per-piece chance can be derived (`_DUNGEON_POOL_SIZES` is a hand
+# fact from the game's token expansion, and there is no such expansion for
+# Z4). The pool is per FACTION, which is why both of a family's dungeons
+# hand out the same pieces. Neither faction ships `_E` heroic twins either
+# (0 rows), so there is no Epic set to list.
+Z4_POOL_NOTE = (
+    "One pool per faction, so every dungeon of the family hands out the "
+    "same pieces. The sheet has the set but not the pool's size, so there "
+    "are no per-piece odds to quote — and no heroic Epic twins ship yet.")
+Z4_TODO = ("TODO — the item sheet carries no set pieces for this faction yet, "
+           "so there is nothing to list.")
+
+
+@lru_cache(maxsize=1)
+def z4_dungeon_groups() -> tuple[dict, ...]:
+    """The Dungeons tab's Z4 section: one group per real faction, same shape
+    as a `dungeon_drop_groups` entry. Bosses and their signature weapons
+    come from the sheets' 1% rolls (Mary'Lyn's and Yet'Iri Anri's pairs); a
+    boss the sheets give no weapon rows at all — neither its own nor its
+    entrance twin's — would need an invented table, which is a claim the
+    data does not make, so that boss is left out of the tab entirely
+    instead of drawn as a "TODO — no loot table" row, and it appears as
+    soon as the scan records its table. The
+    shared set IS real (23 Rare pieces per faction, armour
+    only) and is listed; `pool_note` states what the dump cannot: the pool
+    is per faction (so the family's dungeons share it) but its size — and so
+    the per-piece odds — is not in the sheet. `todo` only survives for a
+    family the sheet gives no pieces at all."""
+    from .. import dungeons
+    weapons = _boss_weapon_ids()
+    infusions = heroic_infusion_by_boss()
+    rows = {d.get("id"): d for d in dungeons.load_dungeons()}
+    out = []
+    for faction in dict.fromkeys(f for f, _ in _z4_dungeons()):
+        bosses = []
+        for fac, did in _z4_dungeons():
+            if fac != faction:
+                continue
+            d = rows.get(did) or {}
+            bid = d.get("boss_id") or ""
+            if not bid:
+                continue
+            # every DOOR the boss guards: a second dungeon of the same
+            # boss would replace its boss-keyed row, so both names ride
+            # the one row instead of one being dropped
+            doors = tuple(sorted({
+                _dungeon_label(x) for x in rows.values()
+                if x.get("boss_id") == bid}))
+            bosses.append({
+                "boss_id": bid,
+                "boss": d.get("boss_name") or bid,
+                "dungeon": _dungeon_label(d),
+                "doors": doors,
+                "level": d.get("level"),
+                "weapons": sorted(weapons.get(bid, ())),
+                "infusion": infusions.get(bid, ""),
+                "epic": (),
+            })
+        # a boss with no loot table has nothing this pane can describe: its
+        # row could only say "TODO — no loot table", and its dungeon would
+        # name a place whose drops are unknown. Leave it out, so the tab
+        # carries only the dungeons the data knows — and it comes back the
+        # moment the scan records its table.
+        bosses = [b for b in bosses
+                  if b["weapons"] or b["epic"] or b.get("infusion")]
+        bosses.sort(key=lambda b: (b.get("level") or 0, b["boss"]))
+        # the family's shared set: every Rare set piece the item sheet tags
+        # with this faction, minus the weapons (which are the bosses' own
+        # signature drops) — the same rule `dungeon_drop_groups` applies via
+        # the gear-table index, which has no Z4 table to read here
+        shared = []
+        for iid, it in (_data().get("items") or {}).items():
+            if (it.get("faction") or "").lower() != faction.lower():
+                continue
+            # armour slots only: the faction tag also sits on the signature
+            # weapons and on the family's Infusion Patterns
+            if _is_crafted(iid) or category(it.get("type")) != "Armor":
+                continue
+            shared.append(iid)
+        shared.sort(key=_set_sort_key)
+        if bosses:
+            out.append({
+                "faction": faction,
+                "bosses": tuple(bosses),
+                "shared": tuple(shared),
+                "epic_unknown": (),
+                "pool_note": Z4_POOL_NOTE if shared else "",
+                "todo": "" if shared else Z4_TODO,
             })
     return tuple(out)
 

@@ -235,7 +235,10 @@ def _record_sort_key(rec: BossRecord):
 #: 3 = the sidecar gained the recorded PARTY and the client BUILD
 #:     (`party`/`party_size`/`game_version`), so a fights list can say who was
 #:     present and which patch a log came from without opening it.
-SUMMARY_VERSION = 3
+#: 4 = the sidecar gained `kinds` - every session kind the log holds - so the
+#:     Fights list's Test Dummy filter can fold a boss/trash log it can prove
+#:     holds no dummy fight, instead of leaving every log on screen.
+SUMMARY_VERSION = 4
 
 #: How many party NAMES a sidecar carries. The list is bounded because it is
 #: written into `index.json` once per LOG and read on every draw of the list: a
@@ -324,14 +327,26 @@ def summarize(sessions) -> dict:
     `party_size` is the true count) and the build of its newest session, with
     `game_versions` naming more than one only when the log straddles a patch.
     Both are omitted, never zeroed, for a log archived before they were
-    captured. Pure: no disk, no Qt.
+    captured.
+
+    `kinds` lists every session kind the log HOLDS - damaging or not - because
+    the Fights list's Test Dummy filter asks "does this file hold a dummy
+    fight?" about a collapsed row that must not be parsed. Archives are written
+    per kind (`dummy.json.gz`, `trash.json.gz`, one file per boss), so this is
+    an exact answer, and a row indexed before the key existed simply has none
+    (`combat_fights_list._filter_verdict` then keeps its row, never hides it on
+    a guess). Pure: no disk, no Qt.
     """
     fights = 0
     best_damage = 0.0
     best_duration = 0.0
     has_failure = False
     bosses: dict[str, dict] = {}
+    kinds: set[str] = set()
     for s in sessions or ():
+        kind = (getattr(s, "kind", "") or "").lower()
+        if kind:
+            kinds.add(kind)
         damage = float(getattr(s, "group_damage", 0.0) or 0.0)
         if damage <= 0.0:
             continue                      # a fight that dealt nothing says nothing
@@ -382,6 +397,7 @@ def summarize(sessions) -> dict:
     return {"version": SUMMARY_VERSION, "fights": fights,
             "best_damage": best_damage, "best_duration": best_duration,
             "has_failure": has_failure, "bosses": bosses,
+            "kinds": sorted(kinds),
             **_party_and_build(sessions)}
 
 

@@ -1,9 +1,11 @@
 """UI structural guards: utility helpers, mixin/inheritance audit, and
 open_overlay persistence hygiene."""
 import ast
+import io
 import os
 import pathlib
 import sys
+import tokenize
 from collections.abc import Callable
 from pathlib import Path
 
@@ -193,54 +195,177 @@ def _const_parts(node):
     return None
 
 
+def _literal_segments(src: str, arg) -> list[tuple[bool, str]]:
+    """(is_fstring, text Qt receives) for each string literal in a
+    setStyleSheet argument, in source order.
+
+    Python fuses an f-string with the plain strings it is implicitly
+    concatenated with into ONE ast.Constant — `f"a {{" "b }}"` is the single
+    value `a {b }}` — so the AST alone can no longer say which literal had
+    its braces escaped. Tokenizing keeps each literal's own prefix: an
+    f-string segment arrives with its escapes already collapsed
+    (FSTRING_MIDDLE), a plain segment arrives literally, doubled braces
+    and all."""
+    out: list[tuple[bool, str]] = []
+    lines = src.splitlines()
+
+    def col(lineno: int, byte_col: int) -> int:
+        """Character column for an AST column (the AST counts UTF-8 bytes,
+        the tokenizer counts characters — a `·` earlier on the line would
+        shift every column after it)."""
+        line = lines[lineno - 1] if 0 < lineno <= len(lines) else ""
+        return len(line.encode("utf-8")[:byte_col].decode("utf-8", "ignore"))
+
+    start = (arg.lineno, col(arg.lineno, arg.col_offset))
+    end = (arg.end_lineno, col(arg.end_lineno, arg.end_col_offset))
+    # absent before 3.12, where an f-string is one raw STRING token
+    f_start = getattr(tokenize, "FSTRING_START", None)
+    f_mid = getattr(tokenize, "FSTRING_MIDDLE", None)
+    f_end = getattr(tokenize, "FSTRING_END", None)
+    depth = 0
+    for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+        if tok.start < start or tok.end > end:
+            continue
+        if tok.type == f_start:
+            depth += 1
+        elif tok.type == f_mid:
+            out.append((True, tok.string))
+        elif tok.type == f_end:
+            depth -= 1
+        elif tok.type == tokenize.STRING and not depth:
+            raw = tok.string
+            prefix = raw[:len(raw) - len(raw.lstrip("rRbBuUfF"))]
+            body = raw[len(prefix):]
+            quote = body[:3] if body[:3] in ("'''", '\"\"\"') else body[:1]
+            text = body[len(quote):-len(quote)]
+            if "f" in prefix.lower():
+                # pre-3.12 tokenizes an f-string as one raw STRING
+                out.append((True, text.replace("{{", "{").replace("}}", "}")))
+            else:
+                out.append((False, text))
+    return out
+
+
+def _stylesheet_calls(src: str):
+    """(lineno, const_parts, segments) per setStyleSheet call in `src`
+    whose argument is a string-literal concatenation."""
+    out = []
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return out
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not node.args:
+            continue
+        func = node.func
+        if not (isinstance(func, ast.Attribute)
+                and func.attr == "setStyleSheet"):
+            continue
+        parts = _const_parts(node.args[0])
+        if parts is not None:
+            out.append((node.lineno, parts,
+                        _literal_segments(src, node.args[0])))
+    return out
+
+
 def _set_style_sheet_args():
-    """(path, lineno, const_parts) for every setStyleSheet call whose arg is
-    a string-literal concatenation."""
+    """(path, lineno, const_parts, segments) for every setStyleSheet call
+    whose arg is a string-literal concatenation."""
     out = []
     for path in sorted(ROOT.rglob("*.py")):
         if "tmp" in path.parts:
             continue
         src = path.read_text(encoding="utf-8")
-        try:
-            tree = ast.parse(src)
-        except SyntaxError:
-            continue
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not node.args:
-                continue
-            func = node.func
-            if not (isinstance(func, ast.Attribute)
-                    and func.attr == "setStyleSheet"):
-                continue
-            parts = _const_parts(node.args[0])
-            if parts is not None:
-                out.append((path, node.lineno, parts))
+        out.extend((path, lineno, parts, segs)
+                   for lineno, parts, segs in _stylesheet_calls(src))
     return out
 
 
+def _brace_faults(segments) -> list[str]:
+    """Faults in the one sheet Qt receives from implicit-concatenation
+    segments: unbalanced braces, or a `{{`/`}}` still in it. Every segment
+    is joined the way Python concatenates them, so a brace pair fused across
+    a segment boundary (one segment's rule close + a plain segment's `{`/`}`)
+    is judged on the joined sheet, not on each fragment."""
+    sheet = "".join(text for _is_f, text in segments)
+    faults = []
+    if sheet.count("{") != sheet.count("}"):
+        faults.append(f"unbalanced braces: {sheet[:130]!r}")
+    for pair in ("{{", "}}"):
+        if pair in sheet:
+            faults.append(f"doubled {pair!r} reached Qt: {sheet[:130]!r}")
+    return faults
+
+
 def test_all_set_style_sheet_strings_are_brace_balanced():
-    """Every literal-argument setStyleSheet in the app has balanced braces
-    in its constant parts — the regression that spammed 'Could not parse
-    stylesheet' for every CRAFTED tag in the In Recipes drawer."""
+    """Every literal-argument setStyleSheet in the app reaches Qt balanced
+    and without doubled braces — the regression that spammed 'Could not
+    parse stylesheet' for every CRAFTED tag in the In Recipes drawer.
+
+    The sheet is judged as Qt receives it: an f-string rule implicitly
+    concatenated with a plain-string rule is ONE sheet (the AST fuses them
+    into a single Constant), so a segment that lost its `f` leaves doubled
+    braces in the joined sheet even where the fragments look balanced."""
     calls = _set_style_sheet_args()
     assert calls, "no setStyleSheet calls found — scan is broken?"
-    for path, lineno, parts in calls:
-        joined = "".join(parts)
-        assert joined.count("{") == joined.count("}"), \
-            f"{path}:{lineno}: unbalanced stylesheet braces: {joined[:130]!r}"
+    for path, lineno, _parts, segments in calls:
+        faults = _brace_faults(segments)
+        assert not faults, f"{path}:{lineno}: {'; '.join(faults)}"
 
 
 def test_no_plain_string_doubled_braces():
-    """A literal `{{`/`}}` surviving into the constant parts must have come
-    from a plain (non-f-string) segment — f-strings already collapsed
-    theirs — and doubled braces are never valid QSS (the CRAFTED tag bug
-    was exactly this: a plain segment ending in `;}}`)."""
-    for path, lineno, parts in _set_style_sheet_args():
-        for seg in parts:
+    """A plain (non-f-string) segment must never carry `{{`/`}}`: f-strings
+    collapse theirs for Qt, so a plain segment that still has them sends
+    them through doubled, and doubled braces are never valid QSS (the
+    CRAFTED tag bug was exactly this: a plain segment ending in `;}}`).
+    Each literal is read by its own prefix, which the fused AST loses."""
+    for path, lineno, _parts, segments in _set_style_sheet_args():
+        for is_f, seg in segments:
+            if is_f:
+                continue
             for pair in ("{{", "}}"):
                 assert pair not in seg, \
                     f"{path}:{lineno}: plain-string {pair!r} in stylesheet " \
                     f"segment: {seg[:100]!r}"
+
+
+def test_brace_scan_reads_each_concatenated_segment():
+    """The fused-AST blind spot, on synthetic sources: `f"..." "..."` is one
+    ast.Constant, so the scan re-reads each literal's own prefix. A brace
+    pair fused across the boundary (a rule close in one segment glued to a
+    plain segment's `{`/`}`) breaks Qt while the AST part counts balance,
+    and a plain segment's `}}` is reported as a plain-string fault."""
+    def _r(gold):
+        return ("def _r(self, gold):\n"
+                "    btn = object()\n"
+                "    btn.setStyleSheet(\n"
+                f"{gold})\n")
+
+    fused = _r(
+        '        f"QFrame#X {{ color:{gold}; }}"\n'
+        '        "}{ QFrame#X:hover { border: 0; }"')
+    (_lineno, parts, segments), = _stylesheet_calls(fused)
+    joined = "".join(parts)
+    assert joined.count("{") == joined.count("}"), joined   # old check: clean
+    # every f-string piece before the last, which is the plain segment
+    assert segments[-1] == (False, "}{ QFrame#X:hover { border: 0; }"), segments
+    assert all(is_f for is_f, _ in segments[:-1]), segments
+    faults = _brace_faults(segments)
+    assert faults and "}}" in faults[0], faults
+
+    plain_doubled = _r(
+        '        f"QFrame#X {{ color:{gold}; }}"\n'
+        '        "QFrame#X:hover {{ border: 0; }}"')
+    (_, _, doubled_segments), = _stylesheet_calls(plain_doubled)
+    faults = _brace_faults(doubled_segments)
+    assert faults and "{{" in faults[0], faults
+
+    # the fix: the plain segment becomes an f-string, so Qt gets singles
+    fixed = _r(
+        '        f"QFrame#X {{ color:{gold}; }}"\n'
+        '        f"QFrame#X:hover {{ border: 0; }}"')
+    (_, _, fixed_segments), = _stylesheet_calls(fixed)
+    assert not _brace_faults(fixed_segments), fixed
 
 
 # --- icon cropping: trim-to-content on real atlas sprites ----------------
@@ -389,19 +514,22 @@ def test_every_mount_id_the_atlas_carries_draws_a_sprite():
 
 
 # --- the weapon rung mark: one tile for a weapon that drops at several rungs --
-def _band_samples(pm, count: int):
-    """The colour of each rung segment on the tile's top edge, read through
-    the same geometry `icons.rung_mark` paints with."""
+def _ring_samples(pm):
+    """The ring's colours around the tile, clockwise from just inside the
+    top-left corner — read where `icons.rung_mark` paints, never inside the
+    frame."""
     img = pm.toImage().convertToFormat(QImage.Format_ARGB32)
     size = img.width()
-    band = size / float(count)
-    return [img.pixelColor(int((i + 0.5) * band), 0)
-            for i in range(count)]
+    pts = ([(x, 1) for x in range(2, size - 2, 3)]
+           + [(size - 2, y) for y in range(2, size - 2, 3)]
+           + [(x, size - 2) for x in range(size - 3, 1, -3)]
+           + [(1, y) for y in range(size - 3, 1, -3)])
+    return [img.pixelColor(x, y) for x, y in pts]
 
 
 def _nearest_rarity(color) -> str:
-    """Which rung a sampled pixel is closest to (a band is composited over the
-    tile's own wash, so it is never exactly the palette colour)."""
+    """Which rung a sampled pixel is closest to (a ring pixel can sit midway
+    between two stops, so it is not always exactly a palette colour)."""
     from farever_companion.ui import theme
 
     best, dist = "", None
@@ -458,36 +586,38 @@ def test_a_non_weapon_or_an_unknown_id_never_wears_the_mark():
         assert icons.weapon_rungs(iid) == (), iid
 
 
-def test_the_mark_paints_one_flat_band_per_rung():
-    """One frame segment per rung, each a FLAT fill in that rung's FULL
-    colour on every edge: no gradient is drawn anywhere, which is what keeps
-    the extra paint cheap, and a 2px edge has no room for a tint to read on."""
-    from farever_companion.ui import theme
-
+def test_the_mark_paints_one_continuous_ring_through_every_rung():
+    """The frame is ONE blend, not bands: every rung appears on the ring,
+    every pixel of it is opaque, and neighbouring samples read different
+    colours — the flat blocks it replaced repeated one exact colour along
+    each edge."""
     rungs = ("Rare", "Epic", "Legendary")
-    got = _band_samples(icons.rung_mark(64, rungs), len(rungs))
-    for cell, rung in zip(got, rungs):
-        want = QColor(theme.rarity_color(rung))
-        assert (cell.red(), cell.green(), cell.blue()) == (
-            want.red(), want.green(), want.blue()), (rung, cell.name())
-        assert cell.alpha() == 255, (rung, cell.alpha())
+    ring = _ring_samples(icons.rung_mark(64, rungs))
+    assert {_nearest_rarity(c) for c in ring} == set(rungs)
+    assert all(c.alpha() == 255 for c in ring)
+    names = [c.name() for c in ring]
+    assert len(set(names)) > len(names) * 0.6, (len(set(names)), len(names))
 
 
-def test_a_multi_rung_weapon_wears_its_bands_behind_its_art():
-    """The user-facing claim: the tile the app draws for such a weapon carries
-    all of its rungs on its frame — and the interior keeps the plain wash
-    under the sprite, so the piece's own art keeps its colours."""
+def test_a_multi_rung_weapon_wears_its_ring_around_its_art():
+    """The user-facing claim: the tile the app draws for such a weapon states
+    its rungs on the frame — a ring on EVERY edge, where the plain tile has
+    only its 1px rarity border — and the sprite keeps its own colours under
+    it."""
     from farever_companion.ui import theme
 
     wid = next(w for w in _weapon_ids() if icons.weapon_rungs(w))
-    rungs = icons.weapon_rungs(wid)
     accent = theme.rarity_color("Rare")
     marked = icons.tile("item", wid, 64, accent)
     plain = icons.tile("item", wid, 64, accent, rungs=())
-    assert marked.toImage() != plain.toImage(), "the frame never reached the tile"
-    left, _mid, right = _band_samples(marked, len(rungs))
-    assert _nearest_rarity(left) == rungs[0], left.name()
-    assert _nearest_rarity(right) == rungs[-1], right.name()
+    assert marked.toImage() != plain.toImage(), "the ring never reached the tile"
+    mark_img, plain_img = marked.toImage(), plain.toImage()
+    # one pixel inside each edge: the ring's paint, where the plain tile has
+    # its own border or its wash
+    for x, y in ((32, 1), (1, 32), (62, 32), (32, 62)):
+        assert mark_img.pixelColor(x, y) != plain_img.pixelColor(x, y), (x, y)
+    assert {_nearest_rarity(c) for c in _ring_samples(marked)} == {
+        "Rare", "Epic", "Legendary"}
 
 
 def test_the_rungs_hook_marks_whatever_reading_the_caller_states():
@@ -498,9 +628,7 @@ def test_the_rungs_hook_marks_whatever_reading_the_caller_states():
 
     accent = theme.rarity_color("Epic")
     pm = icons.tile("item", "DA_Water", 64, accent, rungs=("Rare", "Epic"))
-    left, right = _band_samples(pm, 2)
-    assert _nearest_rarity(left) == "Rare"
-    assert _nearest_rarity(right) == "Epic"
+    assert {_nearest_rarity(c) for c in _ring_samples(pm)} == {"Rare", "Epic"}
     # one rung is not a reading: a single value marks nothing
     plain = icons.tile("item", "DA_Water", 64, accent, rungs=("Epic",))
     assert plain.toImage() == icons.tile("item", "DA_Water", 64, accent,
@@ -509,10 +637,10 @@ def test_the_rungs_hook_marks_whatever_reading_the_caller_states():
 
 def test_a_tile_without_rungs_has_no_mark():
     """Control for the test above: the same code path on an item with no rungs
-    leaves the tile one flat wash, so a coloured band really is the mark."""
+    leaves the tile one flat wash, so a coloured ring really is the mark."""
     pm = icons.tile("item", "NoSuchItem_ZZZ", 64, "#4ADE80")
-    bands = _band_samples(pm, 3)
-    assert len({(c.red(), c.green(), c.blue()) for c in bands}) == 1, bands
+    ring = _ring_samples(pm)
+    assert len({(c.red(), c.green(), c.blue()) for c in ring}) == 1, ring
 
 
 def test_the_mark_is_painted_once_and_cached():
@@ -891,6 +1019,9 @@ _SMALL_SINGLE_CONSUMER_OK = {
     "farever_companion/ui/pages/craft/tiles.py":
         "the craft recipe-list delegate, split from craft/detail.py at "
         "the budget",
+    "farever_companion/ui/shutdown.py":
+        "the ordered teardown (save the fight, then stop the workers) split "
+        "from control_panel.py at the 840-line budget",
 }
 
 
@@ -1159,7 +1290,7 @@ def test_at_training_dummy_reads_the_tracker_and_the_setting():
     # a settings double with no such field falls back to the module default
     fallback = _T(4.0)
     assert _at_training_dummy(_M(fallback), object()) is True
-    assert fallback.seen == DUMMY_RANGE_M == 5.0
+    assert fallback.seen == DUMMY_RANGE_M == 10.0
 
 
 def test_every_hud_overlay_has_persistence_mapping():
@@ -1632,12 +1763,9 @@ def test_locate_does_not_burst_build_overlays(moddata):
         drain_deleted()
 
 
-def test_minimap_user_pan_survives_movement(moddata):
-    """A right-drag pan is the user's explicit placement: walking must not
-    snap the map back to follow. Only TRACKER pans (pan_to) auto-clear on
-    movement; right-double-click re-centres manually."""
+def _pan_canvas():
+    """A bare _Canvas over a fake, movable player (no window, no timers)."""
     import types
-    from PySide6 import QtCore
     from farever_companion.config import Settings
     from farever_companion.ui.overlays.minimap import _Canvas
 
@@ -1649,17 +1777,30 @@ def test_minimap_user_pan_survives_movement(moddata):
         camera_yaw=lambda: 0.0,
         view_matrix=lambda: None,
     )
-    canvas = _Canvas(model, s)
+    return _Canvas(model, s), pos
+
+
+def test_minimap_user_pan_survives_movement_when_snap_is_off(moddata):
+    """Snap OFF is the opt-out: a right-drag pan is the user's explicit
+    placement, so walking must not move it. Only TRACKER pans (pan_to)
+    auto-clear on movement then; right-double-click re-centres by hand."""
+    import types
+    from PySide6 import QtCore
+
+    canvas, pos = _pan_canvas()
     try:
+        canvas.s.minimap_snap_player = False
         assert canvas._read_player() is True
         # User pan: sticks across movement.
         canvas._pan_x, canvas._pan_y = 50.0, -30.0
         canvas._tracking_pan = False
+        canvas._pan_anchor = (0.0, 0.0)
         pos[0] = [10.0, 0.0, 0.0]
         assert canvas._read_player() is True
         assert (canvas._pan_x, canvas._pan_y) == (50.0, -30.0)
         # Tracker pan: clears on movement (re-centre on the character).
         canvas._tracking_pan = True
+        canvas._pan_anchor = (0.0, 0.0)
         pos[0] = [20.0, 0.0, 0.0]
         assert canvas._read_player() is True
         assert (canvas._pan_x, canvas._pan_y) == (0.0, 0.0)
@@ -1669,6 +1810,29 @@ def test_minimap_user_pan_survives_movement(moddata):
         ev = types.SimpleNamespace(button=lambda: QtCore.Qt.RightButton)
         canvas.mouseDoubleClickEvent(ev)
         assert (canvas._pan_x, canvas._pan_y) == (0.0, 0.0)
+    finally:
+        canvas.deleteLater()
+
+
+def test_minimap_pan_snaps_back_to_the_player_by_default(moddata):
+    """Snap ON (the default): a panned view re-centres as soon as the player
+    walks off the spot it was set from. The map used to stay panned for the
+    rest of the session, which read as "the minimap does not follow me"."""
+    canvas, pos = _pan_canvas()
+    try:
+        assert canvas.s.minimap_snap_player is True
+        assert canvas._read_player() is True
+        canvas._pan_x, canvas._pan_y = 50.0, -30.0
+        canvas._tracking_pan = False
+        canvas._pan_anchor = (0.0, 0.0)
+        pos[0] = [10.0, 0.0, 0.0]
+        assert canvas._read_player() is True
+        assert (canvas._pan_x, canvas._pan_y) == (0.0, 0.0)
+        # A pan placed while standing still is kept until the player moves.
+        canvas._pan_x, canvas._pan_y = 40.0, -20.0
+        canvas._pan_anchor = (10.0, 0.0)
+        assert canvas._read_player() is True
+        assert (canvas._pan_x, canvas._pan_y) == (40.0, -20.0)
     finally:
         canvas.deleteLater()
 
@@ -1786,6 +1950,33 @@ def test_craft_recipe_jump_history_back():
     res = page.consume_pane_back()
     assert res is True
     assert getattr(c, "_craft_recipe_history", []) == []
+
+
+def test_craft_back_walks_its_tabs_before_leaving_the_page():
+    """Mouse BACK inside Craft undoes a recipe jump first (covered above), then
+    steps back through the page's own tab hops — Jobs -> Recipes. The nav
+    history already records those hops (`_craft_tab_changed`), so the page
+    consumes the press instead of letting the button leave Craft entirely,
+    which is why back looked dead on the Jobs tab."""
+    from farever_companion.ui.page_history import PageHistory
+    from farever_companion.ui.pages.craft import CraftPageMixin
+
+    class _Craft(QtWidgets.QWidget, CraftPageMixin):
+        def _page_container(self, title=None):
+            page = QtWidgets.QWidget()
+            return page, QtWidgets.QVBoxLayout(page)
+
+        def _current_page(self):
+            return "craft:Jobs"
+
+    picked = []
+    c = _Craft()
+    c._nav_history = PageHistory(picked.append)
+    c._craft_recipe_history = []
+    assert c._on_craft_pane_back() is False      # nothing behind it yet
+    c._nav_history.record("craft:Recipes", "craft:Jobs")
+    assert c._on_craft_pane_back() is True
+    assert picked == ["craft:Recipes"]
 
 
 def test_settings_subtab_history_back():
@@ -2240,14 +2431,12 @@ def test_closing_the_app_saves_the_fight_that_was_still_in_progress(moddata):
         "an unfinished fight must not be filed as a boss outcome"
 
 
-def test_closing_the_app_leaves_the_activity_log_on_disk(moddata):
-    """The Activity Log must outlive the process.
+def test_closing_the_app_writes_no_activity_log_to_disk(moddata):
+    """The Activity Log stays in RAM - nothing is written to moddata on exit.
 
-    It lives in a `deque` in RAM by construction - a widget may only be
-    written on the GUI thread and every capture engine logs from its own - so
-    a normal quit used to end with nothing at all. The dev crash log carries
-    the same tail but only with FAREVER_DEV_CRASH_LOG set AND a real fault, so
-    a clean exit left no trace of what the meter had been doing.
+    It used to be flushed to ``moddata/activity_log.txt`` on every quit, which
+    was a per-session disk write for a file nobody read. The page still reads
+    the in-memory deque; only the file is gone.
     """
     from farever_companion.config import Settings
     from farever_companion.config.store import config_dir
@@ -2257,12 +2446,11 @@ def test_closing_the_app_leaves_the_activity_log_on_disk(moddata):
     try:
         cp.log("Top DPS: archive the run before the window goes")
         cp.log("shutdown")
-        cp._write_activity_log_to_disk()
+        assert cp._log_buffer, "the in-memory log must keep its lines"
+        assert not hasattr(cp, "_write_activity_log_to_disk"), \
+            "shutdown must not write the Activity Log to disk"
     finally:
-        pass
+        destroy_panel(cp)
 
-    path = Path(config_dir()) / "activity_log.txt"
-    assert path.exists(), "no Activity Log on disk after a clean exit"
-    text = path.read_text(encoding="utf-8")
-    assert "===== session" in text, "runs must be separated so the file reads"
-    assert "archive the run before the window goes" in text
+    assert not (Path(config_dir()) / "activity_log.txt").exists(), \
+        "a clean exit created moddata/activity_log.txt"

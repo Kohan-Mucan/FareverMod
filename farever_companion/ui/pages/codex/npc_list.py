@@ -293,10 +293,10 @@ def _zone_tag(zone_id: str | None) -> str:
 
 
 def _zone_sort_key(zone_id: str) -> tuple:
-    """Z1 before Z2 before Z3, then anything the sheet doesn't tag."""
-    order = {"Z1": 0, "Z2": 1, "Z3": 2}
-    return (order.get(_zone_tag(zone_id), 3),
-            (names.zone_name(zone_id) or zone_id).lower())
+    """Z1 before Z2 before … (Z4 is Obral Summit), untagged rows last."""
+    tag = _zone_tag(zone_id)
+    order = int(tag[1:]) if tag.startswith("Z") and tag[1:].isdigit() else 99
+    return (order, (names.zone_name(zone_id) or zone_id).lower())
 
 
 def npc_rows() -> list[dict]:

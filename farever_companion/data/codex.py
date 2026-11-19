@@ -9,7 +9,8 @@ import re
 from functools import lru_cache
 
 from .. import paths
-from ..rules import NO_LOC_KINDS, PREMIUM_SHOP_ID_RE, is_premium_shop_id
+from ..rules import (NO_LOC_KINDS, PREMIUM_SHOP_ID_RE, is_dungeon_only_unit,
+                     is_premium_shop_id)
 from . import cdb, units, names, collections as col
 
 try:
@@ -36,6 +37,20 @@ def is_zone_region(region_id: str) -> bool:
     return bool(region_id and region_id.startswith("Z") and region_id != "Z0")
 
 
+def zone_region_ids() -> list[str]:
+    """The open-world region ids in zone-sheet order ('Z1'..'Z4').
+
+    Read from the sheet, never a literal list: the Obral Summit update added
+    Z4 and every fixed Z1/Z2/Z3 table here left its mobs unclassified (the
+    new region's tab empty) or classed as Z1.
+    """
+    return [rid for rid in region_names() if is_zone_region(rid)]
+
+
+# The Z<n> tag a unit id carries ('Bagon_Heavy_Z4W_2H' -> 'Z4').
+_ZONE_TAG_RE = re.compile(r"(?i)(?:^|[_-])z(\d+)")
+
+
 @lru_cache(maxsize=1)
 def unit_regions() -> dict[str, str]:
     """Map of unit_id -> region_id (e.g. 'Z1') for all codex units."""
@@ -59,7 +74,8 @@ def unit_regions() -> dict[str, str]:
         rid = r.get("region")
 
         is_dungeon = uid in d_mobs
-        is_world_boss = is_boss and ("Z1" in uid or "Z2" in uid or "Z3" in uid) and not is_dungeon
+        is_world_boss = (is_boss and _ZONE_TAG_RE.search(uid) is not None
+                         and not is_dungeon)
 
         if (is_boss and not is_world_boss) or is_dungeon:
             out[uid] = "Bosses"
@@ -67,9 +83,9 @@ def unit_regions() -> dict[str, str]:
 
         # Priority 2: Get the default region mapping (from baked region or ID suffix)
         if not rid:
-            if "Z3" in uid: rid = "Z3"
-            elif "Z2" in uid: rid = "Z2"
-            elif "Z1" in uid: rid = "Z1"
+            zone_tag = _ZONE_TAG_RE.search(uid)
+            if zone_tag:
+                rid = f"Z{zone_tag.group(1)}"
             
         if rid:
             # The compiler bakes region="Dungeon" for dungeon-flagged units;
@@ -134,7 +150,7 @@ def find_unit_region(unit_id: str | None) -> str | None:
     dict hit after the first call per unit."""
     if not unit_id:
         return None
-    for rid in ("Z1", "Z2", "Z3", "Bosses", "Pets", "Z0"):
+    for rid in (*zone_region_ids(), "Bosses", "Pets", "Z0"):
         for it in units_by_region(rid, ingame_order=True):
             if it.get("id") == unit_id:
                 return rid
@@ -145,6 +161,18 @@ def find_unit_region(unit_id: str | None) -> str | None:
 def enemies_data() -> dict[str, dict]:
     """Consolidated enemy, pet, mount, and glider info from raw_data or raw_codex."""
     out = {r["id"]: r for r in cdb.display_data("enemies")}
+
+    def _merge(base: dict, item: dict) -> dict:
+        merged = {**base, **item}
+        # A dump row that only repeats its own id carries no display name: the
+        # codex dump leaves a cloned placement unnamed (`OgreKobold_Z1D_Claws_2`),
+        # while the unit sheet names it from its base row. The merge must not
+        # blank the name the base row resolved.
+        if ((not merged.get("name") or merged.get("name") == merged.get("id"))
+                and base.get("name")):
+            merged["name"] = base["name"]
+        return merged
+
     if raw_codex and hasattr(raw_codex, "DATA"):
         for zone_list in raw_codex.DATA.values():
             if isinstance(zone_list, dict):
@@ -154,14 +182,93 @@ def enemies_data() -> dict[str, dict]:
                             # Merge on top of the CDB row so codex-only keys
                             # (coords, vendor/chest/dungeon metadata) add to the
                             # base display data instead of replacing it.
-                            out[item["id"]] = {**out.get(item["id"], {}), **item}
+                            out[item["id"]] = _merge(out.get(item["id"], {}), item)
             elif isinstance(zone_list, list):
                 for item in zone_list:
                     if isinstance(item, dict) and "id" in item:
-                        out[item["id"]] = {**out.get(item["id"], {}), **item}
+                        out[item["id"]] = _merge(out.get(item["id"], {}), item)
+    # Spawn-scan fallback: the baked codex order only carries coords for the
+    # regions it was dumped from, so a region with no dump section (Z4 Obral
+    # Summit) drew cards with no map pins even though mob_locs/critter_locs
+    # know exactly where every spawn stands.
+    for uid, spots in _spawn_coords().items():
+        row = out.get(uid)
+        if isinstance(row, dict) and spots and not (row.get("coords") or row.get("locations")):
+            out[uid] = {**row, "coords": [dict(c) for c in spots]}
     return out
 
 
+def _loc_rows(key: str) -> list[dict]:
+    """Rows of a world-scan loc dataset ('mob_locs' / 'critter_locs')."""
+    payload = None
+    try:
+        from . import raw_locs
+        payload = (getattr(raw_locs, "DATA", None) or {}).get(key)
+    except Exception:
+        payload = None
+    if payload is None:
+        try:
+            from . import raw_data
+            payload = (getattr(raw_data, "DATA", None) or {}).get(key)
+        except Exception:
+            payload = None
+    if isinstance(payload, dict):
+        payload = next((v for v in payload.values() if isinstance(v, list)), [])
+    return [r for r in (payload or []) if isinstance(r, dict)]
+
+
+@lru_cache(maxsize=1)
+def _spawn_coords() -> dict[str, tuple[dict, ...]]:
+    """unit id -> its open-world spawn points, from the world scan."""
+    out: dict[str, list[dict]] = {}
+    for key in ("mob_locs", "critter_locs"):
+        for entry in _loc_rows(key):
+            uids = list(entry.get("units") or [])
+            if entry.get("unit"):
+                uids.append(entry["unit"])
+            x, y = entry.get("x"), entry.get("y")
+            if x is None or y is None:
+                continue
+            c = {"x": round(float(x), 4), "y": round(float(y), 4)}
+            for uid in uids:
+                if not uid:
+                    continue
+                spots = out.setdefault(uid, [])
+                if c not in spots:
+                    spots.append(c)
+    return {uid: tuple(spots) for uid, spots in out.items()}
+
+
+@lru_cache(maxsize=None)
+def clone_base_id(unit_id: str | None) -> str | None:
+    """The base unit id of a cloned placement (`X_2` -> `X`), or None.
+
+    The instances place a COPY of a creature under a `_<n>` suffix and the
+    unit sheet lists only the base, so the clone has no row, no name and no art
+    of its own. It IS the base creature, so its display data may be read from
+    that row rather than invented. Scoped to a base the sheet actually carries,
+    so a genuinely distinct `_2` unit (the sheet's own `Manfish_Z1W_Claws_2`)
+    keeps its own data.
+    """
+    if not unit_id:
+        return None
+    base = re.sub(r"_\d+$", "", unit_id)
+    if base == unit_id:
+        return None
+    rows = units._units_by_id()
+    if base not in rows:
+        return None
+    # A clone the sheet names in its OWN right (the sheet's
+    # `OgreKobold_Z1W_Claws_3` is "Steady Kobold Docker") is a different
+    # creature and keeps its own art; one the sheet names exactly like its
+    # base (a derived row, `..._2`) is the same creature.
+    row = rows.get(unit_id) or {}
+    if row and row.get("name") and row.get("name") != rows[base].get("name"):
+        return None
+    return base
+
+
+@lru_cache(maxsize=1)
 def unit_icon(unit_id: str | None) -> str:
     """The atlas sprite key for a codex unit card.
 
@@ -178,6 +285,12 @@ def unit_icon(unit_id: str | None) -> str:
     entry = enemies_data().get(unit_id)
     if isinstance(entry, dict) and entry.get("icon"):
         return str(entry["icon"])
+    base = clone_base_id(unit_id)
+    if base:
+        b_entry = enemies_data().get(base) or {}
+        if isinstance(b_entry, dict) and b_entry.get("icon"):
+            return str(b_entry["icon"])
+        return base
     return unit_id
 
 
@@ -310,9 +423,14 @@ def _shop_ids() -> frozenset[str]:
 
 
 def is_shop_item(item: dict) -> bool:
-    """True for cash-shop / early-access premium items: the id is in the
-    drops index's vendor-derived shop set (sources.shop_item_ids()), or
-    matches the known-premium id pattern (_SHOP_ID_RE)."""
+    """True for cash-shop / early-access premium items: the row is flagged
+    `shop` by the codex scan (no world source, no vendor - the client has no
+    store catalogue, so the cash shop is the only other way to get it), the id
+    is in the drops index's vendor-derived shop set
+    (sources.shop_item_ids()), or it matches the known-premium id pattern
+    (_SHOP_ID_RE)."""
+    if item.get("shop"):
+        return True
     uid = item.get("id") or ""
     return uid in _shop_ids() or is_premium_shop_id(uid)
 
@@ -500,28 +618,131 @@ def _dungeon_pois() -> tuple[tuple[dict, ...], tuple[dict, ...]]:
 
 
 @lru_cache(maxsize=1024)
-def resolve_locations(uid: str, dungeon_hint: str | None = None) -> tuple[tuple[dict, ...], str, bool]:
+@lru_cache(maxsize=1)
+def _dungeon_card_names() -> frozenset[str]:
+    """Every name a Dungeon Mobs card's `type` can carry.
+
+    A card opened from a dungeon tab is stamped with the dungeon
+    (`_find_item_coords` passes `dungeon_name`/`type` as the hint), while a
+    zone card carries its species ('Bagon', 'FireGolems'). Membership in this
+    set is what tells a dungeon card from a zone card without guessing.
+    """
+    from . import dungeons
+    names: set[str] = set()
+    for d in dungeons.load_dungeons():
+        for key in ("id", "name", "ingame_name"):
+            val = d.get(key)
+            if val:
+                names.add(val)
+    names.add("Rifts")            # the shared rift entrance
+    return frozenset(names)
+
+
+@lru_cache(maxsize=1)
+def _boss_drop_entrances() -> dict[str, dict]:
+    """Instance-boss entrances a mob-drop source falls back to, by dropper id.
+
+    An instance boss has no world spawn — its entrance is its baked
+    `dungeon_loc`, and the pin wears the gate sprite (`is_dungeon`) like a
+    dungeon card's own pin. A drop table can name the boss by a second unit id
+    that carries no entrance of its own (`YetiriEntrance` drops the
+    Spark-laden Owl while the instance boss `Yetiri` carries Ismud's Hot
+    Springs' loc), so a same-display-name instance boss fills that gap.
+    Dropper ids with no instance entrance stay absent.
+    """
+    own: dict[str, dict] = {}
+    by_name: dict[str, dict] = {}
+    for uid, e in enemies_data().items():
+        d_loc = e.get("dungeon_loc")
+        if not (isinstance(d_loc, dict) and "x" in d_loc and "y" in d_loc):
+            continue
+        ent = {"x": d_loc["x"], "y": d_loc["y"], "is_dungeon": True}
+        own[uid] = ent
+        name = (e.get("name") or "").casefold()
+        if name:
+            by_name.setdefault(name, ent)
+    out = dict(own)
+    for uid, e in enemies_data().items():
+        if uid in out:
+            continue
+        ent = by_name.get((e.get("name") or "").casefold())
+        if ent:
+            out[uid] = ent
+    return out
+
+
+def _item_drop_unit_ids(uid: str) -> list[str]:
+    """Unit drop sources the live drop index lists for an item, in order.
+
+    The compiled card carries `drops_from` for most mob drops, but the sheet's
+    drop index is the fuller record: a glider whose card names only its
+    dungeon still lists the boss that drops it. Lazy import — the items
+    package pulls the drop payload, which the codex otherwise avoids at import
+    time.
+    """
+    if not uid:
+        return []
+    try:
+        from .items import sources as item_sources
+    except ImportError:          # a dev build without the items package
+        return []
+    rows = item_sources.shown_drops(uid)
+    out: list[str] = []
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        sid = row.get("source_id")
+        if sid and row.get("kind") == "unit" and sid not in out:
+            out.append(sid)
+    return out
+
+
+def resolve_locations(uid: str, dungeon_hint: str | None = None,
+                      zone_hint: str | None = None) -> tuple[tuple[dict, ...], str, bool]:
     """Map coordinates, a display title, and rift-ness for a codex unit.
 
     Pure lookup chain (vendor -> chest -> dungeon entrance -> entrance POI ->
     embedded coords -> mob-drop sources -> species group), cached per (uid,
-    hint). Dungeon/rift mobs stop at their entrance; world mobs fall through to
-    embedded spawns and drop sources. The returned coords are shared; callers
-    must treat them as read-only.
+    hint). A unit that exists only in an instance stops at its entrance; a
+    unit the instances reuse that ALSO spawns in the open world returns every
+    world spawn plus the ONE entrance coord, and only that coord carries
+    `is_dungeon` so the map draws a single gate next to the normal dots. A card
+    opened FROM a dungeon tab is the exception: it plots that dungeon's pin
+    alone, because the mob's world spawns belong to its zone card (see
+    `dungeon_card` below). World mobs fall through to embedded spawns and drop
+    sources. The returned coords are shared; callers must treat them as
+    read-only.
 
     `dungeon_hint` is the dungeon this occurrence belongs to (the card's
     `dungeon_name`/`type`). A mob shared across several dungeons is emitted by
     the compiler as one entry per dungeon, but `enemies_data()` collapses them
     to a single uid row (last one wins). Re-selecting the matching per-dungeon
     entry here keeps the pin on the dungeon the user actually clicked.
+
+    `zone_hint` is the zone tab the card sits in ('Z1'..'Z4', baked into the
+    card's own compiled entry — never the currently open tab, so a cross-region
+    search result keeps its own region). `enemies_data()`
+    also collapses a mob the game lists under several zone tabs into one row, so
+    a shared mob (`Elemental_Z2W_Lava`: a Z2 world spawn, and a member of the
+    Z4 dungeon Ismud's Hot Springs) refilled its Z4 card from the world scan
+    with its 29 Z2 cave spawns. The tab's own order entry keeps only its
+    zone's rows, so a card reads that and stays empty when its zone has no
+    recorded spawn rather than borrowing another region's.
     """
     item = enemies_data().get(uid)
     if not item:
         return (), "", False
 
+    from . import dungeons
+    d_mobs = dungeons.dungeon_unit_ids()
+
     # Dungeon mobs can live in multiple dungeons; each raw_codex Bosses entry
     # carries its own baked entrance. Pick the one matching the clicked card.
-    if dungeon_hint and (item.get("is_dungeon") or item.get("is_rift")):
+    # Membership decides, not the flag: a unit the instance reuses but that
+    # also spawns in the open world (Bear_Z4W) has no `is_dungeon` row flag
+    # any more, yet its per-dungeon entries still name the dungeon.
+    if dungeon_hint and (item.get("is_dungeon") or item.get("is_rift")
+                         or uid in d_mobs):
         for e in codex_order().get("Bosses") or []:
             if e.get("id") == uid and (e.get("dungeon_name") == dungeon_hint
                                         or e.get("type") == dungeon_hint):
@@ -593,7 +814,11 @@ def resolve_locations(uid: str, dungeon_hint: str | None = None) -> tuple[tuple[
         if c_list:
             for c_loc in c_list:
                 if isinstance(c_loc, dict) and "x" in c_loc and "y" in c_loc:
-                    coords.append({"x": c_loc["x"], "y": c_loc["y"]})
+                    # `is_chest` tags the pin, not the card: an item that is BOTH
+                    # a chest roll and a mob drop (step 5) plots its mob spawns
+                    # too, and only this coord may wear the chest sprite.
+                    coords.append({"x": c_loc["x"], "y": c_loc["y"],
+                                   "is_chest": True})
             if coords:
                 c_id = item.get("chest_id") or (c_list[0].get("id") if isinstance(c_list[0], dict) else None) or item.get("chest_name") or "World Chest"
                 if c_id in _RIFT_REWARD_LABELS:
@@ -601,70 +826,145 @@ def resolve_locations(uid: str, dungeon_hint: str | None = None) -> tuple[tuple[
                 else:
                     d_title = f"Chest: {c_id}" if len(coords) == 1 else f"Chests ({len(coords)} Locations)"
 
-    # 3. Dungeon entrance coords from metadata (baked at compile time)
-    if not coords and item.get("dungeon_loc") and isinstance(item["dungeon_loc"], dict):
-        d_loc = item["dungeon_loc"]
-        if "x" in d_loc and "y" in d_loc:
-            coords = [d_loc]
-            d_title = item.get("dungeon_name") or "Dungeon Entrance"
+    # 3. Dungeon entrance: the baked `dungeon_loc`, else the entrance POI.
+    # A unit the instances reuse can ALSO spawn in the open world (`Bear_Z4W`
+    # has 15 world spawns, `Swarowl_Bat_Z4W` 13). Resolving those to the
+    # entrance alone dropped every dot, and tinting them all with the card's
+    # dungeon flag painted the gate sprite over every one. Both spawn sets
+    # are real, so a mixed unit returns its world spawns PLUS the ONE
+    # entrance pin — only that pin carries `is_dungeon`; a unit that exists
+    # only in an instance returns the entrance alone. dungeons.json
+    # membership is the authority — some world mobs (Sparkling variants,
+    # patrol dogs) carry a stale is_dungeon flag but are NOT in it.
+    in_dungeon = bool(is_rift or uid in d_mobs or item.get("dungeon_loc"))
+    world = _valid_coords(item.get("coords") or item.get("locations") or [])
+    zone_scoped = False
+    if zone_hint:
+        for e in codex_order().get(zone_hint) or []:
+            if isinstance(e, dict) and e.get("id") == uid:
+                # The tab's own recorded spawns (possibly none) — never the
+                # merged row's, which is another tab's region. The fallback
+                # chain below must not refill it either (a mob-drop source or
+                # a species sibling would paint another zone's dots again).
+                world = _valid_coords(e.get("coords") or e.get("locations") or [])
+                zone_scoped = True
+                break
 
-    # Dungeon/rift mobs resolve to their entrance — the baked dungeon_loc
-    # above, or the entrance POI lookup here. Scattered interior spawns,
-    # mob-drop sources, and species groups would otherwise paint dozens of
-    # pins for a single dungeon (e.g. rift flyers) or point at the wrong one.
-    # dungeons.json membership is the authority — some world mobs (Sparkling
-    # variants, patrol dogs) carry a stale is_dungeon flag but are NOT in it.
-    from . import dungeons
-    is_dung_mob = bool(is_rift or uid in dungeons.dungeon_unit_ids())
-    if not coords and is_dung_mob:
+    # A card opened from a dungeon tab plots THAT dungeon's pin and nothing
+    # else. The open-world spawns belong to the mob's zone card, and mixing
+    # them in scatters dots across other regions: Mountain Core reuses the
+    # world mob `Elemental_Z2W_Lava`, whose 29 spawns sit in
+    # Z2_Azuram_Mound_Cave, so the level-22 Z4 dungeon card painted another
+    # region entirely. The hint is always passed by the map wrapper, so it
+    # counts only when it names a real dungeon AND this unit is one of its
+    # members — a zone card ('Bagon', 'FireGolems') keeps its world spawns.
+    dungeon_card = bool(dungeon_hint) and dungeon_hint in _dungeon_card_names()         and bool(in_dungeon or item.get("type") == dungeon_hint
+                 or item.get("dungeon_name") == dungeon_hint)
+    entrance: list[dict] = []
+    d_name = ""
+    if in_dungeon and not coords:
         d_info = dungeons.unit_to_dungeon_map().get(uid)
         # The per-dungeon entry (selected by the click hint) is the source of
         # truth for the name — unit_to_dungeon_map is last-wins for shared mobs.
         d_name = item.get("dungeon_name") or item.get("type") or ""
-        d_type = d_name
-        d_id = (d_info.get("id") if d_info else "") or ""
-        d_ig = (d_info.get("ingame_name") if d_info else "") or ""
 
-        if not is_rift:
-            is_rift = bool(d_info and (d_info.get("entrance_zone") == "Rifts" or d_info.get("is_rift"))) or \
-                      "rift" in d_name.lower() or "rift" in d_type.lower()
+        d_loc = item.get("dungeon_loc")
+        if isinstance(d_loc, dict) and "x" in d_loc and "y" in d_loc:
+            entrance = [dict(d_loc)]
+        else:
+            d_type = d_name
+            d_id = (d_info.get("id") if d_info else "") or ""
+            d_ig = (d_info.get("ingame_name") if d_info else "") or ""
 
-        search_keys = [d_name, d_id, d_ig, d_type]
-        if "hive" in d_name.lower() or "hive" in d_ig.lower() or "bee" in d_name.lower():
-            search_keys.extend(["bee", "hive", "hivetree"])
+            if not is_rift:
+                is_rift = bool(d_info and (d_info.get("entrance_zone") == "Rifts" or d_info.get("is_rift"))) or \
+                          "rift" in d_name.lower() or "rift" in d_type.lower()
 
-        d_pois, rift_pois = _dungeon_pois()
-        for p in d_pois:
-            p_name_clean = (p.get("name") or "").lower().replace(" ", "").replace("_", "")
-            p_act_clean = (p.get("activity") or "").lower().replace(" ", "").replace("_", "")
-            matched = False
-            for k in search_keys:
-                if not k: continue
-                k_clean = k.lower().replace(" ", "").replace("_", "")
-                if k_clean and (k_clean in p_name_clean or k_clean in p_act_clean or p_name_clean in k_clean or p_act_clean in k_clean):
-                    coords = [{"x": p["x"], "y": p["y"]}]
-                    d_title = d_name or p.get("name") or "Dungeon Entrance"
-                    matched = True
+            # The DUNGEON's own name is what its entrance POI is called
+            # ('Yetina's Den'), while the card's `type` is the species
+            # ('Bagon'). Without it a boss-only dungeon could never match its
+            # entrance and the boss stayed sourceless on the map.
+            d_own = (d_info.get("name") if d_info else "") or ""
+            search_keys = [d_name, d_own, d_id, d_ig, d_type]
+            if "hive" in d_name.lower() or "hive" in d_ig.lower() or "bee" in d_name.lower():
+                search_keys.extend(["bee", "hive", "hivetree"])
+
+            d_pois, rift_pois = _dungeon_pois()
+            for p in d_pois:
+                p_name_clean = (p.get("name") or "").lower().replace(" ", "").replace("_", "")
+                p_act_clean = (p.get("activity") or "").lower().replace(" ", "").replace("_", "")
+                matched = False
+                for k in search_keys:
+                    if not k: continue
+                    k_clean = k.lower().replace(" ", "").replace("_", "")
+                    if k_clean and (k_clean in p_name_clean or k_clean in p_act_clean or p_name_clean in k_clean or p_act_clean in k_clean):
+                        entrance = [{"x": p["x"], "y": p["y"]}]
+                        d_title = d_name or p.get("name") or "Dungeon Entrance"
+                        matched = True
+                        break
+                if matched:
                     break
-            if matched:
-                break
 
-        # Rift mobs: fall back to all general rift-entrance POIs
-        if not coords and is_rift and rift_pois:
-            coords = [{"x": rp["x"], "y": rp["y"]} for rp in rift_pois]
-            d_title = d_name or "Rift Entrance"
+            # Rift mobs: fall back to all general rift-entrance POIs
+            if not entrance and is_rift and rift_pois:
+                entrance = [{"x": rp["x"], "y": rp["y"]} for rp in rift_pois]
+                d_title = d_name or "Rift Entrance"
 
-        # Entrance lookup failed (no baked loc, no POI match): fall through to
-        # the normal chain below so the mob isn't left sourceless.
-        is_dung_mob = is_dung_mob and bool(coords)
+        # Only the entrance pin wears the gate sprite; the world spawns of a
+        # mixed unit stay ordinary dots.
+        for c in entrance:
+            c["is_dungeon"] = True
 
-    # 4. Embedded spawn coords (wild mobs & critters)
-    if not coords and not is_dung_mob:
+    # A unit that exists ONLY inside an instance must never reach the mob-drop
+    # / species-group fallbacks below (steps 5 and 6). Those answer "whose
+    # spawns does this belong to", and on a dungeon card they smear the whole
+    # species family across the open world: Mountain Core's
+    # `Bagon_Heavy_Z4D_Book` fell through that way and resolved to 74 pins
+    # titled "Heavy Mobs (5 Species)" — the id's own group prefix matched
+    # against every 'Heavy' mob in the sheet. The card's dungeon simply has no
+    # entrance POI recorded yet, which is not a reason to invent 74.
+    dungeon_only = is_dungeon_only_unit(uid, in_dungeon, world)
+
+    # Entrance lookup failed (no baked loc, no POI match): fall through to the
+    # normal chain below so the mob isn't left sourceless — unless it is
+    # dungeon-only, which has no other source to fall back to.
+    is_dung_mob = False
+    if entrance:
+        if world and not is_rift and not dungeon_only and not dungeon_card:
+            coords = list(world) + entrance
+            d_title = ""          # it has real spawns — the label counts them
+        else:
+            coords = entrance
+            d_title = d_title or d_name or "Dungeon Entrance"
+            is_dung_mob = True
+    elif dungeon_only or dungeon_card:
+        # No entrance known yet (a dungeon the world scan has not caught):
+        # report no location rather than the mob's spawns in other regions or
+        # every species sibling's.
+        is_dung_mob = True
+
+    # A zone card's pins are its own tab's recorded spawns (the embedded
+    # `coords` row is the merged one — `enemies_data()` keeps one uid row for
+    # every tab the game lists the mob under, so it answers with whichever
+    # section merged last).
+    if zone_scoped and not coords:
+        coords = list(world)
+
+    # 4. Embedded spawn coords (wild mobs & critters). A chest drop whose own
+    # card also carries mob spawns (Siagarta WorldChest 66 rolls the `Swarowl`
+    # table the 27 droppers roll) keeps the chest pin and adds those spawns
+    # beside it — the chest alone left the Meropsian Featherbeak's card with
+    # one pin and no mob spawns. Chest-only items still resolve to the chest.
+    chest_only = bool(coords) and all(c.get("is_chest") for c in coords)
+    if (not coords or chest_only) and not is_dung_mob and not zone_scoped:
         raw_c = item.get("coords") or item.get("locations") or []
-        coords = _valid_coords(raw_c)
+        if chest_only:
+            coords.extend(_valid_coords(raw_c))
+        else:
+            coords = _valid_coords(raw_c)
 
     # 5. Mob-drop sources (mob_id / drop_mob / mob_name / drops_from)
-    if not coords and not is_dung_mob:
+    if not coords and not is_dung_mob and not zone_scoped:
         mob_targets = []
         if item.get("mob_id"): mob_targets.append(item["mob_id"])
         if item.get("drop_mob"): mob_targets.append(item["drop_mob"])
@@ -675,6 +975,11 @@ def resolve_locations(uid: str, dungeon_hint: str | None = None) -> tuple[tuple[
                 m_id = df_entry.get("id") if isinstance(df_entry, dict) else df_entry
                 if m_id and m_id not in mob_targets:
                     mob_targets.append(m_id)
+        if not mob_targets:
+            # The compiled card names the droppers for most mob drops, but the
+            # sheet's drop index is the fuller record — a glider whose card
+            # names only its dungeon still drops from a boss.
+            mob_targets.extend(_item_drop_unit_ids(uid))
 
         if mob_targets:
             # The soulstone demon bosses have no embedded spawn coords — plot
@@ -682,6 +987,7 @@ def resolve_locations(uid: str, dungeon_hint: str | None = None) -> tuple[tuple[
             # soulstones you actually fight rather than falling through to the
             # species-group fuzzy match (which painted every species sibling).
             ss_spawns = _soulstone_spawns()
+            entrances = _boss_drop_entrances()
             for m_target in mob_targets:
                 m_info = enemies_data().get(m_target, {})
                 m_coords = _valid_coords(m_info.get("coords") or []) if m_info else []
@@ -693,11 +999,16 @@ def resolve_locations(uid: str, dungeon_hint: str | None = None) -> tuple[tuple[
                         # leaving the summon spot anonymous.
                         m_coords = [{"x": ss["x"], "y": ss["y"],
                                      "name": ss["name"]}]
+                if not m_coords:
+                    # An instance boss has no world spawn: fall back to that
+                    # boss's dungeon entrance, the pin wearing the gate sprite.
+                    ent = entrances.get(m_target)
+                    if ent:
+                        m_coords = [dict(ent)]
                 if m_coords:
                     coords.extend(m_coords)
                     if not d_title:
-                        df_name = df_list[0].get("name") if (df_list and isinstance(df_list[0], dict)) else None
-                        d_title = f"Mob Drop: {df_name or m_info.get('name', m_target)}"
+                        d_title = f"Mob Drop: {m_info.get('name') or m_target}"
 
     # 6. Species-group fallback (mounts/gliders dropping from mob families) —
     # cached per group so this is a dict hit, not a scan. Only for items that
@@ -707,7 +1018,7 @@ def resolve_locations(uid: str, dungeon_hint: str | None = None) -> tuple[tuple[
     # entities because its 4 soulstone droppers had no coords — and a shop /
     # early-access item has no mob sources at all (its `group` is just the
     # Collection species-family header, not a drop family).
-    if not coords and not is_dung_mob and not (
+    if not coords and not is_dung_mob and not zone_scoped and not (
             item.get("drops_from") or item.get("mob_id")
             or item.get("drop_mob") or item.get("mob_name")
             or is_shop_item(item)):
@@ -749,6 +1060,56 @@ def _pet_display_type(entry: dict, uid: str) -> str:
     return entry.get("type") or "Critter"
 
 
+def _dungeon_rosters() -> list[tuple[dict, list[str], str]]:
+    """(dungeon row, its mobs, the name to group them under) per roster.
+
+    A roster is never dropped because its row names nothing: the game-file
+    rift arena (`POI_Rift_02`) has no name, no boss, no zone and no level,
+    yet its units are the rift gates' roster. It is attributed to the named
+    rift rows, which ARE that arena — never to a guessed gate. A nameless row
+    with no rift to hang it on keeps a readable label made from its own id,
+    so its mobs still list instead of vanishing with the name.
+    """
+    from . import dungeons
+
+    rows = dungeons.load_dungeons()
+    rifts = [d for d in rows if d.get("name") and d.get("entrance_zone") == "Rifts"]
+    out: list[tuple[dict, list[str], str]] = []
+    for d in rows:
+        owner = d
+        dname = d.get("name")
+        if not dname:
+            # An unnamed row that states its entrance IS that dungeon's row
+            # (`Z4_POI_Boss_BagonKing_1` shares Yet'Ibear's Throne's
+            # entrance), so it belongs to the named row at the same entrance
+            # rather than to a label made up from its id.
+            zone = d.get("entrance_zone")
+            same = [r for r in rows
+                    if zone and r.get("name") and r.get("entrance_zone") == zone]
+            if len(same) == 1:
+                owner = same[0]
+                dname = owner.get("name")
+            elif (d.get("id") or "").startswith("POI_Rift") and rifts:
+                owner = rifts[0]
+                dname = owner.get("name")
+            else:
+                dname = names.humanize(re.sub(r"^POI_", "", d.get("id") or ""))
+                if not dname:
+                    continue
+        # A row that also lists its own boss as a mob (the game-file
+        # `BagonKing` row does) must not add a second, mob card next to the
+        # boss card; the arena's boss is the rift row's boss for the same
+        # reason once attributed.
+        boss = owner.get("boss_id")
+        mobs = [m for m in d.get("mobs") or [] if m and m != boss]
+        # Keep a named dungeon that states a boss so its boss card stays even
+        # when every "mob" it lists is that boss (`Egglektra's Nest` lists no
+        # mobs at all).
+        if mobs or (dname and boss):
+            out.append((owner, mobs, dname))
+    return out
+
+
 @lru_cache(maxsize=16)
 def units_by_region(region_id: str, ingame_order: bool = True) -> list[dict]:
     """All codex units in a region, with details, sorted by natural game order.
@@ -785,18 +1146,81 @@ def units_by_region(region_id: str, ingame_order: bool = True) -> list[dict]:
             for entry in order_entries:
                 uid = entry['id']
                 if uid in seen: continue
+                # The catalog only calls a companion obtainable when the data
+                # shows how (world spawn, pet-shop item, shop/EA id); the rest
+                # are unreleased variants (the IceCrab "Little Crab" family),
+                # which are not Collection cards.
+                if region_id == "Pets" and (entry.get("kind") or "").lower() in (
+                        "unreleased", "todo"):
+                    continue
                 seen.add(uid)
                 info = e_data.get(uid, {})
+                # A dump row can carry the bare id as its name (a cloned
+                # placement the dump never named); the unit sheet's resolved
+                # name is the readable one there.
+                nm = entry.get("name")
+                if not nm or nm == uid:
+                    nm = info.get("name")
+                if not nm or nm == uid:
+                    # Never print a raw id a label could spell out.
+                    nm = names.unit_name(uid)
+                # A dump row can also carry the bare id as its icon (`X_2`),
+                # which names no sprite: the base unit's art is the real key.
+                icon = entry.get("icon") or info.get("icon")
+                if not icon or icon == uid:
+                    icon = clone_base_id(uid) or uid
                 item = {
                     **entry,
-                    "icon": entry.get("icon") or info.get("icon") or uid,
+                    "name": nm,
+                    "icon": icon,
                     "coords": entry.get("coords") or entry.get("locations") or [],
-                    "is_dungeon": entry.get("is_dungeon", uid in d_mobs)
+                    # The dump row states the badge flags only sometimes:
+                    # BagonKing's row carries `is_elite` but not `is_boss`,
+                    # so Yet'Ibear's Throne's card drew the silver elite
+                    # border while the unit sheet calls it the dungeon's
+                    # boss (`isBoss: true`).
+                    "is_boss": bool(entry.get("is_boss",
+                                            units.is_boss(uid))),
+                    # Dungeon-ONLY, not "appears in a dungeon": a world unit the
+                    # instances reuse (Bear_Z4W, Swarowl_Bat_Z4W) keeps its
+                    # open-world spawns and must not carry the gate marker.
+                    "is_dungeon": entry.get("is_dungeon", is_dungeon_only_unit(
+                        uid, uid in d_mobs,
+                        entry.get("coords") or entry.get("locations")))
                 }
                 # Pets group by species (compiled `group` or the ID prefix)
                 if region_id == "Pets":
                     item["type"] = _pet_display_type(entry, uid)
                 out.append(item)
+            if region_id == "Bosses":
+                # Union the dungeon rosters. The dump's own order can lack a
+                # mob the roster places (a spawner-only unit the dump never
+                # showed, `Kobold_Ratsar_Caster`), and iterating only the
+                # order dropped that mob from this list entirely. It still
+                # belongs to its dungeon, so it keeps a card with the best
+                # name and art the data actually has.
+                for d, mobs, dname in _dungeon_rosters():
+                    for mid in mobs:
+                        if mid in seen:
+                            continue
+                        seen.add(mid)
+                        info = e_data.get(mid, {})
+                        nm = info.get("name")
+                        if not nm or nm == mid:
+                            nm = names.unit_name(mid)
+                        out.append({
+                            "id": mid, "name": nm, "type": dname,
+                            "icon": info.get("icon") or clone_base_id(mid) or mid,
+                            "is_boss": False,
+                            "is_elite": info.get("isElite", False),
+                            "is_critter": False,
+                            "level": d.get("level", 99),
+                            "is_rift": d.get("entrance_zone") == "Rifts",
+                            "drops_spark": units.drops_spark(mid),
+                            "coords": info.get("coords", []),
+                            "is_dungeon": is_dungeon_only_unit(
+                                mid, True, info.get("coords")),
+                        })
             return out
 
         # Legacy string-based order
@@ -812,7 +1236,8 @@ def units_by_region(region_id: str, ingame_order: bool = True) -> list[dict]:
                 "is_critter": info.get("isCritter", False),
                 "drops_spark": units.drops_spark(uid),
                 "coords": info.get("coords", []),
-                "is_dungeon": uid in d_mobs
+                "is_dungeon": is_dungeon_only_unit(uid, uid in d_mobs,
+                                                   info.get("coords"))
             }
             if nm_low: catalog[nm_low] = entry
             catalog[uid.lower()] = entry
@@ -827,7 +1252,8 @@ def units_by_region(region_id: str, ingame_order: bool = True) -> list[dict]:
                 "is_critter": True,
                 "drops_spark": units.drops_spark(uid),
                 "coords": cinfo.get("coords", []),
-                "is_dungeon": uid in d_mobs
+                "is_dungeon": is_dungeon_only_unit(uid, uid in d_mobs,
+                                                   cinfo.get("coords"))
             }
             if nm_low: catalog[nm_low] = entry
             catalog[uid.lower()] = entry
@@ -878,7 +1304,7 @@ def units_by_region(region_id: str, ingame_order: bool = True) -> list[dict]:
 
         u_regions = unit_regions()
         all_main_ids = set()
-        for rid in ("Z1", "Z2", "Z3", "Bosses", "Pets"):
+        for rid in (*zone_region_ids(), "Bosses", "Pets"):
             region_entries = order_data.get(rid, [])
             if isinstance(region_entries, dict):
                 for tp_list in region_entries.values():
@@ -901,24 +1327,26 @@ def units_by_region(region_id: str, ingame_order: bool = True) -> list[dict]:
                     "is_elite": info.get("isElite", False),
                     "is_critter": info.get("isCritter", False),
                     "coords": info.get("coords", []),
-                    "is_dungeon": uid in d_mobs
+                    "is_dungeon": is_dungeon_only_unit(uid, uid in d_mobs,
+                                                       info.get("coords"))
                 })
         return sorted(out, key=lambda x: (x.get("type") or "", x["name"].lower()))
 
     if region_id == "Bosses":
-        from . import dungeons
         out = []
-        for d in dungeons.load_dungeons():
-            dname = d.get("name")
-            if not dname:
-                continue
-
+        # Deduped per (id, dungeon name): a roster row is emitted once per
+        # dungeon it belongs to (a shared mob really is in both), while the
+        # rift arena's roster is the rift rows' own roster attributed here.
+        seen_bosses = set()
+        seen_mobs = set()
+        for d, mobs, dname in _dungeon_rosters():
             if d.get("entrance_zone") == "Rifts" and not dname.lower().startswith("rift"):
                 dname = f"Rift {dname}"
 
             # Boss
             bid = d.get("boss_id")
-            if bid:
+            if bid and (bid, dname) not in seen_bosses:
+                seen_bosses.add((bid, dname))
                 info = e_data.get(bid, {})
                 nm = d.get("boss_name") or info.get("name") or names.unit_name(bid)
                 out.append({
@@ -931,17 +1359,33 @@ def units_by_region(region_id: str, ingame_order: bool = True) -> list[dict]:
                     "level": d.get("level", 99),
                     "is_rift": d.get("entrance_zone") == "Rifts",
                     "drops_spark": units.drops_spark(bid),
+                    # Dungeon-ONLY: a unit the instance reuses but the open
+                    # world also spawns keeps its spawn dots and gets the
+                    # gate added as one extra pin by the entrance resolver.
                     "coords": info.get("coords", []),
-                    "is_dungeon": True
+                    "is_dungeon": is_dungeon_only_unit(bid, True, info.get("coords"))
                 })
             
             # Mobs
-            for mid in d.get("mobs", []):
+            for mid in mobs:
+                if (mid, dname) in seen_mobs:
+                    continue
+                seen_mobs.add((mid, dname))
                 info = e_data.get(mid, {})
-                nm = info.get("name") or names.unit_name(mid)
+                nm = info.get("name")
+                if not nm or nm == mid:
+                    # Never print a raw id a label could spell out; a unit
+                    # with no row at all (`OgreHuman_Z1W_Claws`) still gets
+                    # a readable label instead of a blank.
+                    nm = names.unit_name(mid)
                 out.append({
                     "id": mid,
                     "name": nm,
+                    # The enemies manifest carries the card's art (a derived
+                    # clone row points at its base unit's icon), so pass it on
+                    # instead of letting the card key the atlas by the raw id
+                    # and paint an empty tile.
+                    "icon": info.get("icon") or clone_base_id(mid) or mid,
                     "type": dname,
                     "is_boss": False,
                     "is_elite": info.get("isElite", False),
@@ -950,7 +1394,7 @@ def units_by_region(region_id: str, ingame_order: bool = True) -> list[dict]:
                     "is_rift": d.get("entrance_zone") == "Rifts",
                     "drops_spark": units.drops_spark(mid),
                     "coords": info.get("coords", []),
-                    "is_dungeon": True
+                    "is_dungeon": is_dungeon_only_unit(mid, True, info.get("coords"))
                 })
         return out
 
@@ -983,7 +1427,12 @@ def units_by_region(region_id: str, ingame_order: bool = True) -> list[dict]:
     for uid, rid in u_regions.items():
         if rid == region_id:
             info = e_data.get(uid, {})
-            
+            # Same rule as the ordered path: unreleased pets are not
+            # Collection cards.
+            if region_id == "Pets" and (info.get("kind") or "").lower() in (
+                    "unreleased", "todo"):
+                continue
+
             # Prefer or fallback to companion catalog data if it's a companion
             cinfo = comp_data.get(uid)
             if cinfo:
@@ -1027,7 +1476,8 @@ def units_by_region(region_id: str, ingame_order: bool = True) -> list[dict]:
                 "is_critter": region_id == "Pets" or info.get("isCritter", False),
                 "drops_spark": units.drops_spark(uid),
                 "coords": info.get("coords", []),
-                "is_dungeon": uid in d_mobs
+                "is_dungeon": is_dungeon_only_unit(uid, uid in d_mobs,
+                                                   info.get("coords"))
             })
             
     # Sort primarily by type for pets and bosses, otherwise by name

@@ -41,6 +41,10 @@ onto the DPS tab's bottom row)."""
         left.setSpacing(14)
         self._entity_card = self._build_entity_hud_card()
         left.addWidget(self._entity_card)
+        # No extra window ON/OFF card here: every window already has its card
+        # on the Overlays page, and each window's own settings card carries the
+        # same switch (DPS HUD / Test Dummy / Run Timer). A third copy on this
+        # page was pure duplication.
         left.addStretch(1)
 
         # Right Column: Dungeon HUD + Minimap Radar
@@ -132,6 +136,9 @@ onto the DPS tab's bottom row)."""
             ("minimap_compass_labels", "N/E/S/W Labels",
              getattr(self.s, "minimap_compass_labels", True),
              lambda on: (self._set("minimap_compass_labels", on), self._touch_minimap())),
+            ("minimap_snap_player", "Snap To Player",
+             getattr(self.s, "minimap_snap_player", True),
+             self._set_minimap_snap),
         ]
         grid_widget = C.SegmentedGrid(items, cols=4)
         v.addWidget(grid_widget)
@@ -186,7 +193,9 @@ onto the DPS tab's bottom row)."""
 
         note = QtWidgets.QLabel(
             "• Right-click marker: Toggle done / undone (persists across sessions)\n"
-            "• Hold right-click & drag: Pan around the minimap radar")
+            "• Hold right-click & drag: Pan around the minimap radar\n"
+            "• Snap To Player (◎ in the header): re-centre the radar on you\n"
+            "• Right-double-click: re-centre the radar by hand, snapped or not")
         note.setStyleSheet(f"color:{theme.TEXT};font-size:13px;line-height:1.5;background:transparent;")
         note.setWordWrap(True)
         tip_lay.addWidget(note)
@@ -199,7 +208,9 @@ onto the DPS tab's bottom row)."""
         Meter card and the overlay's own buttons read and write, so flipping
         any surface live-applies to the open overlay."""
         card, lay = self._overlay_card_frame(
-            "Top DPS", tag="COMBAT METER", sprite_marker="activity")
+            "DPS HUD", tag="COMBAT METER", sprite_marker="activity")
+        # Open/close for this window lives on its Overlays page card; this card
+        # is only its chrome and scope toggles, as before.
         items = [
             ("dps_bare", "Borderless",
              bool(getattr(self.s, "dps_bare", False)), self._set_dps_bare),
@@ -240,22 +251,28 @@ onto the DPS tab's bottom row)."""
         bcr.valueChanged.connect(
             lambda v, a="dps_boss_clear_range": self._set(a, int(v)))
         self._boss_clear_range = bcr
-        bcr_row = QtWidgets.QHBoxLayout()
-        bcr_row.setContentsMargins(0, 6, 0, 0)
-        bcr_row.addWidget(C.Field("Boss Clear Range (m)", bcr), 1)
-        lay.addLayout(bcr_row)
-        # The one sentence this card would otherwise need a hover bubble for
-        # (`test_dps_settings_page_carries_no_hover_tooltips`).
+        # Stepper on the left, its one sentence on the right, on ONE band. The
+        # sentence used to sit on a full-width line of its own under the
+        # stepper, which made this the tallest part of the card and pushed the
+        # Run Timer card down a column that is shared with it. Side by side it
+        # costs one band instead of three wrapped lines.
+        bcr_field = C.Field("Boss Clear Range (m)", bcr)
+        for _bcr_lbl in bcr_field.findChildren(QtWidgets.QLabel):
+            _bcr_lbl.setStyleSheet("font-size: 9px;")
+        bcr_field.setMaximumWidth(190)
         bcr_note = QtWidgets.QLabel(
-            "Boss Clear Range closes and archives the trash run you are on "
-            "once you are this close to a boss, so the meter starts the boss "
-            "fight clean. Most rooms are caught by the game's own arena "
-            "trigger first; this is the fallback. 0 = proximity never closes "
-            "a run.")
+            "Closes and archives the trash run once you are this close to a "
+            "boss, so the meter starts the boss fight clean. 0 = proximity "
+            "never closes a run.")
         bcr_note.setWordWrap(True)
         bcr_note.setStyleSheet(
             f"font-size: 10px; font-weight: 600; color: {theme.DIM};")
-        lay.addWidget(bcr_note)
+        bcr_row = QtWidgets.QHBoxLayout()
+        bcr_row.setContentsMargins(0, 6, 0, 0)
+        bcr_row.setSpacing(10)
+        bcr_row.addWidget(bcr_field, 0, QtCore.Qt.AlignTop)
+        bcr_row.addWidget(bcr_note, 1, QtCore.Qt.AlignVCenter)
+        lay.addLayout(bcr_row)
         lay.addStretch(1)
         if not hasattr(self, "_top_dps_toggles") or self._top_dps_toggles is None:
             self._top_dps_toggles = []
@@ -486,6 +503,8 @@ onto the DPS tab's bottom row)."""
             ("entity_bare", "Borderless", self.s.entity_bare, self._set_entity_bare),
             ("entity_transparent", "Transparent", getattr(self.s, "entity_transparent", False), self._set_entity_transparent),
             ("show_compass", "Compass Needle", self.s.show_compass, self._set_show_compass),
+            ("gather_assist", "Gather Assist",
+             getattr(self.s, "gather_assist", False), self._set_gather_assist),
             ("auto_select_next_collectible", "Auto-Track Next", self.s.auto_select_next_collectible,
              lambda on: self._set("auto_select_next_collectible", on)),
             ("limit_by_zone", "Limit by Zone", self.s.limit_by_zone,
@@ -693,6 +712,29 @@ onto the DPS tab's bottom row)."""
         except Exception:
             pass
 
+    def _set_gather_assist(self, on: bool) -> None:
+        """Start/stop the gatherable harvest loop (Entity HUD → Gather Assist).
+
+        The loop IS a tracker target (`GATHER_NEXT`), not a passive flag, so
+        this starts it the way a HUD row click would; clearing the target
+        turns it off, and the switch follows (`TrackController.track`).
+        With no model attached (game closed) only the setting changes -
+        `TrackController.set_model` picks it up on attach.
+        """
+        self._set("gather_assist", on)
+        mgr = getattr(self, "overlay_mgr", None)
+        tracker = getattr(mgr, "tracker", None) if mgr is not None else None
+        if tracker is None:
+            return
+        from ....ui.tracker import GATHER_NEXT
+        try:
+            if on:
+                tracker.track("gather", GATHER_NEXT)
+            elif getattr(tracker.s, "track_id", "") == GATHER_NEXT:
+                tracker.clear()
+        except Exception:
+            pass
+
     def _set_dps_bare(self, on: bool) -> None:
         if hasattr(self, "_set_bare"):
             self._set_bare("dps", on)     # live-applies to the open overlay
@@ -793,8 +835,14 @@ onto the DPS tab's bottom row)."""
 
     def _touch_minimap(self) -> None:
         ov = getattr(self, "overlays", {}).get("map")
-        if ov is not None and hasattr(ov, "canvas"):
-            ov.canvas.update()
+        if ov is None or not hasattr(ov, "canvas"):
+            return
+        # The shape switch also owns the window's round mask and the panel
+        # behind it, so a repaint alone would leave the old box on screen
+        # until the next relaunch.
+        if hasattr(ov, "apply_shape"):
+            ov.apply_shape()
+        ov.canvas.update()
 
     def _set_minimap_layer(self, attr: str, on: bool) -> None:
         """Toggle a minimap POI layer + re-scan POIs immediately."""
@@ -812,4 +860,17 @@ onto the DPS tab's bottom row)."""
                 ov.set_hide_collected(on)
             elif hasattr(ov, "canvas"):
                 ov.canvas.refresh()
+
+    def _set_minimap_snap(self, on: bool) -> None:
+        """Follow the player with the radar, or leave a pan where it is.
+
+        The overlay owns the behaviour (and the header button that mirrors
+        it), so route the switch through `set_snap` when the minimap is
+        open; closed, the saved setting is all there is to write.
+        """
+        ov = getattr(self, "overlays", {}).get("map")
+        if ov is not None and hasattr(ov, "set_snap"):
+            ov.set_snap(on)
+        else:
+            self._set("minimap_snap_player", on)
 

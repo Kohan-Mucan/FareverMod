@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, fields, asdict, MISSING
 from ..runtime.persist import atomic_write_json, backup_corrupt
 
 from .store import (
+    ALL_GATHER_SIZES,
     ALL_GATHER_TYPES,
     _DICT_PROPS,
     _PROP_MAP,
@@ -83,6 +84,21 @@ class Settings(_ProfileAccessors):
     entity_font_size: int = 15
     # Enabled gatherable type keys (see ALL_GATHER_TYPES). Defaults to all.
     show_gatherable_types: list = field(default_factory=lambda: list(ALL_GATHER_TYPES))
+    # Enabled node SIZE tiers per picker group - {"flowers": [...], "ore":
+    # [...]} of ALL_GATHER_SIZES. The size row under each type row filters the
+    # same nodes one tier down (see geo.gatherables.get_size_key). A missing
+    # group, or a settings.json written before these rows existed, reads as
+    # "every size on" rather than as an empty set that would hide the layer.
+    show_gatherable_sizes: dict = field(
+        default_factory=lambda: {"flowers": list(ALL_GATHER_SIZES),
+                                 "ore": list(ALL_GATHER_SIZES)})
+    # Gather Assist (Entity HUD card): the compass needle walks the gatherable
+    # types ticked above - nearest node now, the NEXT one as soon as the
+    # current node is picked (see `ui.tracker.GATHER_NEXT`). Off by default:
+    # it takes the target over. The target itself is not persisted
+    # (track_kind/track_id never are), so this bit is what brings the loop
+    # back on attach; `TrackController.track`/`clear` keep it in sync.
+    gather_assist: bool = False
     # Entity HUD rift-timer card's own on/off (2026-09-19) — the section switch
     # the Dungeon HUD has as dungeon_show_rift. The `show_rift_timer` MODE
     # (Off / Active / Always) still applies on top, so the card shows only when
@@ -102,6 +118,13 @@ class Settings(_ProfileAccessors):
     # Minimap N/E/S/W direction labels: their OWN toggle, independent of the
     # main compass needle (show_compass) — off hides the letters only.
     minimap_compass_labels: bool = True
+    # Snap the radar back to the player. ON (default) re-centres a panned
+    # view as soon as they walk off the spot it was panned from - a manual
+    # right-drag pan used to stick for the whole session, which read as "the
+    # minimap does not follow me". OFF keeps a pan where it was put (reading
+    # a corner of the zone while walking); right-double-click still
+    # re-centres by hand either way.
+    minimap_snap_player: bool = True
 
     # ===================== Character =====================
     player_class: str = "Auto"
@@ -154,7 +177,11 @@ class Settings(_ProfileAccessors):
     # lives in the open world, so the radius is what surfaces a board there (and
     # what starts, and ends, a dummy test). 0 = no distance cap. Defaults are
     # "close enough to be standing at it". Settings > DPS > Test Dummy.
-    dps_dummy_range: int = 5
+    # Metres from the player that still count as "at the dummy". 10 m is the
+    # default for a FRESH settings file only: an existing file keeps whatever
+    # the user saved (theirs is 5 m), and the value never ends a test any more
+    # - combat does that (see core/dps_dummy.dummy_in_range).
+    dps_dummy_range: int = 10
     dps_boss_clear_range: int = 30
     dps_dummy_free: bool = False
     # Auto On: the Test Dummy HUD appears by itself while a dummy is in range
@@ -202,7 +229,7 @@ class Settings(_ProfileAccessors):
     # the game relaunches and the saved address goes stale.
     dmg_display_type: str = ""           # hex st.ui.DamageDisplay hl_type ptr
     dmg_result_type: str = ""            # hex st.skill.DamageResult hl_type ptr
-    dps_mode: str = "injector"          # "proxy" (Option 1) | "injector" (Option 2) | "memory" (Option 3)
+    dps_mode: str = "injector"          # "proxy" (Option 1) | "injector" (Option 2) | "off" ("Don't use any")
     dps_proxy_dll: str = "dinput8.dll"  # pe_imports.PROXY_RECOMMENDED (winmm retired 2026-09-23)
     dps_hook_enabled: bool = True        # legacy mirror: True only when dps_mode == "injector"
     farever_game_dir: str = ""           # detected or user-specified path to Farever game folder
@@ -217,6 +244,12 @@ class Settings(_ProfileAccessors):
     # Overlays card's toggles resolve through _PROP_MAP as `dummy_bare` /
     # `dummy_transparent` and round-trip through this list.
     dummy_options: list = field(default_factory=list)
+    # HUD windows that were OPEN when DPS capture was switched off ("Don't use
+    # any"). They are closed and locked while no engine records, and this list
+    # is what "turn them back on" reads when Option 1/2 is picked again — so the
+    # master switch remembers the choice it interrupted instead of silently
+    # discarding it. Empty when there is nothing to restore.
+    dps_hud_restore: list = field(default_factory=list)
 
     # ===================== Pages (Settings → Pages) =====================
     # Nav keys the user turned off: removed from the sidebar and never built.

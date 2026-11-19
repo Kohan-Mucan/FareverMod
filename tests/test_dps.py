@@ -1266,6 +1266,44 @@ def test_the_event_path_counters_say_where_events_stop():
     assert s["attributed"] + s["filtered"] + s["dropped"] == s["pulled"]
 
 
+def test_server_numeric_ids_translate_to_scene_addrs():
+    """Dec-2026 build: DamageInfo target/source are server numeric ids, not
+    scene addrs (live hunt 2026-12-04: foe id 23390435 at its scene object
+    +0x20, hero id 23390039 at the hero object +0x20). Without translation
+    the event decodes but matches no foe, no hero and no pa, and the meter
+    reads zero on a fight the capture saw. With it, the hit lands on the
+    dummy board like an addr-carrying event."""
+    HERO_ID = 23390039
+    FOE_ID = 23390435
+
+    class _Proc:
+        def try_read(self, addr, n):
+            v = {PA + 0x20: HERO_ID, FOE + 0x20: FOE_ID}.get(addr)
+            if v is None or n != 8:
+                return None
+            return v.to_bytes(8, "little")
+
+    m = _Model()
+    m.proc = _Proc()
+    m._units = [_hero(PA), training_dummy(FOE, uid="Dummy", hp=100000.0)]
+    tr = DpsTracker(m)
+    tr.dummy_target_s = 60.0
+    tr.update()
+    assert tr.in_dummy_fight is True
+    # The wire shape: ids where the addrs used to be.
+    m.damage.push(DamageEvent(amount=150.0, skill="?", source_addr=HERO_ID,
+                              target_addr=FOE_ID, t=time.time()))
+    tr.update()
+    assert tr.dummy_session.group_damage == 150.0
+    assert m.damage.stats.snapshot()["attributed"] == 1
+    # ...while a real addr event on the same tick still routes untouched.
+    m.damage.push(DamageEvent(amount=50.0, skill="Sword_Base_Attack",
+                              source_addr=PA, target_addr=FOE,
+                              t=time.time()))
+    tr.update()
+    assert tr.dummy_session.group_damage == 200.0
+
+
 def test_the_coordinator_measures_the_bridge_payload_without_touching_the_bridge():
     """Bytes off the wire are only knowable inside the bridge, and the bridge is
     a file with its own owners — so the coordinator counts at the bridge's one
@@ -1708,11 +1746,11 @@ def test_walking_out_of_the_radius_clears_the_meter_to_ready():
     assert any(abs(h.group_damage - 500.0) < 1e-6 for h in tr.history)
 
 
-def test_the_game_in_combat_badge_is_held_down_when_a_dummy_test_ends():
-    """The client keeps isInCombat set anywhere inside a training yard, so a
-    finished test left the badge and the armed clock reading IN COMBAT off a
-    fight that was over. The test's own end suppresses it until the game
-    catches up or a real swing lands."""
+def test_a_dummy_test_stays_open_while_the_game_reports_combat():
+    """The client keeps isInCombat set anywhere inside a training yard, so
+    stepping back must NOT end the test: the game's own combat is the
+    authority (live 2026-12-04 - a 5 m radius closed a fight the game still
+    called combat). It ends when combat goes away, never on distance."""
     m = _Model()
     m.combat_state_value = {"in_combat": True, "combat_start": 1.0,
                             "combat_id": 7}
@@ -1721,34 +1759,36 @@ def test_the_game_in_combat_badge_is_held_down_when_a_dummy_test_ends():
     tr._dummy_gone_grace_s = 0.0
     m._units = [_hero(PA), training_dummy(FOE, uid="Dummy", hp=100000.0)]
     tr.update()
-    assert tr.combat_state is not None and tr.combat_state.get("in_combat") is True
+    # The rule under test reads `combat_state`; the poll that fills it has its
+    # own test, so the game's answer is set here directly.
+    tr.combat_state = dict(m.combat_state_value)
+    assert tr.combat_state.get("in_combat") is True
     m.damage.push(DamageEvent(amount=500.0, skill="Sword_Base_Attack",
                               source_addr=PA, target_addr=FOE, t=time.time()))
     tr.update()
+    assert tr.in_dummy_fight is True
 
-    m._units = [_hero(PA)]                  # end the test by walking away
+    m._units = [_hero(PA)]                  # stepped back, game still in combat
+    tr.combat_state = dict(m.combat_state_value)
     tr.update()
-    assert tr.in_dummy_fight is False
-    assert tr.combat_state.get("in_combat") is False
-    assert tr.armed_fight() is None
+    assert tr.in_dummy_fight is True        # combat owns the end, not distance
 
-    # a real swing clears the hold: combat shows again
-    m._units = [_hero(PA), _foe(BOSS, uid="Trash_Pig", hp=500.0)]
-    time.sleep(0.01)
-    m.damage.push(DamageEvent(amount=100.0, skill="Sword_Base_Attack",
-                              source_addr=PA, target_addr=BOSS, t=time.time()))
+    m.combat_state_value = {"in_combat": False, "combat_start": 1.0,
+                            "combat_end": 9.0, "combat_id": 7}
+    tr.combat_state = dict(m.combat_state_value)
     tr.update()
-    assert tr._dummy_combat_suppressed is False
+    assert tr.in_dummy_fight is False       # the game's combat went away
 
 
-def test_walking_out_of_the_dummy_radius_ends_the_test():
-    """The dummy has no end signal in the game, so the one the tracker CAN
-    compute — the dummy no longer inside the radius — ends an abandoned test.
-    Without it the fight stayed in COMBAT (feeding capture a combat cadence from
-    an empty yard) and kept the finished test pinned over whatever the player
-    did next. The grace is what keeps a single unreadable scan pass from ending
-    a live test."""
+def test_a_cleared_yard_ends_the_test_once_combat_is_over():
+    """The radius is the END only when the game itself says the fight is over:
+    with combat gone, a dummy that leaves the scan (or a player who walks out)
+    ends an abandoned test after the grace. While the game still reports
+    combat, the radius must not close it (live 2026-12-04), and the grace is
+    what keeps a single unreadable scan pass from ending a live test."""
     m = _Model()
+    m.combat_state_value = {"in_combat": False, "combat_start": 0.0,
+                            "combat_id": 7}
     tr = DpsTracker(m)
     dummy = training_dummy(FOE, uid="Dummy", hp=100000.0)
     m._units = [_hero(PA), dummy]
@@ -2419,6 +2459,71 @@ def test_pure_kill_notification_confirms_boss_defeat_on_despawn(monkeypatch):
     bosses = [s for s in tr.history if s.kind == "boss"]
     assert bosses and "Defeated" in bosses[-1].name
     assert any("boss defeat confirmed" in line.lower() for line in logs)
+
+
+def test_a_numeric_server_id_on_the_kill_line_confirms_the_boss_kill(monkeypatch):
+    """The Dec-2026 build names units by SERVER id on the wire, and a kill line
+    carries only that id.
+
+    Every matcher in `_events_confirm_boss_kill` was built on the prefab
+    `unitId` (or the display name), so a numeric uid matched neither: the boss
+    died, despawned before its HP could read 0, and the WON pull was filed as an
+    unfinished boss fight - the report "in fights it only logged the failed
+    ones". The batch's own id table already knows which scene object the number
+    belongs to, so the same death notification now confirms by that route.
+    """
+    _declare_boss(monkeypatch, "Boss_Foo")
+    m = _Model()
+    m.dungeon_boss = "Boss_Foo"
+    tr = DpsTracker(m)
+    logs = []
+    tr.log_line = logs.append
+    m._units = [_hero(PA), _foe(BOSS, uid="Boss_Foo", hp=100000.0,
+                                  is_boss=True)]
+    # While the boss is still scannable its server id is learned: 4242 is the
+    # scene object of the engaged boss.
+    monkeypatch.setattr(DpsTracker, "_server_id_addr_map",
+                        lambda self, pa, heroes, foes: {4242: BOSS})
+    tr.update()
+    assert tr.in_boss_fight is True
+    m.damage.push(DamageEvent(amount=500.0, skill="Meteor", source_addr=PA,
+                              target_addr=BOSS, t=time.time()))
+    tr.update()
+    assert tr.boss_session.group_damage > 0.0
+
+    # The death line arrives after the corpse has already left the scene, so
+    # THIS drain holds no entry at all - the id has to have been remembered
+    # from the ticks that could still see the boss. The kill line names that
+    # number and nothing else.
+    monkeypatch.setattr(DpsTracker, "_server_id_addr_map",
+                        lambda self, pa, heroes, foes: {})
+    m._units = [_hero(PA)]
+    m.damage.push(DamageEvent(amount=0.0, kill=True,
+                              target_name="4242", t=time.time()))
+    tr.update()
+    assert tr.in_boss_fight is False
+    bosses = [s for s in tr.history if s.kind == "boss"]
+    assert bosses and "Defeated" in bosses[-1].name
+    assert any("boss defeat confirmed" in line.lower() for line in logs)
+
+    # ...and a number the table does not know is still no evidence: the fight
+    # stays open for the boss that is actually engaged.
+    m = _Model()
+    m.dungeon_boss = "Boss_Foo"
+    tr = DpsTracker(m)
+    m._units = [_hero(PA), _foe(BOSS, uid="Boss_Foo", hp=100000.0,
+                                  is_boss=True)]
+    tr.update()
+    m.damage.push(DamageEvent(amount=500.0, skill="Meteor", source_addr=PA,
+                              target_addr=BOSS, t=time.time()))
+    tr.update()
+    monkeypatch.setattr(DpsTracker, "_server_id_addr_map",
+                        lambda self, pa, heroes, foes: {4242: BOSS})
+    m.damage.push(DamageEvent(amount=0.0, kill=True,
+                              target_name="7777", t=time.time()))
+    tr.update()
+    assert tr.in_boss_fight is True
+    assert tr._boss_kill_pending == 0.0
 
 
 def test_stray_kill_notification_does_not_end_boss_fight_early():
@@ -6204,6 +6309,33 @@ def test_an_index_row_is_rebuilt_once_its_file_changes(tmp_path):
     assert [r["path"] for r in rows4] == [str(month / "Zul'farak.json.gz")]
 
 
+def test_refresh_index_writes_nothing_when_no_row_changed(tmp_path):
+    """An unchanged archive must not rewrite index.json.
+
+    `persist()` calls refresh_index after every archived fight, and most of
+    those runs rebuild exactly the rows already on disk - writing them back
+    was a temp+replace per fight for a file that had not changed.
+    """
+    from farever_companion.core import dps_archive
+
+    month = tmp_path / time.strftime("%Y-%m")
+    month.mkdir(parents=True)
+    dps_archive.write_sessions(month / "King Ratsar.json.gz", [_boss_kill()])
+    dps_archive.refresh_index(tmp_path)
+    idx = dps_archive.index_path(tmp_path)
+    before = idx.stat().st_mtime_ns
+
+    rows = dps_archive.refresh_index(tmp_path)
+    assert idx.stat().st_mtime_ns == before, \
+        "index.json was rewritten although no row changed"
+    assert [r["path"] for r in rows] == [r["path"]
+                                            for r in dps_archive.read_index(tmp_path)]
+
+    # a real change still lands on disk
+    dps_archive.write_sessions(month / "Zul'farak.json.gz", [_boss_kill("Zul'farak")])
+    dps_archive.refresh_index(tmp_path)
+    assert idx.stat().st_mtime_ns != before
+
 
 def test_the_sidecar_rollup_reproduces_the_parsed_records():
     """A record built from sidecars equals one built from parsed sessions.
@@ -6802,6 +6934,34 @@ def test_a_log_that_recorded_no_party_omits_the_fields_entirely():
     assert "game_version" not in out and "game_versions" not in out
     # and a log with nothing in it at all says the same, not "party of 0"
     assert "party_size" not in summarize([])
+
+
+def test_the_sidecar_lists_every_kind_the_log_holds():
+    """`kinds` is what lets the Fights list's Test Dummy filter fold a log.
+
+    A collapsed row is drawn without parsing the log, so the Test Dummy filter
+    used to leave every boss and trash log on screen: the verdict could only
+    rule out a `dummy`-NAMED file. The sidecar now names the kinds the file
+    holds, read from every session - a fight that dealt nothing still happened
+    and still opens as a row - so the filter can be exact without a parse.
+    """
+    from farever_companion.core.dps_data import CombatSession
+    from farever_companion.core.dps_records import summarize
+
+    boss = _party_fight("steam-1", 1000.0, [("Kartik", "warrior", True)])
+    dummy = CombatSession("Training Dummy", kind="dummy")
+    dummy.start_time = 2000.0
+    dummy.record_hit("Training Dummy", 1, 100.0, 0.0, 250.0, caster_name="You",
+                     skill_id="Sword_Base_Attack", skill_name="Sword",
+                     when=2001.0)
+    idle = CombatSession("Training Dummy", kind="dummy")   # no damage at all
+    idle.start_time = 3000.0
+
+    out = summarize([boss, dummy, idle])
+    assert out["kinds"] == ["boss", "dummy"]
+    # `fights` still counts only what dealt damage; `kinds` is about the file.
+    assert out["fights"] == 2
+    assert summarize([])["kinds"] == []
 
 
 def test_a_raid_party_is_capped_but_its_size_is_not():

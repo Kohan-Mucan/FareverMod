@@ -1659,6 +1659,18 @@ def test_eviction_drops_page_owned_widget_attrs(cp):
     # the cross-page calls the tick/refresh path makes now degrade quietly
     cp._clear_codex_map_selection()
     cp._refresh_codex_grid()
+
+    # a CONTAINER of page widgets is just as stale as a bare attribute: the
+    # gear page's chip dicts outlived it, and mouse BACK then raised
+    # `Internal C++ object (FilterChip) already deleted`
+    cp._select_nav("gear")
+    chips = cp._items_type_chips
+    assert chips and all(cp._widget_alive(c) for c in chips.values())
+    cp._evict_page("gear")
+    drain_deleted()
+    assert not hasattr(cp, "_items_type_chips"), \
+        "a dict of evicted widgets outlived its page"
+    assert cp.consume_pane_back() is False
 def test_codex_map_writes_survive_a_dead_canvas(cp):
     """A codex map write against a DELETED canvas is a no-op, not a fault.
 

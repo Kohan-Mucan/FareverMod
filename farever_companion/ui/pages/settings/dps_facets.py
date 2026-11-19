@@ -45,6 +45,15 @@ that surfaces external changes."""
         "memory": "Option 3: Memory Reader",
     }
 
+    #: Capture modes the current game build can no longer feed. A retired mode
+    #: keeps its card (the explanation belongs where the option was) but can
+    #: never be selected: its card is muted, its Select button disabled, and
+    #: `_set_dps_mode_key` refuses the key even if a caller asks directly.
+    #: Option 3 read floating combat text out of HashLink memory; the Dec-2026
+    #: build no longer exposes it in a readable layout, so the scanner finds
+    #: nothing and the meter silently reported zero.
+    _DPS_RETIRED_MODES = frozenset({"memory"})
+
     def _build_dps_card(self) -> QtWidgets.QFrame:
         """Top DPS meter settings: default view + row limits.
 
@@ -123,7 +132,103 @@ that surfaces external changes."""
 
         lay.addLayout(pref_cols)
 
+        # The windows' ON/OFF switches live in each window's own card (the DPS
+        # HUD and Test Dummy cards on this tab, the Run Timer card) and on the
+        # Overlays page; this card owns only the meter's own preferences.
+
         return card
+
+    def _sync_dps_hud_switches_to_capture(self, capture_off: bool) -> None:
+        """Capture off closes and locks the DPS/Test Dummy switches — reversibly.
+
+        The HUDs read the live ring, so with no engine attached they would sit
+        on screen showing zeros. Turning capture off therefore turns them off
+        (through the same manager request both surfaces use, so the choice is
+        persisted and the windows really close) and disables the switches until
+        an option is picked again.
+
+        It also REMEMBERS what was on: the open windows are written to
+        `dps_hud_restore` (persisted, so this survives a restart while capture
+        is off) and reopened when Option 1/2 is picked again. Only windows that
+        were open at the moment of disabling are restored — a HUD the user had
+        already switched off must stay off.
+        """
+        # The windows close even if the HUD tab was never built, so this part
+        # is not gated on any widget existing.
+        if capture_off:
+            armed = []
+            for key in ("dps", "dummy"):
+                try:
+                    if self._hud_window_shown(key):
+                        armed.append(key)
+                except Exception:
+                    pass
+            if armed:
+                self._set("dps_hud_restore", armed)
+            for key in armed:
+                try:
+                    self._set_hud_window(key, False)
+                except Exception:
+                    pass
+        else:
+            # Capture is back: reopen exactly what it took away. A window
+            # already open (the Overlays page can still open one) is left
+            # alone, and the list is cleared either way so a later disable
+            # records a fresh snapshot instead of replaying an old one.
+            restore = [k for k in (getattr(self.s, "dps_hud_restore", None)
+                                   or []) if k in ("dps", "dummy")]
+            if restore:
+                self._set("dps_hud_restore", [])
+                for key in restore:
+                    try:
+                        if not self._hud_window_shown(key):
+                            self._set_hud_window(key, True)
+                    except Exception:
+                        pass
+
+
+    def _hud_window_shown(self, key: str) -> bool:
+        """Whether one HUD window is on: live in the manager, or persisted on.
+
+        The manager's dict is the truth while the app runs (a window can be
+        open without the setting having flushed yet); `open_overlay_*` is the
+        same intent the Overlays card persists, so the two surfaces agree and
+        a launch honours whichever was switched last.
+        """
+        mgr = getattr(self, "overlay_mgr", None)
+        overlays = getattr(mgr, "overlays", None) if mgr is not None else None
+        try:
+            if isinstance(overlays, dict) and overlays.get(key) is not None:
+                return True
+        except Exception:
+            pass
+        return bool(getattr(self.s, f"open_overlay_{key}", False))
+
+    def _set_hud_window(self, key: str, on: bool) -> None:
+        """Switch one HUD window on/off through the manager's own request path.
+
+        `OverlayManager.request` owns closing the window, dropping a queued
+        staggered open and persisting `open_overlay_*` — reusing it keeps this
+        switch and the Overlays card the same switch. A headless host with no
+        manager still persists the intent, so the choice survives the session.
+        """
+        on = bool(on)
+        req = getattr(self, "_request_overlay", None)
+        try:
+            if callable(req):
+                req(key, on)
+            else:
+                mgr = getattr(self, "overlay_mgr", None)
+                if mgr is not None:
+                    mgr.request(key, on)
+                elif hasattr(self.s, f"open_overlay_{key}"):
+                    setattr(self.s, f"open_overlay_{key}", on)
+        except Exception:
+            pass
+        # Reflect what the manager actually did (a placement rule may refuse to
+        # open a window here — e.g. the dummy HUD inside an instance) without
+        # re-firing any toggle. The windows' own switches live on the Overlays
+        # page cards; this settings page has no copy of them any more.
 
     def _set_dps_solo_only(self, on: bool) -> None:
         """Persist the solo-only meter/combat-page view toggle."""
@@ -168,6 +273,13 @@ that surfaces external changes."""
                     seg.blockSignals(False)
             except Exception:
                 pass
+        # The HUD switches follow whichever surface was flipped last (the
+        # Overlays page card closes a window too), the same way the chips above
+        # follow the meter.
+        # Re-shown tab or an Overlays-page change: capture-off still closes the
+        # floating HUDs and capture-on restores what it closed.
+        self._sync_dps_hud_switches_to_capture(
+            getattr(self.s, "dps_mode", "proxy") == "off")
         for attr, st in getattr(self, "_settings_steppers", []) or []:
             if attr in ("dps_top_count", "heals_top_count",
                         "dps_log_keep_days", "dps_fights_recent_days"):
@@ -188,8 +300,10 @@ class SettingsDpsMemoryMixin:
         card = QtWidgets.QFrame()
         card.setObjectName("DpsOptCard3")
         card.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
-        card.setCursor(QtCore.Qt.PointingHandCursor)
-        card.mousePressEvent = lambda ev: self._set_dps_mode_key("memory")
+        # No pointing cursor and no click handler: the card is a notice now, not
+        # a choice. `_set_dps_mode_key` refuses the mode too, so a stale click
+        # path (or an old test) cannot select it either.
+        card.setCursor(QtCore.Qt.ArrowCursor)
         lay = QtWidgets.QVBoxLayout(card)
         lay.setContentsMargins(14, 12, 14, 12)
         lay.setSpacing(8)
@@ -205,12 +319,36 @@ class SettingsDpsMemoryMixin:
         # Fixed height: without this, the card layout stretches the pill to
         # fill leftover space, making the three badges wildly different sizes.
         badge.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Fixed)
-        lay.addWidget(badge, 0, QtCore.Qt.AlignHCenter)
         self._dps_mode_badges["memory"] = badge
+
+        # The retirement notice, in the error colour and ABOVE the pitch: it is
+        # the first thing the reader has to know about this option, and the
+        # green "pure passive memory scan" copy below now reads as history.
+        # Two lines, not three: the "Use Option 1 or Option 2" tail wrapped
+        # onto its own row and pushed every card below the notice down.
+        unusable = QtWidgets.QLabel(
+            "✕ NO LONGER USABLE — the devs changed how damage payloads are "
+            "read, so it can no longer capture from memory.")
+        unusable.setWordWrap(True)
+        # A softer red than the page's error colour: this is a retired option,
+        # not a fault the reader has to act on right now.
+        unusable.setStyleSheet(
+            "font-size: 12px; font-weight: 700; color: #F87171;")
+
+        # Fade the informational half of the card: a disabled option should
+        # read as out of service before any of its text is read. The effect
+        # wraps badge + notice + copy in an inner frame, NOT the card itself,
+        # because the action button below is live ("Don't use any") and must
+        # not look disabled.
+        faded = QtWidgets.QFrame()
+        faded.setStyleSheet("background: transparent; border: none;")
+        fade = QtWidgets.QGraphicsOpacityEffect(faded)
+        fade.setOpacity(0.62)
+        faded.setGraphicsEffect(fade)
 
         # One lead+body block (lead phrase in the card's accent color) keeps
         # all three option cards the same shape: badge, description, features,
-        # one action row, Select button.
+        # one action row — though this card's action is the OFF switch.
         desc = QtWidgets.QLabel(
             "<span style=\"color:#10B981;font-weight:600;\">Pure passive memory "
             "scan (DamageReader).</span> Zero DLLs, zero injectors, and zero "
@@ -220,7 +358,6 @@ class SettingsDpsMemoryMixin:
         desc.setTextFormat(QtCore.Qt.RichText)
         desc.setStyleSheet(f"font-size: 12px; color: {theme.MUTED}; line-height: 1.3;")
         desc.setWordWrap(True)
-        lay.addWidget(desc)
 
         feats = QtWidgets.QLabel(
             "✓ 100% passive memory reading (read-only handle)<br>"
@@ -233,15 +370,33 @@ class SettingsDpsMemoryMixin:
         feats.setTextFormat(QtCore.Qt.RichText)
         feats.setStyleSheet(f"font-size: 12px; color: {theme.TEXT}; line-height: 1.4;")
         feats.setWordWrap(True)
-        lay.addWidget(feats)
 
-        sel_btn = QtWidgets.QPushButton("Select Option 3")
-        sel_btn.setCursor(QtCore.Qt.PointingHandCursor)
-        sel_btn.setFixedHeight(36)
-        sel_btn.setMinimumWidth(190)   # uniform across the three cards
-        sel_btn.clicked.connect(lambda: self._set_dps_mode_key("memory"))
-        lay.addWidget(sel_btn)
-        self._dps_mode_select_btns["memory"] = sel_btn
+        # The faded half: badge + retirement notice + the old pitch. Assembled
+        # here so the card can still add the action button unfaded below it.
+        inner = QtWidgets.QVBoxLayout()
+        inner.setContentsMargins(0, 0, 0, 0)
+        inner.setSpacing(8)
+        inner.addWidget(badge, 0, QtCore.Qt.AlignHCenter)
+        inner.addWidget(unusable)
+        inner.addWidget(desc)
+        inner.addWidget(feats)
+        faded.setLayout(inner)
+
+        # Option 3's action slot now owns the ONE way to choose no engine at
+        # all. It replaces the disabled "No longer usable" button, so the row
+        # of cards keeps a button per slot and the page needs no extra header
+        # control: "Don't use any" detaches both engines (see
+        # `_set_dps_mode_key("off")`) until Option 1 or Option 2 is picked
+        # again.
+        off_btn = QtWidgets.QPushButton("✕ Don't use any")
+        off_btn.setCursor(QtCore.Qt.PointingHandCursor)
+        off_btn.setFixedHeight(36)
+        off_btn.setMinimumWidth(190)   # uniform across the three cards
+        off_btn.clicked.connect(lambda: self._set_dps_mode_key("off"))
+        self._dps_off_btn = off_btn
+
+        lay.addWidget(faded)
+        lay.addWidget(off_btn)
 
         self._dps_mode_cards["memory"] = card
         return card

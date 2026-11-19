@@ -44,6 +44,31 @@ def _is_world_poi(m: dict) -> bool:
         return True
     return bool(m.get("target_activity") or m.get("name"))
 
+def _rift_gate_name(name, activity, zone) -> str | None:
+    """A rift GATE's display name: the zone it stands in.
+
+    Every entrance opens the SAME activity, and the sheet names each row
+    after it (`POI Rift 01`, activity `POI_Rift_01`) - so any surface that
+    printed the row's own name showed the identical "POI Rift 01" for
+    Talitha Falls, Tiocha and the Obral gate, and nothing but the row's `id`
+    said which gate a marker was. The zone IS the gate's identity: it is
+    what the live world-event slot resolves to, what the Entity HUD's rift
+    row shows and what the hourly prediction names.
+
+    Corrected HERE, beside `_MOUNT_VENDOR_IDS`, for the same reason: every
+    reader (minimap marker, waypoint row, codex map, POI lookups) labels a
+    gate from this index, so one correction makes them all agree. A gate the
+    sheet ever names distinctly keeps its own name.
+    """
+    if not zone:
+        return name
+    generic = ((name or "").replace("_", " ").strip().casefold()
+               == (activity or "").replace("_", " ").strip().casefold())
+    if name and not generic:
+        return name
+    from ..data import names
+    return names.zone_display(zone) or name
+
 
 @lru_cache(maxsize=1)
 def load_pois() -> list[POI]:
@@ -56,6 +81,10 @@ def load_pois() -> list[POI]:
     every surface that shows a shop takes its kind from this index: the minimap
     drew the two mount kiosks as ordinary vendors (it has no mount kiosk at all
     otherwise) while the Codex NPC directory already called them mount shops.
+
+    Rift GATES are named by the zone they stand in (`_rift_gate_name`) - the
+    sheet gives all of them the same activity name, which made every gate's
+    marker read the same thing.
     """
     from ..data import cdb
     out = []
@@ -68,6 +97,10 @@ def load_pois() -> list[POI]:
         sub_kind = m.get("sub_kind", "")
         if m.get("id") in _MOUNT_VENDOR_IDS and sub_kind != "mountshop":
             sub_kind = "mountshop"
+        name = m.get("name")
+        if sub_kind == "rift":
+            name = _rift_gate_name(name, m.get("target_activity"),
+                                   m.get("zone"))
         out.append(POI(
             id=m.get("id", ""),
             kind=m.get("kind", "poi"),
@@ -75,7 +108,7 @@ def load_pois() -> list[POI]:
             x=float(wp["x"]),
             y=float(wp["y"]),
             z=float(m.get("z", 0.0)),
-            name=m.get("name"),
+            name=name,
             zone=m.get("zone"),
             target_activity=m.get("target_activity"),
             spawn_unit=m.get("spawn_unit"),
@@ -91,17 +124,19 @@ def load_pois() -> list[POI]:
 _NPC_KINDS = ("npc", "vendor", "petshop", "mountshop")
 
 # HAND-FACT: _MOUNT_VENDOR_IDS
-# The poi_locs sheet files the two mount tamers under the plain `vendor`
+# The poi_locs sheet files Perina Wann's stalls under the plain `vendor`
 # sub_kind, so `mountshop` came out with ZERO placements and the mount/glider
 # shops were listed as ordinary shopkeepers that sold no mounts. It is the
-# game's own ids that say what they are - `MountTamer_NPC_1` (Perina Wann,
-# Navelin) and `MountTamer_NPC_2` (Perina Wann, Orange Highland) - and the
-# sheet patch that would make this list unnecessary is not in this repo. The
+# game's own ids that say what they are - `MountTamer_NPC_1`
+# (Z1_Primevalley_Hub), `MountTamer_NPC_2` (Z2_Azuram_Highland) and the
+# patch's third stall `MountTamer_NPC_3` (Z4_Almaz_HUB) - and the sheet patch
+# that would make this list unnecessary is not in this repo. The
 # correction is applied in `load_pois()`, the one place the role is built, so
 # every reader (the minimap kiosks, the Codex NPC directory, `by_id()`) sees the
 # same kind. A sheet that starts saying `mountshop` itself is a red test, not a
 # silent double override.
-_MOUNT_VENDOR_IDS = ("MountTamer_NPC_1", "MountTamer_NPC_2")
+_MOUNT_VENDOR_IDS = ("MountTamer_NPC_1", "MountTamer_NPC_2",
+                     "MountTamer_NPC_3")
 
 
 @lru_cache(maxsize=1)

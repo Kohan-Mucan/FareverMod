@@ -19,6 +19,14 @@ from .catalog import _data, item, items
 from .craft import is_craftable
 from .labels import category, is_gear, is_two_handed, own_stats
 
+# The game's level cap: 35 since the 2026-11 Obral Summit patch (it was 25
+# through Z3). Every loadout-side read — stat previews, BiS scoring, the
+# off-hand ranking — defaults to the CAP, because that is the level a piece is
+# actually worn at endgame; reading at the retired 25 understated every
+# preview. The gear card's slider uses the same number (see
+# ui/pages/items/detail.py, which takes it from here).
+GEAR_LEVEL = 35
+
 # rarity -> which GearUpgrades material row. Legendary reuses the Epic crystal
 # (there is no UpgradeLegendary item in the sheets) — this mapping is game
 # logic, so it lives here rather than in the constant sheet. Uncommon uses
@@ -2117,7 +2125,7 @@ def _item_stats(item_id: str, level: int, upgrades: int = 0,
     return out
 
 
-def format_item_stats_summary(item_id: str, level: int = 25,
+def format_item_stats_summary(item_id: str, level: int = GEAR_LEVEL,
                               upgrades: int = 0) -> str:
     """Compact one-line stat summary for the loadout list rows, e.g.
     'Strength 12 · Vitality 8 · Armor 34'. Reads the piece at its display
@@ -2132,7 +2140,7 @@ def loadout_stat_totals(weapon1_id: str | None = None,
                         weapon2_id: str | None = None,
                         arsenal_id: str | None = None,
                         slot_items: dict | None = None,
-                        level: int = 25,
+                        level: int = GEAR_LEVEL,
                         upgrades: dict | None = None) -> dict[str, float]:
     """Combined character stats for an equipped loadout.
 
@@ -2335,7 +2343,7 @@ def optimize_loadout_build(weapon1_id: str | None = None,
                            arsenal_id: str | None = None,
                            class_filter: str | None = None,
                            candidate_pool=None,
-                           level: int = 25,
+                           level: int = GEAR_LEVEL,
                            upgrades: dict | None = None,
                            role: str | None = None) -> dict[str, str]:
     """Best-in-slot fill for the 11 gear slots — {slot label: item id}.
@@ -2454,7 +2462,7 @@ def weapon_role_reasons(item_id: str, role: str | None) -> tuple[str, ...]:
 
 
 def suggest_main_weapon(exclude_ids=(), class_filter: str | None = None,
-                        candidate_pool=None, level: int = 25,
+                        candidate_pool=None, level: int = GEAR_LEVEL,
                         upgrades: dict | None = None,
                         role: str | None = None,
                         prefer_one_handed: bool = False) -> str | None:
@@ -2499,7 +2507,7 @@ def suggest_main_weapon(exclude_ids=(), class_filter: str | None = None,
 
 def suggest_offhand_shield(weapon1_id: str | None = None,
                            class_filter: str | None = None,
-                           candidate_pool=None, level: int = 25,
+                           candidate_pool=None, level: int = GEAR_LEVEL,
                            role: str | None = None) -> str | None:
     """The best SHIELD for the off-hand, or None when the class has none.
 
@@ -2556,7 +2564,7 @@ def _every_shield_maxed() -> dict:
 
 
 def rank_offhand_shields(class_filter: str | None = None,
-                         candidate_pool=None, level: int = 25,
+                         candidate_pool=None, level: int = GEAR_LEVEL,
                          limit: int = 3,
                          role: str | None = None) -> list[dict]:
     """The off-hand shields RANKED, best first, so the card can show what
@@ -2622,7 +2630,7 @@ def suggest_arsenal_weapon(weapon1_id: str | None = None,
                            weapon2_id: str | None = None,
                            slot_items: dict | None = None,
                            class_filter: str | None = None,
-                           candidate_pool=None, level: int = 25,
+                           candidate_pool=None, level: int = GEAR_LEVEL,
                            upgrades: dict | None = None,
                            role: str | None = None) -> str | None:
     """The best Arsenal weapon — the highest build score among weapons the
@@ -2659,7 +2667,7 @@ def suggest_augment_plan(weapon1_id: str | None = None,
                          slot_items: dict | None = None,
                          class_filter: str | None = None,
                          candidate_pool=None,
-                         level: int = 25,
+                         level: int = GEAR_LEVEL,
                          upgrades: dict | None = None) -> dict:
     """An augment plan for an equipped loadout.
 

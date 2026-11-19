@@ -73,7 +73,7 @@ class ItemFiltersMixin:
             li = self._items_list.item(i)
             if li.data(_IS_TYPE_HEADER):
                 li.setHidden(True)          # headers follow their section
-                continue
+                continue   # (the UNRELEASED bar is re-shown in the pass below)
             ok = self._items_match(li.data(_ID), q, cat, cls, types, only,
                                    rarities, rating)
             li.setHidden(not ok)
@@ -95,11 +95,22 @@ class ItemFiltersMixin:
                 visible_types[(c, t)] = visible_types.get((c, t), 0) + 1
         # type-section headers stay hidden — the list is a flat tile grid
         # (no per-type bars); they remain in the model only as grouping
-        # rows the flow skips
+        # rows the flow skips. The UNRELEASED bar is the one exception: it is
+        # the only section whose meaning the reader cannot infer from the
+        # tiles, so it shows whenever its own section still has a visible
+        # tile (and hides with everything else when a filter empties it).
         for i in range(self._items_list.count()):
             li = self._items_list.item(i)
             if li.data(_IS_TYPE_HEADER):
-                li.setHidden(True)
+                n = visible_types.get(
+                    (li.data(_CAT), support.UNRELEASED_TYPE), 0)
+                keep = li.data(_TYPE) == support.UNRELEASED_TYPE and n > 0
+                if keep:
+                    # the bar keeps showing how many pieces are under it,
+                    # counted the way every other section's number is: the
+                    # rows the current class/Only/search gate lets through
+                    li.setText(f"{support.UNRELEASED_HEADER} · {n}")
+                li.setHidden(not keep)
         if hasattr(self, "_items_search_header"):
             if q:
                 # a search looks up the whole scope, so the found count

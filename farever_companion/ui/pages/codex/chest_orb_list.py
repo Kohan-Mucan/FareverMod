@@ -12,7 +12,7 @@ from PySide6 import QtCore, QtWidgets
 
 from ... import components as C
 from ... import theme
-from ....data import names
+from ....data import codex, names
 from ....geo import chests as geo_chests
 from ....geo import orbs as geo_orbs
 from ....geo import zones as geo_zones
@@ -57,7 +57,7 @@ def remaining_items(ui, kinds=None) -> list[dict]:
                 "id": o.orb_id,
                 "label": geo_orbs.orb_label(o.orb_id),
                 "x": o.x, "y": o.y, "z": o.z,
-                "zone": o.region if o.region in ("Z1", "Z2", "Z3") else "Other",
+                "zone": o.region if codex.is_zone_region(o.region) else "Other",
             })
     if "chest" in kinds:
         zones = _chest_zone_cache()
@@ -98,8 +98,13 @@ def _done_id_set(ui, profile: str | None) -> set[str]:
     return out
 
 
+def _zone_order(zone: str) -> int:
+    """Z1, Z2, … in numeric order (Z4 is Obral Summit); untagged rows last."""
+    return int(zone[1:]) if zone.startswith("Z") and zone[1:].isdigit() else 99
+
+
 def _sort_key(it: dict):
-    zone_order = {"Z1": 0, "Z2": 1, "Z3": 2}.get(it["zone"], 3)
+    zone_order = _zone_order(it["zone"])
     kind_order = 0 if it["kind"] == "orb" else 1
     if it["kind"] == "orb":
         try:
@@ -216,7 +221,7 @@ class ChestOrbListView(QtWidgets.QFrame):
         items.sort(key=_sort_key)
 
         row = 0
-        for ztag in ("Z1", "Z2", "Z3", "Other"):
+        for ztag in (*codex.zone_region_ids(), "Other"):
             zi = [it for it in items if it["zone"] == ztag]
             if not zi:
                 continue

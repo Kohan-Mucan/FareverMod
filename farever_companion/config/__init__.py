@@ -16,6 +16,7 @@ from .profiles import (
     _ProfileAccessors,
 )
 from .store import (
+    ALL_GATHER_SIZES,
     ALL_GATHER_TYPES,
     OPEN_STATE_OVERLAYS,
     _AUDIT_MAX_LINES,
@@ -49,6 +50,7 @@ from .store import (
 )
 
 __all__ = [
+    "ALL_GATHER_SIZES",
     "ALL_GATHER_TYPES",
     "OPEN_STATE_OVERLAYS",
     "Settings",

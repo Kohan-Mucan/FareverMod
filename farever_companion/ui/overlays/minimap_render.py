@@ -13,7 +13,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from .. import theme
 from ... import constants as C
-from ...data import icons, names, units as udata
+from ...data import dungeons, icons, names, units as udata
 from ...geo import gatherables as geo_gatherables, orbs as geo_orbs, pois as geo_pois, zones as geo_zones
 
 # Set to True to use player SVGs instead of dots for group members.
@@ -102,6 +102,11 @@ _MARKER = {
     "chest_orb": "goldorb", "rift": "rift", "spark_enemy": "swords",
     "petshop": "shop", "mountshop": "shop", "vendor": "shop",
     "soulstone": "soulstone",
+    # A plain tracked position (an NPC or a codex-card mob) has no POI sprite of
+    # its own; the `npc` atlas marker is the neutral waypoint art. (It used to
+    # fall through to a 'map-pin' glyph, which neither this atlas nor the UI
+    # icons carry, so the waypoint drew a bare dot / blank tile.)
+    "pos": "npc",
 }
 
 # Done-state (collected) sprite names for markers that have a distinct
@@ -115,9 +120,31 @@ def done_marker(name: str) -> str:
     return DONE_MARKER.get(name, name)
 
 
-def poi_pixmap(cv, kind, label, size, done=False, tracked=False):
+def tracked_pos_poi(tid: str) -> tuple[float, float, float, str, str]:
+    """Split a tracked position key ('x,y,z|label[|unit_id]') into the minimap
+    POI fields (x, y, z, label, poi_id).
+
+    A codex card's Track key carries the unit id last; keeping it (rather than
+    a placeholder) is what lets `poi_pixmap` draw the mob's own sprite. An NPC
+    key carries its poi id there instead and keeps the neutral marker.
+    """
+    coords, _, rest = tid.partition("|")
+    lbl, _, unit_id = rest.partition("|")
+    x, y, z = (float(v) for v in coords.split(","))
+    return x, y, z, lbl, unit_id or "tracked_pos"
+
+
+def poi_pixmap(cv, kind, label, size, done=False, tracked=False, poi_id=None):
     if USE_HERO_SVGS and kind.startswith("hero_"):
         return icons.ui_icon("player", theme.HERO.get(kind.split("_", 1)[1], theme.TEXT), size)
+
+    if kind == "pos" and poi_id and icons.has_icon("Units", poi_id):
+        # A codex-card mob waypoint: its own sprite in an enemy-style
+        # outline, like the `enemy` markers (the map shows WHICH mob it is).
+        col = (theme.GOLD if udata.is_boss(poi_id)
+               else theme.SILVER if udata.is_elite(poi_id)
+               else theme.DANGER)
+        return icons.outlined("Units", poi_id, size, col, border=1)
 
     if kind in ("enemy", "companion", "spark_enemy") and label:
         sheet = "collection" if kind == "companion" else "Units"
@@ -197,7 +224,7 @@ def poi_pixmap(cv, kind, label, size, done=False, tracked=False):
         if pm:
             return pm
 
-    glyph = {"chest": "box", "obelisk": "radio", "checkpoint": "radio", "flower": "flower", "ore": "ore", "enemy": "swords", "orb": "broadcast", "activity": "box", "dungeon": "dungeon", "rift": "rift", "companion": "heart", "pos": "map-pin", "recipe": "box", "chest_orb": "broadcast", "soulstone": "gem"}.get(kind)
+    glyph = {"chest": "box", "obelisk": "radio", "checkpoint": "radio", "flower": "flower", "ore": "ore", "enemy": "swords", "orb": "broadcast", "activity": "box", "dungeon": "dungeon", "rift": "rift", "companion": "heart", "recipe": "box", "chest_orb": "broadcast", "soulstone": "gem"}.get(kind)
     return icons.ui_icon(glyph, theme.KIND_COLOR.get(kind, theme.TEXT), size) if glyph else None
 
 
@@ -226,6 +253,29 @@ def soulstone_zone_text(p) -> str | None:
     return names.zone_name(p.zone) or p.zone
 
 
+def poi_tooltip_label(kind: str, label: str | None, poi_id: str | None) -> str:
+    """The text a hovered pin shows, in human words.
+
+    The pin's `label` is deliberately technical, because it is doing a
+    second job: a unit id is the sprite name `poi_pixmap` outlines out of
+    'Units'/'collection', and a dungeon's activity id is what the Entity
+    HUD looks its boss up by. So the readable name is resolved here, at
+    the only place that draws nothing but text. Without it the hover
+    spelled the ids out: `Z4_POI_Dungeon_RailsCrystal` for Crystalline
+    Galleries, `Z4_POI_Boss_BagonKing_POI_Def` for Yet'Ibear's Throne,
+    and `Bear_Z4W` for a bear.
+    """
+    if kind == "dungeon":
+        p = geo_pois.by_id().get(poi_id) if poi_id else None
+        if p is not None:
+            title = dungeons.name_for_poi(p.name, p.target_activity)
+            if title:
+                return title
+    elif kind in ("enemy", "spark_enemy", "companion") or kind.startswith("hero_"):
+        return names.unit_name(label) or label or kind.capitalize()
+    return label or kind.capitalize()
+
+
 def poi_tooltip(cv, e):
     """Hover tooltip for the POI under the cursor. Soulstone summon points
     show the subzone they sit in (the cost is always 1× its own-named stone)."""
@@ -238,7 +288,7 @@ def poi_tooltip(cv, e):
             cv._tip_shown = False
         return
     wx, wy, _wz, kind, label, poi_id = poi
-    text = label or kind.capitalize()
+    text = poi_tooltip_label(kind, label, poi_id)
     if kind == "soulstone":
         zone = soulstone_zone_text(geo_pois.by_id().get(poi_id))
         if zone:

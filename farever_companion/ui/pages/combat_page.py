@@ -177,7 +177,7 @@ class CombatPageMixin(CombatHistoryMixin, CombatRosterMixin, CombatRailMixin,
 
         ov_btn = QtWidgets.QPushButton()
         ov_btn.setIcon(icons.ui_qicon("layers", theme.ACCENT, 14))
-        ov_btn.setToolTip("Show / hide the Top DPS overlay")
+        ov_btn.setToolTip("Show / hide the DPS HUD")
         ov_btn.setStyleSheet(f"padding: 6px 8px; color: {theme.ACCENT};")
         ov_btn.clicked.connect(lambda: self._request_overlay("dps", True))
         hdr_box.addWidget(ov_btn)
@@ -285,7 +285,7 @@ class CombatPageMixin(CombatHistoryMixin, CombatRosterMixin, CombatRailMixin,
             f"letter-spacing: 0.5px;")
         seg_cap.setToolTip(
             "Which part of the encounter this page analyses. Page-local: the\n"
-            "Top DPS overlay keeps following the live fight.")
+            "DPS HUD keeps following the live fight.")
         seg_row.addWidget(seg_cap)
         for seg, lbl, tip in _CP_SEGMENTS:
             b = _chip(lbl, tip, active_color=theme.GOLD)

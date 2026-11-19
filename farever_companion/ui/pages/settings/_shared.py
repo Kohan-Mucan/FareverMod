@@ -75,8 +75,11 @@ _LAYER_EXTRA = {
 # (group label, [type_key, ...]) — display names come from geo.gatherables.
 # Flowers vs Ore (rendered as ore-orb nodes) so the long flat list folds away.
 _GATHER_GROUPS = [
-    ("Flowers", ["lavendula", "madrigold", "zealotus", "ancientthyme"]),
-    ("Ore", ["copperore", "tinore", "tungstene"]),
+    ("Flowers", ["lavendula", "madrigold", "zealotus", "ancientthyme",
+                 "everweiss", "arnica", "tulipear", "peppermint",
+                 "birdock"]),
+    ("Ore", ["copperore", "tinore", "tungstene", "ironore", "chrome",
+             "frostite"]),
 ]
 
 # Layers drawn from the single master glyph recolored to the layer's accent

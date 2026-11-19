@@ -624,6 +624,60 @@ class DpsTrackerDummy:
         sk = f" ({skill})" if skill else ""
         self._dummy_diag(f"hit target {what}{sk}")
 
+    def _maybe_dummy_live_subtotal(self, tick) -> None:
+        """Throttled per-skill running totals while a dummy test takes hits.
+
+        Never ends, archives, or renames anything - the closing summary is
+        untouched. Emits at most one line per 5 s, only while new hits land.
+        """
+        try:
+            if not getattr(self, "in_dummy_fight", False):
+                return
+            sess = getattr(self, "dummy_session", None)
+            if sess is None:
+                return
+            last_ev = float(getattr(sess, "last_event_time", 0.0) or 0.0)
+            if last_ev <= 0.0 or last_ev <= getattr(self, "_dummy_live_sub_ev", 0.0):
+                return
+            now = float(getattr(tick, "now", 0.0) or 0.0) or time.time()
+            if now - float(getattr(self, "_dummy_live_sub_at", 0.0) or 0.0) < 5.0:
+                return
+            totals = {}
+            for p in (getattr(sess, "players", None) or {}).values():
+                try:
+                    ranked = p.ranked_skills()
+                except Exception:
+                    continue
+                for sk in ranked or []:
+                    nm = getattr(sk, "name", "?") or "?"
+                    dmg = float(getattr(sk, "damage", 0.0) or 0.0)
+                    cnt = int(getattr(sk, "hit_count", 0) or 0)
+                    if nm not in totals:
+                        totals[nm] = [dmg, cnt]
+                    else:
+                        totals[nm][0] += dmg
+                        totals[nm][1] += cnt
+            if not totals:
+                return
+            self._dummy_live_sub_ev = last_ev
+            self._dummy_live_sub_at = now
+            try:
+                dur = float(sess.duration)
+            except Exception:
+                dur = 0.0
+            if dur < 1.0:
+                # Clock just opened (a catch-up burst shares one stamp): no
+                # honest rate exists yet. Hold the line until the test has a
+                # real span instead of printing total/0.1 as fantasy DPS.
+                return
+            grand = sum(v[0] for v in totals.values())
+            top = sorted(totals.items(), key=lambda kv: kv[1][0], reverse=True)[:4]
+            parts = " · ".join(f"{nm} {v[0]:,.0f} ({v[1]})" for nm, v in top)
+            self._dummy_diag(
+                f"live: {parts} -- {grand:,.0f} in {dur:.0f}s ({grand / dur:,.0f}/s)")
+        except Exception:
+            pass
+
     def _log_dummy_test_summary(self, reason: str) -> None:
         """Activity Log the finished test's hit-address spread vs the scene.
 
@@ -1229,7 +1283,14 @@ class DpsTrackerDummy:
         # the radius. Ended here after a short grace, or the fight outlived the
         # dummy — the tracker kept telling capture "combat" and the board kept
         # the finished test pinned over whatever the player did next.
-        if not self.dummy_in_range():
+        # The GAME owns the END, not the radius. While its own isInCombat is
+        # set, stepping back inside the yard does not close the test (live
+        # 2026-12-04: a 5 m radius closed a fight the game still called
+        # combat). It ends when combat goes away or the user stops it; the
+        # radius only ends a test the game already says is over.
+        st = getattr(self, "combat_state", None)
+        in_combat = isinstance(st, dict) and bool(st.get("in_combat"))
+        if not self.dummy_in_range() and not in_combat:
             if self._dummy_missing_at <= 0.0:
                 self._dummy_missing_at = time.monotonic()
             grace = getattr(self, "_dummy_gone_grace_s", DUMMY_GONE_GRACE_S)
@@ -1261,6 +1322,15 @@ class DpsTrackerDummy:
             self.finish_dummy_test("Dummy Idle", release_board=True,
                                    clear_dummy=False)
             return
+        # Live running subtotal while the test takes hits (see
+        # `_maybe_dummy_live_subtotal`): the end summary only lands after
+        # the idle rearm plus the reengage cooldown, which reads as
+        # "numbers take 10+ s". A throttled mid-test line shows per-skill
+        # damage as it happens; the closing summary is unchanged.
+        try:
+            self._maybe_dummy_live_subtotal(tick)
+        except Exception:
+            pass
         # The other end signal, and the one a measured test actually wants: a
         # target length. Checked BEFORE the pin work so a test that runs out of
         # time on this pass archives here rather than after a frame of

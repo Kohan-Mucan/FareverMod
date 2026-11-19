@@ -18,7 +18,7 @@ class Orb:
     x: float
     y: float
     z: float
-    region: str          # Z1 | Z2 | Z3
+    region: str          # Z1 | Z2 | Z3 | Z4 (Obral Summit)
     zone: str | None
 
     def dist(self, x: float, y: float, z: float) -> float:
@@ -32,6 +32,7 @@ REGION_NAMES = {
     "Z1": "Skover Island",
     "Z2": "Valley of Eternal Autumn",
     "Z3": "Ramburg",
+    "Z4": "Obral Summit",
 }
 
 
@@ -76,6 +77,26 @@ def load_orbs() -> list[Orb]:
 @lru_cache(maxsize=1)
 def by_id() -> dict[str, Orb]:
     return {o.orb_id: o for o in load_orbs()}
+
+
+def resolve(live_id: str | None, x: float, y: float,
+            max_dist: float = 5.0) -> Orb | None:
+    """The static placement a live world-orb element stands for.
+
+    A live `RedOrb_World_<n>` element's id IS the prefab id the static index
+    and the done list key on, so it wins outright; position matching stays as
+    the fallback for an element whose id isn't in the index.
+
+    Id first matters for collection marking: resolving by position alone
+    credited an fx-less (already collected) orb to whichever static placement
+    happened to be closest, so a collected orb standing near a NEW placement
+    marked that new id done - `hide collected` then hid an orb that was live
+    and enabled (RedOrb_World_299, 2026-11 additions).
+    """
+    o = by_id().get(live_id) if live_id else None
+    if o is not None:
+        return o
+    return nearest_orb(x, y, max_dist)
 
 
 def nearest_orb(x: float, y: float, max_dist: float = 5.0) -> Orb | None:

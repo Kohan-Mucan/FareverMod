@@ -118,7 +118,7 @@ def test_the_drain_pushes_the_dummy_range_setting_onto_the_tracker():
     tr = DpsTracker(None)
     host = _TickHost(model=SimpleNamespace(dps=tr))
     host._dps_background_tick()                       # nothing to read: no push
-    assert tr.dummy_range == 5.0                      # the setting's default
+    assert tr.dummy_range == 10.0                      # the setting's default
     host.s = SimpleNamespace(dps_dummy_range=0)
     host._dps_background_tick()
     assert tr.dummy_range == 0.0                      # 0 = no cap, documented

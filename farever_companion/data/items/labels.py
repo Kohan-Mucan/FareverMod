@@ -33,7 +33,7 @@ _CATEGORIES = {
     "Weapons": (
         "Sword", "GreatSword", "DualSwords", "Shield", "Axe", "GreatAxe", "DualAxes",
         "Mace", "GreatMace", "DualMaces", "Daggers", "Fists", "Spear", "Staff",
-        "Scepter", "Bow", "Thrown", "Crescent", "Halos", "Book",
+        "Scepter", "Bow", "Thrown", "Crescent", "Halos", "Book", "Katana",
     ),
     "Armor": ("Chest", "Legs", "Head", "Feet", "Waist", "Hands", "Shoulders", "Back"),
     "Accessory": (

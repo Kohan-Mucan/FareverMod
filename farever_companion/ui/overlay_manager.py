@@ -544,7 +544,9 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
             from ..geo import orbs as geo_orbs
             live = []
             for oid, fx, ox, oy in m.world_orb_fx():
-                o = geo_orbs.nearest_orb(ox, oy)
+                # id first (see geo_orbs.resolve): position matching credited a
+                # collected orb to a NEARBY new placement, marking it done.
+                o = geo_orbs.resolve(oid, ox, oy)
                 if o is not None:
                     live.append((o.orb_id, fx))
             mark, unmark = self._orb_sync.update(live, set(done_list))
@@ -554,6 +556,11 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
             return
         done = set(done_list)
         done.update(mark)
+        # Both directions use the same two-read confirmation: an orb that kept
+        # its glow on two consecutive ticks is live, so a persisted mark on it
+        # was wrong (a collected neighbour credited to a new placement, or a
+        # respawn) and has to go or `hide collected` keeps hiding a real orb.
+        done.difference_update(unmark)
         done_list.clear()
         done_list.extend(sorted(done))
         if profile:
@@ -563,6 +570,10 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
         for oid in mark:                    # collected the needle's target
             if self.tracker.is_tracked("orb", oid):
                 self.tracker.clear()
+        if unmark:
+            self.log.emit("Secret orb " + ", ".join(
+                o.rsplit("_", 1)[-1] for o in sorted(unmark)
+            ) + " is live again (un-ticked).")
         self.tracker.changed.emit()         # overlays re-render their orb rows
 
     # --- toggle cards ----------------------------------------------------
@@ -625,6 +636,13 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
                     ov._sync_fn = panel._hide_collected_toggle.set_checked_silent
                 if hasattr(ov, "_zoom_sync_fn") and hasattr(panel, "_zoom_slider"):
                     ov._zoom_sync_fn = panel._zoom_slider.setValueSilent
+                # Header "Snap to player" (◎) <-> the HUD settings grid button:
+                # both write `minimap_snap_player`, so each mirrors the other.
+                if hasattr(ov, "_snap_sync_fn") and hasattr(panel, "_minimap_toggles"):
+                    for attr, btn in getattr(panel, "_minimap_toggles", []):
+                        if attr == "minimap_snap_player":
+                            ov._snap_sync_fn = btn.set_checked_silent
+                            break
 
         # Wire universal "Borderless" (bare) toggle sync
         panel = self.parent()

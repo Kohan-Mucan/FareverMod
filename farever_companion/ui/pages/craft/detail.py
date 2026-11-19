@@ -131,9 +131,10 @@ class CraftDetailMixin(CraftQueueMixin):
         name.setTextInteractionFlags(QtCore.Qt.TextBrowserInteraction)
         if can_open:
             name.linkActivated.connect(lambda _: opener(r["item"]))
-        bits = [r.get("type") or "?", r["item"]]
-        if r.get("classes"):
-            bits.append("CLASSES: " + " · ".join(r["classes"]))
+        # slot + the classes that wear it — the sheet id was an
+        # implementation detail and a "CLASSES:" caption was noise
+        bits = [(r.get("type") or "?").upper()]
+        bits.extend(r.get("classes") or [])
         meta = WrapLabel("   ·   ".join(bits))
         meta.setObjectName("Mono")
         meta.setMaximumWidth(620)
@@ -176,6 +177,18 @@ class CraftDetailMixin(CraftQueueMixin):
             jrow.addWidget(gold)
         jrow.addStretch(1)
         lay.addLayout(jrow)
+
+        # what the recipe crafts: the header above says only the type, so a
+        # gear recipe never stated the piece's actual stats on this card
+        if r.get("gear"):
+            summ = idata.format_item_stats_summary(r["item"])
+            if summ:
+                lay.addWidget(C.SectionHeader("Crafted Stats"))
+                sv = WrapLabel(summ)
+                sv.setObjectName("Muted")
+                sv.setWordWrap(True)
+                sv.setMaximumWidth(560)
+                lay.addWidget(sv)
 
         # quantity — the batch count: every count below (materials,
         # gold, the Total Needed list) scales with CRAFT × N, updating in
@@ -604,7 +617,11 @@ class CraftDetailMixin(CraftQueueMixin):
         hrow.addWidget(tile, 0, QtCore.Qt.AlignTop)
         ncol = QtWidgets.QVBoxLayout()
         ncol.setSpacing(4)
-        nm = WrapLabel(it.get("name") or it["id"])
+        # a scroll's display name is its sheet id — show a readable name
+        nm_text = it.get("name") or it["id"]
+        if nm_text == it["id"] and it.get("type") == "Recipe":
+            nm_text = idata.recipe_scroll_name(it["id"])
+        nm = WrapLabel(nm_text)
         nm.setMaximumWidth(640)
         nm.setStyleSheet(
             f"color:{col};font-size:19px;font-weight:700;background:transparent;")
@@ -633,6 +650,31 @@ class CraftDetailMixin(CraftQueueMixin):
             lay.addLayout(idetail.build_drops_body(
                 drops, on_codex_click=self._codex_jump_to_unit,
                 on_expand=self._craft_refresh_scroll))
+
+        # a scroll's point is the recipe it teaches — the Jobs scroll link
+        # lands on this drop page, so the way back lives here
+        teaches = idata.recipe_unlocked_by(it["id"])
+        if teaches:
+            lay.addWidget(C.SectionHeader("Unlocks Recipe"))
+            row = QtWidgets.QHBoxLayout()
+            row.setSpacing(10)
+            link = WrapLabel(
+                f'<a href="open" style="color:{theme.ACCENT};'
+                'text-decoration:none;">'
+                f"{html.escape(teaches['name'])}</a>")
+            link.setOpenExternalLinks(False)
+            link.setTextInteractionFlags(QtCore.Qt.TextBrowserInteraction)
+            link.linkActivated.connect(
+                lambda _=None, rid=teaches["item"]:
+                self._craft_jump_to_recipe(rid))
+            row.addWidget(link, 1)
+            jl = QtWidgets.QLabel(
+                f"{teaches['job_name'].upper()}  ·  LV {teaches['level']}")
+            jl.setObjectName("Mono")
+            row.addWidget(jl, 0, QtCore.Qt.AlignVCenter)
+            lay.addLayout(row)
+            lay.addStretch(1)
+            return
 
         uses = idata.recipes_using(it["id"])
         lay.addWidget(C.SectionHeader(

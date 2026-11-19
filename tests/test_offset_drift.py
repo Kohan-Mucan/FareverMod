@@ -330,16 +330,16 @@ def _config_world(*, gl_layout=GL_CONFIG_MOVED, cfg_layout=CONFIG_MOVED,
     move = cfg_layout or {}
     mid = move.get("mapId") or OFF_CONFIG_MAPID_CANDIDATES[0]
     diff = move.get("difficulty") or OFF_CONFIG_DIFF_CANDIDATES[0]
-    proc.put_u64(cfg + mid, hb.make_string("POI_Moved_Z9"))
+    proc.put_u64(cfg + mid, hb.make_string("R1_POI_Moved_Z9"))
     box = hb.alloc(0x10)
     proc.put_i32(box + OFF_BOX_VALUE, 1)
     proc.put_u64(cfg + diff, box)
     if stale_decoys:
         # plausible values at the calibrated offsets: a constant-only read
-        # would answer "POI_Decoy_Z1" / Normal here.
+        # would answer "R1_POI_Decoy_Z1" / Normal here.
         proc.put_u64(cfg + OFF_CONFIG_MAPID_CANDIDATES[0],
-                     hb.make_string("POI_Decoy_Z1"))
-        proc.put_u64(cfg + OFF_CONFIG_MAPID, hb.make_string("POI_Decoy_Z1"))
+                     hb.make_string("R1_POI_Decoy_Z1"))
+        proc.put_u64(cfg + OFF_CONFIG_MAPID, hb.make_string("R1_POI_Decoy_Z1"))
         dbox = hb.alloc(0x10)
         proc.put_i32(dbox + OFF_BOX_VALUE, 0)
         proc.put_u64(cfg + OFF_CONFIG_DIFF_CANDIDATES[0], dbox)
@@ -350,7 +350,7 @@ def _config_world(*, gl_layout=GL_CONFIG_MOVED, cfg_layout=CONFIG_MOVED,
     if decoy_at is not None:
         decoy = hb.make_instance("st.Config")
         proc.put_u64(decoy + OFF_CONFIG_MAPID_CANDIDATES[0],
-                     hb.make_string("POI_Decoy_Z1"))
+                     hb.make_string("R1_POI_Decoy_Z1"))
         dbox = hb.alloc(0x10)
         proc.put_i32(dbox + OFF_BOX_VALUE, 0)
         proc.put_u64(decoy + OFF_CONFIG_DIFF_CANDIDATES[0], dbox)
@@ -363,7 +363,7 @@ def test_config_slot_and_fields_resolve_by_reflection_when_moved():
     mapId/difficulty sit at new offsets inside it. Both reads must come from the
     reflected layout."""
     proc, _hb, scene, player = _config_world(decoy_at=_DECOY_SLOT)
-    assert scene.map_id(player) == "POI_Moved_Z9"      # not the decoy slot
+    assert scene.map_id(player) == "R1_POI_Moved_Z9"      # not the decoy slot
     assert scene.difficulty(player) == 1               # not the decoy's Normal
     assert scene._cfg_off == GL_CONFIG_MOVED["config"]
     assert scene.instance_probe(player)["cfg_type"] == "st.Config"
@@ -376,7 +376,7 @@ def test_config_reflected_slot_beats_a_valid_constant_slot_decoy():
     decoy = proc.u64(scene.gamelayer(player) + _DECOY_SLOT)
     real = proc.u64(scene.gamelayer(player) + GL_CONFIG_MOVED["config"])
     assert decoy != real
-    assert scene.map_id(player) == "POI_Moved_Z9"
+    assert scene.map_id(player) == "R1_POI_Moved_Z9"
 
 
 def test_config_fields_reflected_when_only_the_layout_moved():
@@ -392,8 +392,8 @@ def test_config_fields_reflected_when_only_the_layout_moved():
     cfg = scene.hl.ptr(scene.gamelayer(player) + OFF_CONFIG_CANDIDATES[0])
     stale = scene.hl.hl_string(
         scene.hl.ptr(cfg + OFF_CONFIG_MAPID_CANDIDATES[0]))
-    assert stale == "POI_Decoy_Z1"        # the decoy really is there ...
-    assert scene.map_id(player) == "POI_Moved_Z9"    # ... and loses
+    assert stale == "R1_POI_Decoy_Z1"        # the decoy really is there ...
+    assert scene.map_id(player) == "R1_POI_Moved_Z9"    # ... and loses
     assert scene.difficulty(player) == 1
 
 
@@ -443,8 +443,8 @@ def test_map_id_scan_finds_a_mapid_shaped_string_when_the_layout_is_unknown():
     proc, hb, scene, player = _config_world(stale_decoys=False)
     gl = scene.gamelayer(player)
     cfg = scene.hl.ptr(gl + GL_CONFIG_MOVED["config"])
-    proc.put_u64(cfg + 0x120, hb.make_string("POI_Moved_Z9"))   # beyond 0x40
-    assert scene.map_id(player) == "POI_Moved_Z9"
+    proc.put_u64(cfg + 0x120, hb.make_string("R1_POI_Moved_Z9"))   # beyond 0x40
+    assert scene.map_id(player) == "R1_POI_Moved_Z9"
 
 
 def test_map_id_scan_ignores_strings_that_are_not_map_ids():
@@ -455,8 +455,8 @@ def test_map_id_scan_ignores_strings_that_are_not_map_ids():
     cfg = scene.hl.ptr(gl + GL_CONFIG_MOVED["config"])
     proc.put_u64(cfg + CONFIG_MOVED["mapId"], 0)               # no reflected hit
     proc.put_u64(cfg + 0x20, hb.make_string("Synchronising chat channels"))
-    proc.put_u64(cfg + 0x120, hb.make_string("POI_Moved_Z9"))
-    assert scene.map_id(player) == "POI_Moved_Z9"
+    proc.put_u64(cfg + 0x120, hb.make_string("R1_POI_Moved_Z9"))
+    assert scene.map_id(player) == "R1_POI_Moved_Z9"
     assert scene._cfg_mapid_cache.get(scene._cfg_type) == 0x120
 
 

@@ -87,7 +87,10 @@ NOT_INSTANCE = frozenset({OPEN_WORLD, DUMMY})
 # Fallback radius (metres) for the dummy rules. The live number is the setting
 # (Settings -> DPS tab -> Test Dummy -> Dummy Range); this is used only when a
 # settings double carries no `dps_dummy_range` (tests, headless hosts).
-DUMMY_RANGE_M = 5.0
+# Fallback only (a settings file that carries no `dps_dummy_range`): the
+# default is 10 m, matching config/\u006dodel.dps_dummy_range. It gates which
+# dummies the overlay SEES, never when a test ends - combat does that.
+DUMMY_RANGE_M = 10.0
 
 
 @dataclass(frozen=True)

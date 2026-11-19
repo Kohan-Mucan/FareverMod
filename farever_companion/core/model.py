@@ -8,7 +8,7 @@ log = logging.getLogger(__name__)
 
 from .proc import Proc, ProcError
 from .hl import Hl, is_ptr as _is_ptr
-from .scene import Scene, Entity, Element
+from .scene import Scene, Entity, Element, is_picked
 from .player import PlayerLocator
 from .announcement_reader import AnnouncementReader
 from .camera import ViewCamera
@@ -821,9 +821,16 @@ class LiveModel:
         return out
 
     def gatherables(self, player_zone: str | None = None, max_dist: float = 0.0, use_2d: bool = False) -> list[Element]:
+        """Live gatherables, minus the ones already picked.
+
+        A harvested node stays in the scene (the live report: the game
+        does not drop it), so it has to be filtered by its hitPoints or
+        every layer draws - and the needle walks to - a spot that is empty.
+        """
         try:
             return self._window(
-                (e for e in self.scene.elements(self.player_addr) if e.is_gatherable),
+                (e for e in self.scene.elements(self.player_addr)
+                 if e.is_gatherable and not is_picked(e)),
                 player_zone, max_dist, use_2d)
         except ProcError:
             return []

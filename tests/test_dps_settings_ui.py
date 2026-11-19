@@ -16,7 +16,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest  # noqa: E402
 from PySide6 import QtCore, QtWidgets  # noqa: E402
 
+
+
+
 from farever_companion.ui.layout import StretchFlow  # noqa: E402
+from farever_companion.ui.pages.overlays import OverlaysPageMixin  # noqa: E402
+from farever_companion.ui.pages.settings.dps_modes import (  # noqa: E402
+    SettingsDpsModesMixin,
+)
 from farever_companion.ui.pages.settings import SettingsPageMixin  # noqa: E402
 from farever_companion.ui.overlays.dps import DpsOverlay  # noqa: E402
 
@@ -41,6 +48,8 @@ class _S:
     dps_hook_enabled = False
     speedrun_bare = False
     speedrun_transparent = False
+    open_overlay_dps = False
+    open_overlay_dummy = False
 
     def save(self):
         pass
@@ -996,14 +1005,229 @@ def test_dps_engine_settings_tab_options():
     assert p.s.dps_mode == "injector"
     assert p.s.dps_hook_enabled is True
 
-    # Option 3: Memory
+    # Option 3: Memory is RETIRED on this game build - the key is refused and
+    # the selection stays where it was (a mode that cannot read anything must
+    # never look selected).
     p._set_dps_mode_key("memory")
-    assert p.s.dps_mode == "memory"
+    assert p.s.dps_mode == "injector"
+    assert p.s.dps_hook_enabled is True
+
+
+def test_the_third_card_action_slot_switches_capture_off_entirely():
+    """Option 3's action slot is the way to choose NO engine — the two live
+    cards can only replace one engine with another."""
+    p = Panel()
+
+    class _Mgr:
+        def __init__(self):
+            self.overlays = {"dps": object(), "dummy": object()}
+            self.reqs = []
+
+        def request(self, key, on):
+            self.reqs.append((key, on))
+            if not on:
+                self.overlays[key] = None
+
+    p.overlay_mgr = _Mgr()
+    w = p._tab_dps()   # keep the widget tree alive (no parent)
+    assert w is not None
+    p._refresh_dps_diagnostics = lambda: None
+    p._dps_diag_binfo = {"proxy_in_game_dir": False, "detected": False,
+                         "option": 0, "dll_name": "", "game_dir": ""}
+    p._update_dps_card_highlights()
+
+    btn = p._dps_off_btn
+    assert btn.isEnabled()
+    assert "don't use any" in btn.text().lower()
+    btn.click()
+    assert p.s.dps_mode == "off"
     assert p.s.dps_hook_enabled is False
+    assert not btn.isEnabled()
+    assert "capture is off" in btn.text().lower()
+    assert "capture is off" in p._dps_inject_feedback.text().lower()
+
+    # Capture with no engine has nothing for a meter to show: both HUD
+    # windows are closed through the manager (so the intent persists) until an
+    # option is picked again.
+    assert ("dps", False) in p.overlay_mgr.reqs
+    assert ("dummy", False) in p.overlay_mgr.reqs
+
+    # Choosing an option again is the way back on: the HUDs that were open
+    # when capture was disabled come back with it.
+    p._set_dps_mode_key("proxy")
+    assert p.s.dps_mode == "proxy"
+    assert btn.isEnabled()
+    assert "don't use any" in btn.text().lower()
+    assert ("dps", True) in p.overlay_mgr.reqs
+    assert ("dummy", True) in p.overlay_mgr.reqs
+    assert p.s.dps_hud_restore == []
 
 
-@pytest.mark.parametrize("mode", ["injector", "memory"])
-def test_options_2_and_3_are_locked_until_option1_proxy_is_removed(mode):
+def test_only_the_huds_that_were_on_come_back_with_capture():
+    """The remembered set is a snapshot of what was open, not "everything": a
+    HUD the user had already switched off must stay off when capture returns."""
+    p = Panel()
+
+    class _Mgr:
+        def __init__(self):
+            self.overlays = {"dps": None, "dummy": object()}
+            self.reqs = []
+
+        def request(self, key, on):
+            self.reqs.append((key, on))
+            self.overlays[key] = object() if on else None
+
+    p.overlay_mgr = _Mgr()
+    w = p._tab_dps()   # keep the widget tree alive (no parent)
+    assert w is not None
+    p._refresh_dps_diagnostics = lambda: None
+    p._dps_diag_binfo = {"proxy_in_game_dir": False, "detected": False,
+                         "option": 0, "dll_name": "", "game_dir": ""}
+    p._update_dps_card_highlights()
+
+    p._set_dps_mode_key("off")
+    assert p.s.dps_hud_restore == ["dummy"]
+    p._set_dps_mode_key("injector")
+    assert p.overlay_mgr.reqs.count(("dummy", True)) == 1
+    assert ("dps", True) not in p.overlay_mgr.reqs
+    assert p.s.dps_hud_restore == []
+
+
+def test_option_3_is_a_disabled_notice_not_a_choice():
+    """The memory reader can no longer read this game build, so its card stays
+    as the explanation: a red line says why, no Select button claims a mode
+    that would attach deaf, and the action slot instead holds the OFF switch."""
+    p = Panel()
+    w = p._tab_dps()   # keep the widget tree alive (no parent)
+    assert w is not None
+    p._dps_diag_binfo = {"proxy_in_game_dir": False, "detected": False,
+                         "option": 0, "dll_name": "", "game_dir": ""}
+    p._update_dps_card_highlights()
+    assert p._dps_mode_select_btns.get("memory") is None
+    card = p._dps_mode_cards["memory"]
+    notices = [lbl.text().lower() for lbl in card.findChildren(QtWidgets.QLabel)]
+    assert any("no longer usable" in t for t in notices)
+    assert p._dps_off_btn.parent() is card
+
+    p.s.dps_mode = "injector"
+    p._set_dps_mode_key("memory")
+    assert p.s.dps_mode == "injector"
+    assert "no longer usable" in p._dps_inject_feedback.text().lower()
+    assert not p._dps_inject_feedback.isHidden()
+
+
+def test_first_mode_click_says_the_folder_check_is_running():
+    """Before the first folder scan lands there is no diagnostics snapshot, so
+    Option 2 cannot be switched yet. That refusal says a check is running
+    instead of doing nothing visible (the old behaviour looked like a hang)."""
+
+    class _S:
+        dps_mode = "proxy"
+        farever_game_dir = ""
+
+    class _Host(SettingsDpsModesMixin):
+        def __init__(self):
+            self.s = _S()
+            self._dps_diag_binfo = {}
+            self.lines = []
+            self.notes = []
+
+        def _set(self, key, value):
+            setattr(self.s, key, value)
+
+        def log(self, line):
+            self.lines.append(line)
+
+        def _set_dps_feedback(self, text, colour=None):
+            self.notes.append(text)
+
+        def _update_dps_card_highlights(self):
+            pass
+
+    host = _Host()
+    host._set_dps_mode_key("injector")
+    assert host.s.dps_mode == "proxy"          # still locked, nothing started
+    assert "Checking the game folder" in host.notes[-1]
+    assert any("first game-folder check" in line for line in host.lines)
+
+    # With a real snapshot that says a proxy is installed, the refusal stays
+    # quiet: the disabled buttons already explain it.
+    host._dps_diag_binfo = {"proxy_in_game_dir": True, "game_dir": "X:\\f"}
+    notes_before = len(host.notes)
+    host._set_dps_mode_key("injector")
+    assert host.notes[notes_before] == ""
+
+
+def test_overlays_page_warns_softly_when_a_hud_is_on_without_capture():
+    """Switching the DPS HUD on while capture is off is allowed, but the card
+    says softly (amber, not the red error style) that the window will stay
+    empty — and the hint goes away once capture is back on or the HUD is off."""
+
+    class _Mgr:
+        def __init__(self):
+            self.overlays = {"dps": None, "dummy": None}
+            self.reqs = []
+
+        def request(self, key, on):
+            self.reqs.append((key, on))
+            self.overlays[key] = object() if on else None
+
+    class _Host(OverlaysPageMixin):
+        def __init__(self, s, mgr):
+            self.s = s
+            self.overlay_mgr = mgr
+            self._overlay_capture_notes = {}
+
+        def _request_overlay(self, key, on):
+            self.overlay_mgr.request(key, on)
+
+    class _S:
+        dps_mode = "off"
+        open_overlay_dps = False
+        open_overlay_dummy = False
+
+    mgr = _Mgr()
+    host = _Host(_S(), mgr)
+    note = QtWidgets.QLabel(host._CAPTURE_OFF_NOTE)
+    note.setVisible(False)
+    host._overlay_capture_notes["dps"] = note
+
+    host._refresh_overlay_capture_notes()
+    assert note.isHidden()          # window off: nothing to warn about
+
+    host._on_overlay_open_toggled("dps", True)
+    assert mgr.reqs == [("dps", True)]
+    assert not note.isHidden()      # on + capture off: the hint appears
+    assert "capture is off" in note.text().lower()
+    assert "option 1" not in note.text().lower()   # no engine names, just a link
+    assert "#FBBF24" not in note.text()   # it is the label style, not the text
+
+    host.s.dps_mode = "proxy"
+    host._refresh_overlay_capture_notes()
+    assert note.isHidden()          # capture back on: no warning
+
+    host.s.dps_mode = "off"
+    host._refresh_overlay_capture_notes()
+    assert not note.isHidden()
+    host._on_overlay_open_toggled("dps", False)
+    assert note.isHidden()          # window off again: no warning
+
+    # The hint's link is the way to the page that fixes it.
+    class _NavHost(_Host):
+        def __init__(self, s, mgr):
+            super().__init__(s, mgr)
+            self.nav = []
+        def _select_nav(self, target):
+            self.nav.append(target)
+    nav_host = _NavHost(_S(), _Mgr())
+    nav_host._open_dps_settings()
+    assert nav_host.nav == ["settings:DPS"]
+
+
+def test_options_2_and_3_are_locked_until_option1_proxy_is_removed():
+    # Option 3 is retired outright (`test_option_3_is_a_disabled_notice_not_a_
+    # choice`), so the proxy lock is only reachable through Option 2 now.
+    mode = "injector"
     p = Panel()
     w = p._tab_dps()   # keep the widget tree alive
     p._dps_diag_binfo = {

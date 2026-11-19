@@ -225,4 +225,13 @@ cross-tab re-sync (_refresh_settings_page)."""
                             seg.set_checked(disp, key in enabled, silent=True)
             except (RuntimeError, Exception):
                 pass
+        # The size rows under each type row follow `show_gatherable_sizes`.
+        for group_key, seg in getattr(self, "_gather_size_segs", []):
+            try:
+                if seg is not None and _is_valid(seg):
+                    enabled = set(self._gather_sizes(group_key))
+                    for disp in seg._btns:
+                        seg.set_checked(disp, disp.lower() in enabled, silent=True)
+            except (RuntimeError, Exception):
+                pass
 

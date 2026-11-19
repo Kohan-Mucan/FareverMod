@@ -33,7 +33,10 @@ def test_codex_unit_ids():
     assert "Base_Critter" not in ids
     assert "Golem_Base" not in ids
     assert "Crimson_Base" not in ids
-    assert "TODO_SnowPanther_White" in ids       # type Wolf, "Snow Leopard"
+    # the patch renamed that TODO card: the same Wolf-type unit is the Z4
+    # "Tamed Snow Leopard" now, while the remaining TODO_ cards stay listed
+    assert "SnowPanther_Z4W" in ids               # type Wolf, "Tamed Snow Leopard"
+    assert "TODO_Slime_King" in ids               # a TODO_-prefixed real enemy
     # no mounts / totems / companions slip in
     assert not any(units.unit_type(u) in ("Mount", "Totem", "Critter") for u in ids)
 
@@ -62,10 +65,11 @@ def test_stable_master_plots_perinas_shop_spots():
     of the todo placeholder's 'No Map Locations'."""
     from farever_companion.data import codex
     coords, title, is_rift = codex.resolve_locations("TODO_StableMaster")
-    assert len(coords) == 2
-    assert {round(c["x"], 1) for c in coords} == {1218.4, -397.3}
-    assert {round(c["y"], 1) for c in coords} == {221.6, 1502.1}
-    assert title == "Vendor: Perina Wann (2 Locations)"
+    # the patch opened a third stall (Z4_Chasm_SPA), so her card plots three
+    assert len(coords) == 3
+    assert {round(c["x"], 1) for c in coords} == {1218.4, -397.3, 1275.8}
+    assert {round(c["y"], 1) for c in coords} == {221.6, 1502.1, -1401.9}
+    assert title == "Vendor: Perina Wann (3 Locations)"
     assert is_rift is False
 
 
@@ -281,15 +285,19 @@ class _FakePage:
         self.tracked.append(poi)
 
 
-def test_list_renders_all_eight_summon_spots():
-    """All 8 soulstone bosses render as rows with their boss name and summon
-    zone (the dungeon-list shape: name + sub-line)."""
+def test_list_renders_all_eleven_summon_spots():
+    """All 11 soulstone bosses render as rows with their boss name and summon
+    zone (the dungeon-list shape: name + sub-line).
+
+    The patch added a Z4 soulstone family (Ha'Ri Ploter, Belzebeyoncé,
+    Beely Hellish) beside the four Z1 and four Z2 spots.
+    """
     page = _FakePage()
     view = SoulstoneListView(page)
-    assert view.row_count == 8
+    assert view.row_count == 11
     names = [c.poi["name"] for c in view._cells]
     assert "Ariana Grandemon" in names and "Baphometal" in names
-    assert len(set(names)) == 8
+    assert len(set(names)) == 11
     # sub-line shows the summon zone, not the raw zone id
     sub = view._cells[0]._sub_lbl.text()
     assert sub and "Z1_" not in sub and "Z2_" not in sub
@@ -305,17 +313,21 @@ def test_cell_has_no_tooltip():
 
 
 def test_zone_filter_slices_the_list():
-    """The Dungeons-tab zone keys (All / Z1 / Z2) filter the summon spots by
-    zone — Z1 has 4, Z2 has 4."""
+    """The Dungeons-tab zone keys (All / Z1 / Z2 / Z4) filter the summon
+    spots by zone — Z1 has 4, Z2 has 4, Z4 has 3."""
     z1 = SoulstoneListView(_FakePage(zone="Z1"))
     z2 = SoulstoneListView(_FakePage(zone="Z2"))
+    z4 = SoulstoneListView(_FakePage(zone="Z4"))
     assert z1.row_count == 4
     assert z2.row_count == 4
+    assert z4.row_count == 3
     from farever_companion.data import dungeons
     for c in z1._cells:
         assert dungeons.zone_tag_from_zone_id(c.poi.get("zone") or "") == "Z1"
     for c in z2._cells:
         assert dungeons.zone_tag_from_zone_id(c.poi.get("zone") or "") == "Z2"
+    for c in z4._cells:
+        assert dungeons.zone_tag_from_zone_id(c.poi.get("zone") or "") == "Z4"
 
 
 def test_cell_click_tracks_and_plots_the_summon_spot():
@@ -417,6 +429,31 @@ def test_dungeon_list_hides_rows_that_name_no_dungeon():
     for c in view._cells:
         assert c.dungeon.get("boss_name") or c.dungeon.get("boss_id") \
             or c.dungeon.get("name"), c.dungeon["id"]
+
+
+def test_dungeons_are_built_from_both_sheets():
+    """The Dungeons payload is built from both sheets, so the Codex Dungeons
+    tab lists every boss room the dumper files and not only the rows the
+    world scan caught. Yetina's Den has no map row at all (only codex.json
+    files the boss room), and Yet'Ibear's Throne ships without a boss — its
+    own POI id names `BagonKing` and its roster lists that unit, so the row
+    can name the boss instead of drawing a bare `?`."""
+    from farever_companion.data import dungeons
+
+    rows = {d["id"]: d for d in dungeons.load_dungeons()}
+    den = rows.get("Z4_POI_Boss_Yetina")
+    assert den, "Yetina's Den has no dungeon row"
+    assert den["boss_id"] == "Yetina"
+    assert den["boss_name"] == "Yetina Turr'ner"
+    assert den["level"] == 25
+    assert dungeons.zone_tag(den) == "Z4"
+    throne = rows["Z4_POI_Boss_BagonKing_POI_Def"]
+    assert throne["boss_id"] == "BagonKing"
+    assert throne["boss_name"] == "Yet'Ibear, the Frostbound"
+    # every listable row names a boss, so no Codex row draws a '?'
+    unnamed = [d["id"] for d in dungeons.load_dungeons()
+               if dungeons.is_listable(d) and not d.get("boss_id")]
+    assert not unnamed, unnamed
 
 
 def test_untrack_dungeon_clears_pin():
@@ -766,7 +803,9 @@ def test_all_regions_compiled():
     assert {"Z1", "Z2", "Z3", "Mounts", "Gliders", "Pets", "Z0", "Bosses"} <= set(d)
     for rid in ("Z1", "Z2", "Z3", "Mounts", "Gliders", "Pets", "Bosses"):
         assert len(d[rid]) > 40, rid
-    assert len(d["Z0"]) >= 25
+    # the patch's Other tab is 19 TODO_ cards (the wandering merchant is a
+    # TODO_ row too); a rebuild that drops one is a red test, not a floor
+    assert len(d["Z0"]) == 19
 
 
 def test_schema_fields_survive_compilation():
@@ -860,6 +899,17 @@ def test_bosses_carry_dungeon_metadata():
     assert any(e.get("level") for e in bosses)
 
 
+def test_dungeon_only_boss_card_keeps_its_boss_badge():
+    """Yet'Ibear's Throne's card must wear the boss badge.
+
+    The dump row for BagonKing carries `is_elite` but not `is_boss`, so the
+    card drew the silver elite border for the dungeon's boss (`isBoss: true`
+    on the unit sheet).
+    """
+    cards = {e["id"]: e for e in codex.units_by_region("Bosses", ingame_order=True)}
+    assert cards["BagonKing"]["is_boss"] is True
+
+
 def test_enemies_data_merges_cdb_and_codex_keys():
     info = codex.enemies_data()
     assert len(info) > 100
@@ -899,6 +949,23 @@ def test_mounts_gliders_resolve_via_drops_from_or_vendor_chest():
         for e in resolvable:
             coords, _t, _r = codex.resolve_locations(e["id"])
             assert coords, (zone, e["id"])
+
+    # The patch's three new gliders drop only from instance bosses, which have
+    # no world spawn: their pin is the boss's `dungeon_loc` entrance (the
+    # Spark-laden Owl's dropper id has none of its own, so the instance boss
+    # of the same name supplies Ismud's Hot Springs).
+    entrances = {
+        "Glider_Bagon_Lava_01": (884.77, -2003.04),
+        "Glider_CristalOwl_BlackWarm": (841.0, -2006.0),
+        "Glider_CristalRacoon_Orange": (1320.0, -2729.616),
+    }
+    for gid, (ex, ey) in entrances.items():
+        coords, title, _r = codex.resolve_locations(gid)
+        assert len(coords) == 1, (gid, coords)
+        assert abs(coords[0]["x"] - ex) < 0.001, (gid, coords)
+        assert abs(coords[0]["y"] - ey) < 0.001, (gid, coords)
+        assert coords[0].get("is_dungeon"), gid
+        assert title.startswith("Mob Drop: "), (gid, title)
     # drops_from references real enemies (dungeon mobs resolve via dungeon_loc,
     # wild mobs via embedded spawn coords)
     resolved = [e for e in d["Mounts"] + d["Gliders"] if e.get("drops_from")]
@@ -1043,11 +1110,12 @@ def test_soulstone_dropped_mounts_resolve_to_summon_spots():
 
 
 def test_soulstone_pois_carry_summon_metadata():
-    """The soulstone_pois accessor exposes the 8 demon-boss summon spots with
-    their world positions, zones, and costs — the Dungeons tab's Soulstones
-    list reads this (the resolver's soulstone fallback reads the same rows)."""
+    """The soulstone_pois accessor exposes the 11 demon-boss summon spots (four
+    Z1, four Z2, three Z4) with their world positions, zones, and costs — the
+    Dungeons tab's Soulstones list reads this (the resolver's soulstone fallback
+    reads the same rows)."""
     pois = codex.soulstone_pois()
-    assert len(pois) == 8
+    assert len(pois) == 11
     for p in pois:
         assert p.get("name") and p.get("spawn_unit") and p.get("id")
         wp = p.get("world_pos") or {}
@@ -1107,8 +1175,47 @@ def test_resolver_coverage_is_lookup_driven():
     # surface in depends on the compiled shim's zone ordering, which can
     # legitimately change when the shims are rebuilt from the current
     # codex.json — the coverage (these four, no more) is what matters.
+    # Ismud's Hot Springs (Mountain Core's new in-game name) now has its
+    # entrance recorded, so its five Z4D/instance-only mobs and its boss left
+    # this set for free. The patch's three new gliders dropped only from
+    # instance bosses, whose entrance is a `dungeon_loc` rather than a world
+    # spawn — the drop-mob step now falls back to that entrance, so they left
+    # this set too. The Kobold pair, the early-access pet and the shop dragon
+    # stay sourceless as before (the species-group fallback must never paint
+    # their siblings).
     assert set(unresolved) == {"Kobold_Z1W_Caster", "Kobold_Z1W_Daggers",
-                               "Rabbit_EarlyAccess_Spark", "YellowRabbits"}, unresolved
+                               "Rabbit_EarlyAccess_Spark",
+                               "Lizard_Shop_Dragon"}, unresolved
+
+
+def test_a_dungeon_card_plots_only_that_dungeons_pin():
+    """A card opened from the Dungeon Mobs tab plots its own dungeon and
+    nothing else. Ismud's Hot Springs (Mountain Core's new in-game name) reuses
+    the world mob `Elemental_Z2W_Lava` — 29 spawns in Z2_Azuram_Mound_Cave —
+    which used to scatter another region's dots across its Z4 dungeon card.
+    """
+    zone_coords, _t, _r = codex.resolve_locations("Elemental_Z2W_Lava")
+    assert zone_coords, "the world mob must keep its zone-card spawns"
+    hint_coords, _t, _r = codex.resolve_locations(
+        "Elemental_Z2W_Lava", "Ismud's Hot Springs")
+    # The one entrance pin the world scan recorded for the dungeon - never the
+    # 29 open-world spawns of the reused mob.
+    assert hint_coords == ({"x": 841.0, "y": -2006.0, "is_dungeon": True},), \
+        hint_coords
+
+    # Every non-rift dungeon card: its own single entrance pin, or none at all
+    # while the world scan has not recorded that entrance. Never world dots.
+    from farever_companion.data import dungeons
+    for d in dungeons.load_dungeons():
+        if d.get("is_rift") or d.get("entrance_zone") == "Rifts":
+            continue
+        name = d.get("name")
+        if not name:
+            continue
+        for mid in d.get("mobs") or []:
+            coords, _t, _r = codex.resolve_locations(mid, name)
+            assert len(coords) <= 1, (name, mid, len(coords))
+            assert all(c.get("is_dungeon") for c in coords), (name, mid, coords)
 
 
 # ======================================================================
@@ -1323,17 +1430,19 @@ def test_the_collection_family_bar_wraps_six_to_a_row():
     """The family bar is two tidy lines, not one row that wraps where the
     window ends.
 
-    Pets holds twelve keys (All + eleven families: StinkBug, Frog, Turtle,
-    Squirrel, DemonDog, Goat, Sheep, Ladybug, Lizard, Rabbit, Shop), which read
-    as one long row and re-flowed whenever the window changed width. It is a
+    Pets holds fourteen keys (All + the thirteen species chips — the patch adds
+    the Crab and Beetle families to the previous eleven: StinkBug, Frog, Turtle,
+    Squirrel, DemonDog, Goat, Sheep, Crab, Ladybug, Beetle, Lizard, Rabbit,
+    Shop), which read as one long row and re-flowed whenever the window changed
+    width. It is a
     fixed six-wide grid now: the first six keys are the first line, the seventh
     starts the second, and a chip never moves because the window moved. Mounts
-    (14) and Gliders (12) share the same six so all three sub-views break at the
-    same place.
+    (13) and Gliders (16) share the same six so all three sub-views break at
+    the same place.
     """
     page = _FakeGridPage()
     page._build_codex_group_sub_bar()
-    for sub_tag, expected in (("pets", 12), ("gliders", 12), ("mounts", 14)):
+    for sub_tag, expected in (("pets", 14), ("gliders", 16), ("mounts", 13)):
         page._rebuild_codex_group_bar(sub_tag)
         lay = page._group_sub_lay
         assert lay.count() == expected, sub_tag
@@ -1448,6 +1557,50 @@ def _fake_status_widgets(page):
         page._status_btns.addButton(btn)
         page._status_widgets[lbl] = btn
     return page
+
+
+def test_collection_tab_opens_on_visible_and_dungeons_on_all():
+    """Each tab opens on its own status default: Dungeons on All (a dungeon
+    the user hid is still a dungeon to look up), Collection on Visible (its
+    list is the companion roster, so hidden ones stay out of the way until
+    asked for). A zone tab keeps whatever status is lit."""
+    from farever_companion.ui.pages.codex.page import CodexPageBase
+
+    from farever_companion.ui.pages.codex.grid import CodexGridMixin
+
+    class _TabPage(QtWidgets.QWidget, CodexPageBase, CodexGridMixin):
+        def __init__(self):
+            super().__init__()
+            self._codex_tabs = _FakeTabs()
+            self.refreshes = 0
+
+        def _clear_codex_map_selection(self):
+            return None
+
+        def _refresh_codex_grid(self, reset_scroll=False):
+            self.refreshes += 1
+
+    page = _fake_status_widgets(_TabPage())
+    page._status_widgets["All"].setChecked(True)
+
+    page._codex_tabs.setCurrentText("Collection")
+    page._codex_tab_changed(record_history=False)
+    assert page._status_widgets["Visible"].isChecked()
+    assert not page._status_widgets["All"].isChecked()
+    # the filter key travels in the statusKey property (the Collection tab
+    # re-labels the chips with counts, never the key)
+    assert page._codex_filter_state()[1] == "VISIBLE"
+
+    page._codex_tabs.setCurrentText("Dungeons")
+    page._codex_tab_changed(record_history=False)
+    assert page._status_widgets["All"].isChecked()
+    assert page._codex_filter_state()[1] == "ALL"
+
+    page._status_widgets["Hidden"].setChecked(True)
+    page._codex_tabs.setCurrentText("Skover Island")
+    page._codex_tab_changed(record_history=False)
+    assert page._status_widgets["Hidden"].isChecked()
+    assert page.refreshes == 3
 
 
 def test_status_counts_reconcile_with_hidden_set():
@@ -1611,13 +1764,13 @@ def test_npc_rows_are_every_placed_npc_not_just_the_shops():
     assert len({r["name"] for r in rows}) < len(rows)
     assert any(codex.find_unit_region(r["id"]) is None for r in rows)
     for r in rows:
-        assert r["zone_tag"] in ("Z1", "Z2", "Z3", "Other")
+        assert r["zone_tag"] in ("Z1", "Z2", "Z3", "Z4", "Other")
 
 
 def test_npc_rows_are_zone_ordered_z1_then_z2_then_z3():
     """Rows arrive zone-blocked in the world's own order so the zone headers
-    read Z1 … Z2 … Z3 … (anything untagged last)."""
-    order = {"Z1": 0, "Z2": 1, "Z3": 2, "Other": 3}
+    read Z1 … Z2 … Z3 … Z4 … (anything untagged last)."""
+    order = {"Z1": 0, "Z2": 1, "Z3": 2, "Z4": 3, "Other": 99}
     rows = npc_rows()
     seq = [order[r["zone_tag"]] for r in rows]
     assert seq == sorted(seq)
@@ -1633,7 +1786,7 @@ def test_npc_list_can_reach_every_placement_and_lists_them_zone_ordered():
     other surface anywhere in the app, so "a placement is simply gone" must never
     become true without a red test.
     """
-    order = {"Z1": 0, "Z2": 1, "Z3": 2, "Other": 3}
+    order = {"Z1": 0, "Z2": 1, "Z3": 2, "Z4": 3, "Other": 99}
     rows = npc_rows()
     view = NpcListView(_NpcPage())
     assert view.show_debug is False
@@ -1654,23 +1807,26 @@ def test_npc_list_can_reach_every_placement_and_lists_them_zone_ordered():
     # ...plus the debug listing, which owns the dev-only rows outright
     view.toggle_debug()
     here = view.shown_rows()
-    assert len(here) == 14, len(here)
+    # The patch adds fourteen dev rows — fourteen more Major Update Preview
+    # Merchants (26 in all, spread over Z2/Z3/Z4) — beside the two preview
+    # helpers, so the debug listing is 28 now.
+    assert len(here) == 28, len(here)
     assert all("(debug)" in r["name"] for r in here)
     seen |= {r["id"] for r in here}
     assert seen == {r["id"] for r in rows}
     assert {"Z1", "Z2", "Z3"} <= {r["zone_tag"] for r in rows}
 def test_the_default_npc_view_lists_haydn_and_hides_the_dev_rows():
-    """The shipped default is Haydn Seek — all ten placements, every zone on,
-    the dev-only rows hidden, and nothing else.
+    """The shipped default is Haydn Seek — all thirteen placements, every zone
+    on, the dev-only rows hidden, and nothing else.
 
-    Haydn leads because his ten spots are the reason this list gets opened at
-    all; the shop families are one click away rather than on by themselves.
+    Haydn leads because his thirteen spots are the reason this list gets opened
+    at all; the shop families are one click away rather than on by themselves.
     """
     view = NpcListView(_NpcPage())
     assert view.family == "haydn"
     shown = {(r["name"], r["zone"]) for r in view.shown_rows()}
     assert shown
-    assert len(shown) == 10, len(shown)
+    assert len(shown) == 13, len(shown)
     for r in npc_rows():
         expect = r["name"] == "Haydn Seek" and "(debug)" not in r["name"]
         assert ((r["name"], r["zone"]) in shown) is expect, r["name"]
@@ -1678,11 +1834,11 @@ def test_the_default_npc_view_lists_haydn_and_hides_the_dev_rows():
 
 def test_opening_the_npc_list_plots_haydns_pins_on_the_map():
     """The opening family arrives plotted, like its button had been clicked:
-    Haydn's ten pins land on the codex map with the build, not after it."""
+    Haydn's thirteen pins land on the codex map with the build, not after it."""
     page = _NpcPage()
     view = NpcListView(page)
     assert view.family == "haydn"
-    assert len(page._codex_map_widget.pins) == 10, \
+    assert len(page._codex_map_widget.pins) == 13, \
         page._codex_map_widget.pins
     assert page._codex_map_widget.selected == "Haydn Seek", \
         page._codex_map_widget.selected
@@ -1704,7 +1860,8 @@ def test_the_table_sits_at_the_top_of_its_pane_not_floating_in_the_middle():
     try:
         view.resize(700, 360)          # the pane the rail's own height gives it
         QtCore.QCoreApplication.processEvents()
-        assert view.row_count == 2
+        # the patch's third stall (Z4) makes the mount shops three rows
+        assert view.row_count == 3
         assert view._table.y() <= 1, \
             f"the table floats {view._table.y()}px below the top of its pane"
         assert view._table.height() < view.height(), \
@@ -1868,7 +2025,7 @@ def test_every_family_button_draws_the_sprite_its_rows_do():
         assert view.rail_option("zone", tag).icon().isNull(), \
             "the zone buttons are filters, not places: they stay text-only"
 def test_every_placement_draws_the_character_the_unit_table_gives_it():
-    """The whole shipped directory: 85 placements, 38 characters, and which of
+    """The whole shipped directory: 132 placements, 58 characters, and which of
     them the atlas can draw.
 
     A row is a PLACEMENT, so it draws the character standing there rather than
@@ -1879,7 +2036,7 @@ def test_every_placement_draws_the_character_the_unit_table_gives_it():
     `Codex_NPC_Hilda_*`). Both routes are keyed on the unit TABLE, so a generic
     head cannot resolve against whatever the atlas happens to call it.
 
-    Twelve of the 38 characters have art; the other 26 - the plain world NPCs,
+    Fourteen of the 58 characters have art; the other 44 - the plain world NPCs,
     Miss Arte, the prisoners the sheet files as `Critters`, the debug merchants -
     have NONE anywhere in the atlas, so they draw the family's plain person. Both
     lists are written out: a sprite landing for a name in the gap is a RED test,
@@ -1895,24 +2052,33 @@ def test_every_placement_draws_the_character_the_unit_table_gives_it():
         "Zoey, Demon Huntress": ("units", "DemonHunterZoey"),
         "Hilda Lambert": ("units", "HildaLambert"),
         "Job Welldon": ("units", "ProfessionTrainer"),
-        "Tyra Firma": ("units", "TODO_BaseNPC_01"),
+        "Tyra Firma": ("units", "BaseNPC_01"),
+        "Good Boy \"Wolf\"": ("units", "Sled_Dog_1"),
+        "Good Girl \"Kaala\"": ("units", "Sled_Dog_2"),
         "Kobold Prisoner": ("units", "Kobold_Prisoner"),
         "Apix Prisoner": ("units", "Bee_Prisoner"),
         "Royal Guard Prisoner": ("units", "Bee_Prisoner1"),
         "Perina Wann": ("units", "stablemaster"),
         "Haydn Seek": ("minimap", "npc_bubble"),
-        # the PTS debug merchant is the vendor family's plain counter
+        # the preview merchant is the vendor family's plain counter
         "Major Update Preview Merchant (debug)": ("units", "wanderingmerchant"),
     }
-    # ... and the 26 the atlas never drew: one plain person each
+    # ... and the 44 the atlas never drew: one plain person each
     gap = {
-        "Adrian", "Al Scarpone", "Beelly the Bee", "Beerutus", "Chapel Groan",
-        "Chef Baker", "Christian Loubouquetin", "Gemini Trinket", "H. Catchum",
-        "India Nachos", "Kobold Docker Prisoner", "Lamb Ada", "Lee Van Glyph",
-        "Lora Craft", "Major Update Preview Helper (debug)", "Miss Arte",
-        "Mortis Goat", "Nepside Prisoner", "Nepside Whale Prisoner", "Ratou",
-        "Rita Von Cheese", "Ruby Garland", "Scout Pilgrim", "Shirley Templar",
-        "Sister Abigail", "Tay Mirh",
+        "Adrian", "Al Scarpone", "Beelly the Bee", "Beerutus",
+        "Carlos, Rising Star's Fan", "Chapel Groan", "Chef Baker",
+        "Christian Loubouquetin", "Claudia, Rising Star's Fan", "Clint",
+        "Dirty Joe", "Echo Raider", "Elo, The Shivering Girl",
+        "Gemini Trinket", "George, Sherpa Boss", "Gilles Bear",
+        "Good Girl \"Lasska\"", "Guenièvre", "H. Catchum", "Hermione",
+        "India Nachos", "Janklod Duss", "Jo, Rising Star's Fan",
+        "José, Rising Star's Fan", "Kobold Docker Prisoner", "Lamb Ada",
+        "Lee Van Glyph", "Limit Raider", "Lora Craft",
+        "Major Update Preview Helper (debug)", "Method Raider", "Miss Arte",
+        "Mortis Goat", "Na, Pilgrim Musher", "Nepside Prisoner",
+        "Nepside Whale Prisoner", "Oli, Pilgrim Musher", "Ratou",
+        "Rita Von Cheese", "Ruby Garland", "Scout Pilgrim",
+        "Shirley Templar", "Sister Abigail", "Tay Mirh",
     }
 
     rows = npc_rows()
@@ -1959,7 +2125,7 @@ def test_the_table_marks_every_row_the_atlas_cannot_draw():
     The mark comes off the SAME route the row's sprite takes (`role_art`), so the
     cell and the icon cannot disagree: a row wears the mark exactly when what it
     draws is the atlas's plain-person placeholder. That is what puts the gap -
-    26 of the 38 characters - in front of the user instead of only in the
+    44 of the 58 characters - in front of the user instead of only in the
     directory test above.
     """
     from farever_companion.ui.pages.codex.npc_list import (
@@ -1971,11 +2137,11 @@ def test_the_table_marks_every_row_the_atlas_cannot_draw():
     assert gapped and len(gapped) < len(rows), \
         "the shipped atlas still has its gap"
     # the predicate is exactly "the sprite drawn is the plain person", on every
-    # row in the whole index - and the gap is the 26 characters, 34 placements
+    # row in the whole index - and the gap is the 44 characters, 57 placements
     for r in rows:
         assert atlas_cannot_draw(r) is (role_art(r) == plain), (r["name"], r["id"])
-    assert len({r["name"] for r in gapped}) == 26
-    assert len({r["name"] for r in rows if not atlas_cannot_draw(r)}) == 12
+    assert len({r["name"] for r in gapped}) == 44
+    assert len({r["name"] for r in rows if not atlas_cannot_draw(r)}) == 14
     assert "Perina Wann" not in {r["name"] for r in gapped}, \
         "the mount shop draws the unit table's stablemaster, not a gap"
 
@@ -2112,12 +2278,13 @@ def test_npc_rows_show_their_role_place_and_zone_and_keep_no_tooltip():
 
 def test_the_mount_tamers_are_mount_shops_not_plain_vendors():
     """Perina Wann sells the mounts and gliders, and the poi_locs sheet files
-    her two stalls under the plain `vendor` sub_kind - which is why the mount
+    her stalls under the plain `vendor` sub_kind - which is why the mount
     shop listed ZERO placements and stayed invisible on the rail.
 
-    The game's own ids say what they are (`MountTamer_NPC_1/2`), so the index
+    The game's own ids say what they are (`MountTamer_NPC_1/2/3` - the patch
+    opened a third stall in Z4), so the index
     corrects the role - in `load_pois()`, the one place it is built, so EVERY
-    reader agrees: the minimap would otherwise draw the two mount kiosks as
+    reader agrees: the minimap would otherwise draw the mount kiosks as
     ordinary vendors (it has no mount kiosk at all), while the NPC directory
     below calls them mount shops.
 
@@ -2133,7 +2300,8 @@ def test_the_mount_tamers_are_mount_shops_not_plain_vendors():
              for m in cdb.lines("poi_locs")
              if str(m.get("id", "")).startswith("MountTamer_")}
     assert sheet == {"MountTamer_NPC_1": "vendor",
-                     "MountTamer_NPC_2": "vendor"}, \
+                     "MountTamer_NPC_2": "vendor",
+                     "MountTamer_NPC_3": "vendor"}, \
         "the sheet no longer files the mount tamers as plain vendors: drop _MOUNT_VENDOR_IDS and this test"
 
     ids = set(sheet)
@@ -2146,7 +2314,7 @@ def test_the_mount_tamers_are_mount_shops_not_plain_vendors():
     tamers = [r for r in npc_rows() if r["id"] in ids]
     assert {r["role"] for r in tamers} == {"mountshop"}
     assert {r["name"] for r in tamers} == {"Perina Wann"}
-    assert {r["zone_tag"] for r in tamers} == {"Z1", "Z2"}
+    assert {r["zone_tag"] for r in tamers} == {"Z1", "Z2", "Z4"}
 
 
 def test_every_rail_option_is_a_button_not_a_drawn_checkbox():
@@ -2287,7 +2455,7 @@ def test_the_npc_rail_selects_one_family_and_plots_it():
     petshop = view.rail_option("role", "petshop")
     assert haydn.isChecked() and not vendor.isChecked()
     # opening plots the default family before any click does
-    assert len(page._codex_map_widget.pins) == 10
+    assert len(page._codex_map_widget.pins) == 13
     assert page._codex_map_widget.selected == "Haydn Seek"
     petshop.click()
     assert petshop.isChecked()
@@ -2309,7 +2477,7 @@ def test_the_npc_rail_selects_one_family_and_plots_it():
     assert view.row_count == 3  # the petshops, dev rows out
     view.toggle_debug()
     assert view.show_debug is True
-    assert view.row_count == 14, view.row_count
+    assert view.row_count == 28, view.row_count
     assert all("(debug)" in r["name"] for r in view.shown_rows())
     view.toggle_debug()
     assert view.show_debug is False
@@ -2436,13 +2604,14 @@ def test_a_saved_zone_the_game_dropped_never_hides_a_zone_it_still_has(
                                   and debug not in r["name"]])
 
     # a stale name in the file (a zone the game dropped) hides nothing extra
+    # (the patch adds Z4 vendor placements, so Z4 is on here too)
     stale = Settings()
     stale.codex_npc_role = "vendor"
     stale.codex_npc_zones_off = ["Z9_Gone", "Z1"]
     view = NpcListView(_NpcPage(settings=stale))
     assert {r["id"] for r in view.shown_rows()} == {
         r["id"] for r in rows if r["role"] == "vendor"
-        and r["zone_tag"] in ("Z2", "Z3") and debug not in r["name"]}
+        and r["zone_tag"] in ("Z2", "Z3", "Z4") and debug not in r["name"]}
 
     # a family key the game no longer has falls back to one that lists rows
     gone = Settings()

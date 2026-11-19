@@ -18,8 +18,10 @@ request from the developers.
 ## Origins
 
 - FareverMod is based on
-  **[Popparoni/FareverPal](https://github.com/Popparoni/FareverPal)**. Full
-  credit for the original codebase and concept goes to
+  **[Popparoni/FareverPal](https://github.com/Popparoni/FareverPal)**, forked
+  from **v0.2.5** (7 June 2026) at upstream commit **`017ca8e`** (9 June 2026,
+  the last commit by Popparoni). Full credit for the original codebase and
+  concept, along with the data files it shipped with, goes to
   **[Popparoni](https://github.com/Popparoni)**.
 
 ## Bundled fonts & icons

@@ -338,10 +338,14 @@ class EntityGatherMixin:
                         elif tk == "dungeon":
                             d_info = dungeons.get_dungeon_info(label)
                             if d_info:
-                                display_name = d_info['boss_name']
-                                dungeon_name = d_info['name']
-                                boss_id = d_info['boss_id']
-                                boss_level = d_info['level']
+                                # `.get` for every field: a dungeon row the
+                                # POI_Def left level-less must still draw its
+                                # WAYPOINT row (`.get` keeps the row, a KeyError
+                                # dropped the whole static-POI pass).
+                                display_name = d_info.get('boss_name') or d_info.get('name') or label
+                                dungeon_name = d_info.get('name') or "Dungeon"
+                                boss_id = d_info.get('boss_id')
+                                boss_level = d_info.get('level')
                             else:
                                 # Use cleaned name from poi_locs if dungeon lookup fails
                                 display_name = names.poi_label(label or tk)
@@ -438,14 +442,28 @@ class EntityGatherMixin:
                 pass
 
         # 2. World Orbs (RedOrb_World)
-        # Glow disappears reliably when collected. Live elements resolve to
-        # the nearest STATIC placement (instance ids don't correspond to the
-        # prefab ids done lists / the entity-list filter key on).
+        # Glow disappears reliably when collected. A live `RedOrb_World_<n>`
+        # id IS the prefab id the static index keys on, so it resolves by id
+        # first (position matching only for an id the index doesn't know).
+        #
+        # A dark read marks only an orb that GLOWED earlier this session (the
+        # rule the dungeon-orb gather uses): the 2026-11 Z4 placements report
+        # `currentFx == 0` from the start while the game shows them Enabled,
+        # so first-sight marking ticked them as collected on load.
+        seen_glow = getattr(self, "_orb_glow_seen", None)
+        if seen_glow is None:
+            seen_glow = set()
+            self._orb_glow_seen = seen_glow
         for oid, glow, ox, oy in self.model.world_orb_fx():
-            orb = geo_orbs.nearest_orb(ox, oy)
+            orb = geo_orbs.resolve(oid, ox, oy)
             if orb is None:
                 continue
             sid = orb.orb_id
+            if glow:
+                seen_glow.add(sid)
+                continue
+            if sid not in seen_glow:
+                continue        # fx never seen for it -> no opinion, not collected
             if not glow:
                 newly_collected = sid not in done_list
                 if newly_collected:

@@ -141,7 +141,9 @@ class CraftPageBase:
         self._craft_show(None)
         self._craft_rail_built = False
         self._craft_rail_sync()
-        QtCore.QTimer.singleShot(50, self._craft_ensure_jobs)
+        # no eager Jobs pre-build: ~1.3s of rows 50ms after Craft opened
+        # froze the page the user had just asked for; the tab builds on its
+        # first visit and its rows stream in on a zero-timeout timer
         page.consume_pane_back = self._on_craft_pane_back
         return page
 
@@ -151,6 +153,17 @@ class CraftPageBase:
             prev_id = hist.pop()
             self._craft_jump_to_recipe(prev_id, record_history=False)
             return True
+        # then step back through the page's own tabs (Jobs -> Recipes, ...)
+        # before the button leaves the page: `_craft_tab_changed` already
+        # records those hops in the shared nav history, so ask it for the
+        # next entry instead of keeping a second stack here
+        nav = getattr(self, "_nav_history", None)
+        peek = getattr(nav, "peek", None)
+        if callable(peek):
+            nxt = peek()
+            if nxt and nxt.startswith("craft:"):
+                nav.back(self._current_page())
+                return True
         return False
 
     def _build_jobs_page(self) -> QtWidgets.QWidget:
@@ -266,24 +279,74 @@ class CraftPageBase:
 
         self._jobs_rows: list[tuple[QtWidgets.QWidget, dict]] = []
         job_order = {j: i for i, j in enumerate(idata.craft_jobs())}
-        for r in sorted(self._craft_all, key=lambda x: (-int(x.get("level", 1)), job_order.get(x.get("job"), 99), x.get("name", "").lower())):
+        # ~290 rows is ~1.3s of construction: build them in zero-timeout
+        # batches, like the browse list's icon fill, so the tab opens at
+        # once and the rows stream in
+        self._jobs_scroll_body = scroll_body
+        self._jobs_pending = sorted(
+            self._craft_all,
+            key=lambda x: (-int(x.get("level", 1)),
+                           job_order.get(x.get("job"), 99),
+                           x.get("name", "").lower()))
+        self._jobs_build_timer = QtCore.QTimer(page)
+        self._jobs_build_timer.setInterval(0)
+        self._jobs_build_timer.timeout.connect(self._jobs_build_tick)
+        self._jobs_build_timer.start()
+        scroll = make_scroll(scroll_body)
+        # the rows stream in, so with the bar on AsNeeded it appeared only
+        # once the first batch overflowed the viewport — narrowing the body
+        # by its width a frame after the tab opened and re-spacing every
+        # column. Reserving it keeps one grid geometry for the whole stream
+        # (the header's 26px right margin already accounts for it).
+        scroll.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOn)
+        lay.addWidget(scroll, 1)
+        return page
+
+    def _jobs_build_tick(self) -> None:
+        """Add the next batch of Jobs rows; the last batch adds the stretch."""
+        pend = getattr(self, "_jobs_pending", None)
+        if not pend:
+            self._jobs_stop_timer()
+            return
+        batch = pend[:40]
+        del pend[:40]
+        for r in batch:
             row = self._build_job_recipe_row(r)
             self._jobs_rows.append((row, r))
             self._jobs_rows_lay.addWidget(row)
+            # a filter set while the table is still streaming applies to
+            # the rows as they arrive, never after they have all painted
+            row.setVisible(self._jobs_visible(r))
+        if not pend:
+            self._jobs_rows_lay.addStretch(1)
+            self._jobs_stop_timer()
+            self._filter_jobs_page()        # final count for the button
+        # The scroll body only picks up its new height on the scroll area's
+        # next layout pass, so while the rows streamed in it lagged a batch
+        # or two behind its own hint — Qt spread the shortfall over every row
+        # and each batch nudged them back up (the first rows crawled 21 -> 58
+        # px), which read as the table re-spacing itself as it opened. Pin
+        # the body to its hint per batch so a row paints at its real height
+        # the moment it lands; the width stays the scroll area's business.
+        body = getattr(self, "_jobs_scroll_body", None)
+        if body is not None and _is_valid(body):
+            body.resize(body.width(), body.sizeHint().height())
 
-        self._jobs_rows_lay.addStretch(1)
-        scroll = make_scroll(scroll_body)
-        lay.addWidget(scroll, 1)
-        return page
+    def _jobs_stop_timer(self) -> None:
+        timer = getattr(self, "_jobs_build_timer", None)
+        if timer is not None and _is_valid(timer):
+            timer.stop()
 
     def _build_job_recipe_row(self, r: dict) -> QtWidgets.QWidget:
         """One compact recipe row in the Jobs catalog with full item tile boxes."""
         row = QtWidgets.QFrame()
         row.setObjectName("Card")
+        # the row is a plain, static card: only the recipe name (and the
+        # learn-source link) act — a hover highlight here made the whole
+        # box read as one big clickable button
         row.setStyleSheet(
             f"QFrame#Card {{ background: {theme.PANEL}; border: 1px solid {theme.BORDER}; "
-            f"border-radius: 6px; padding: 2px 4px; }}"
-            f"QFrame#Card:hover {{ border-color: {theme.ACCENT}; background: {theme.with_alpha(theme.ACCENT, 20)}; }}")
+            f"border-radius: 6px; padding: 2px 4px; }}")
         rl = QtWidgets.QHBoxLayout(row)
         rl.setContentsMargins(14, 6, 14, 6)
         rl.setSpacing(14)
@@ -312,13 +375,34 @@ class CraftPageBase:
 
         name_btn = QtWidgets.QPushButton(r.get("name", ""))
         name_btn.setFlat(True)
+        # hug the text: a stretched flat button made the whole recipe column
+        # clickable instead of just the item name
+        name_btn.setSizePolicy(QtWidgets.QSizePolicy.Maximum,
+                               QtWidgets.QSizePolicy.Fixed)
         name_btn.setCursor(QtCore.Qt.PointingHandCursor)
         name_btn.setStyleSheet(
             f"QPushButton {{ color: {theme.TEXT}; font-size: 14px; font-weight: 600; "
             f"text-align: left; border: 0; background: transparent; }}"
             f"QPushButton:hover {{ color: {theme.ACCENT}; text-decoration: underline; }}")
         name_btn.clicked.connect(lambda _=False, iid=r["item"]: self._craft_jump_from_jobs_tab(iid))
-        rec_box.addWidget(name_btn, 1)
+        name_col = QtWidgets.QVBoxLayout()
+        name_col.setSpacing(0)
+        name_col.addWidget(name_btn, 0, QtCore.Qt.AlignLeft)
+        # what the recipe crafts, under its name — the row used to show only
+        # the name and its craft level
+        summ = idata.format_item_stats_summary(r["item"]) if r.get("gear") else ""
+        if summ:
+            stats_lbl = QtWidgets.QLabel(summ)
+            stats_lbl.setObjectName("Mono")
+            # wrap, never widen the table: one long summary line ('Faith 10
+            # · Strength 10 · Armor 378 · …') has a ~1000px minimum width
+            # that pushed the whole row grid wider than the scroll area —
+            # the columns then sat beyond the window edge and never lined up
+            # with the header above them
+            stats_lbl.setWordWrap(True)
+            stats_lbl.setMinimumWidth(0)
+            name_col.addWidget(stats_lbl)
+        rec_box.addLayout(name_col, 1)
         rl.addLayout(rec_box, 1)
 
         # Level
@@ -339,41 +423,79 @@ class CraftPageBase:
         src_ic = QtWidgets.QLabel()
         src_ic.setFixedSize(26, 26)
 
+        src_col = QtWidgets.QVBoxLayout()
+        src_col.setSpacing(0)
         unlock = r.get("unlock")
         if unlock:
             scroll_nm = r.get("unlock_name") or idata.item_name(unlock)
             if not scroll_nm or scroll_nm == unlock:
-                scroll_nm = unlock.replace("Recipe_", "").replace("_", " ") + " Scroll"
+                scroll_nm = idata.recipe_scroll_name(unlock)
             src_ic.setPixmap(icons.item_tile(unlock, scroll_nm, 26, theme.GOLD))
             src_box.addWidget(src_ic)
 
-            src_lbl = QtWidgets.QLabel(scroll_nm)
+            # the scroll links to the recipe it teaches, so a dropped recipe
+            # is not a dead end here
+            src_lbl = QtWidgets.QPushButton(scroll_nm)
+            src_lbl.setFlat(True)
+            src_lbl.setCursor(QtCore.Qt.PointingHandCursor)
             src_lbl.setStyleSheet(
-                f"color:{theme.GOLD};font-size:12px;font-weight:600;background:transparent;")
-            src_lbl.setToolTip(f"Recipe drops as a scroll / tome item ({scroll_nm})")
+                f"QPushButton {{ color:{theme.GOLD};font-size:12px;"
+                f"font-weight:600;text-align:left;border:0;"
+                f"background:transparent;padding:0; }}"
+                f"QPushButton:hover {{ color:{theme.TEXT}; }}")
+            src_lbl.setToolTip(
+                f"Recipe drops as a scroll / tome item ({scroll_nm}) — "
+                "click to see where it drops")
+            src_lbl.clicked.connect(
+                lambda _=False, iid=unlock: self._craft_jump_from_jobs_to_scroll(iid))
+            src_col.addWidget(src_lbl)
+            # where the scroll drops — the row used to say only "Dropped"
+            drops = idata.shown_drops(unlock)
+            if drops:
+                first = drops[0]
+                loc = (first.get("locs") or [""])[0]
+                if loc and first.get("prob"):
+                    loc = f"{loc}  ({first['prob']:.0%})"
+                if loc and len(drops) > 1:
+                    loc += f"  +{len(drops) - 1} more"
+                if loc:
+                    drop_lbl = QtWidgets.QLabel(loc)
+                    drop_lbl.setObjectName("Mono")
+                    src_col.addWidget(drop_lbl)
         else:
             src_ic.setPixmap(icons.tile_ui("check", 26, theme.GOOD))
             src_box.addWidget(src_ic)
 
             src_lbl = QtWidgets.QLabel(f"Auto-Learned (LV {r.get('level', 1)})")
+            src_lbl.setTextFormat(QtCore.Qt.PlainText)
             src_lbl.setStyleSheet(
                 f"color:{theme.GOOD};font-size:12px;font-weight:500;background:transparent;")
             src_lbl.setToolTip(f"Automatically unlocked upon reaching {job_name} level {r.get('level', 1)}")
+            src_col.addWidget(src_lbl)
 
-        src_lbl.setTextFormat(QtCore.Qt.PlainText)
-        src_box.addWidget(src_lbl, 1)
+        src_box.addLayout(src_col, 1)
         rl.addWidget(src_widget)
 
         return row
 
     def _craft_jump_from_jobs_tab(self, item_id: str) -> None:
         """Switch from Jobs tab to Recipes tab and focus the selected recipe."""
+        self._craft_enter_recipes()
+        self._craft_jump_to_recipe(item_id)
+
+    def _craft_enter_recipes(self) -> None:
+        """Switch from the Jobs tab to Recipes, recording history once."""
         if hasattr(self, "_nav_history") and not getattr(self._nav_history, "_restoring", False):
             self._nav_history.record("craft:Jobs", "craft:Recipes")
         self._craft_active_tab = "Recipes"
         self._craft_tabs.setCurrentText("Recipes")
         self._craft_tab_changed("Recipes", record_history=False)
-        self._craft_jump_to_recipe(item_id)
+
+    def _craft_jump_from_jobs_to_scroll(self, item_id: str) -> None:
+        """Switch from the Jobs tab to Recipes and open the scroll's own card
+        — where it drops and the recipe it teaches."""
+        self._craft_enter_recipes()
+        self._craft_open_material(item_id)
 
     def _jobs_filter_job(self, jid: str) -> None:
         self._jobs_active_job = jid
@@ -397,32 +519,35 @@ class CraftPageBase:
                 f"QPushButton:hover {{ background:{theme.with_alpha(theme.GOLD, 40)}; }}")
         self._filter_jobs_page()
 
+    def _jobs_visible(self, r: dict) -> bool:
+        """Whether a Jobs row passes the active job chip, the dropped-only
+        toggle and the search box — ONE predicate for the built table and
+        for rows still streaming in on the build timer."""
+        if getattr(self, "_jobs_dropped_only", False) and not r.get("unlock"):
+            return False
+        active_j = getattr(self, "_jobs_active_job", "")
+        if active_j and r.get("job") != active_j:
+            return False
+        q = (self._jobs_search.text() if hasattr(self, "_jobs_search")
+             else "").strip().lower()
+        if not q:
+            return True
+        hay = (f"{r.get('name', '')} {r.get('job_name', '')} "
+               f"{r.get('job', '')} lv {r.get('level', '')} "
+               f"{r.get('unlock_name', '')}").lower()
+        return q in hay
+
     def _filter_jobs_page(self) -> None:
         if not hasattr(self, "_jobs_rows"):
             return
-        q = (self._jobs_search.text() if hasattr(self, "_jobs_search") else "").strip().lower()
-        active_j = getattr(self, "_jobs_active_job", "")
-        dropped_only = getattr(self, "_jobs_dropped_only", False)
         vis_cnt = 0
         for row_w, r in self._jobs_rows:
-            if dropped_only and not r.get("unlock"):
-                row_w.setVisible(False)
-                continue
-            match_job = not active_j or r.get("job") == active_j
-            if not match_job:
-                row_w.setVisible(False)
-                continue
-            if not q:
-                row_w.setVisible(True)
-                vis_cnt += 1
-                continue
-            hay = f"{r.get('name', '')} {r.get('job_name', '')} {r.get('job', '')} lv {r.get('level', '')} {r.get('unlock_name', '')}".lower()
-            match_q = q in hay
-            row_w.setVisible(match_q)
-            if match_q:
+            ok = self._jobs_visible(r)
+            row_w.setVisible(ok)
+            if ok:
                 vis_cnt += 1
         if hasattr(self, "_jobs_count_btn"):
-            if dropped_only:
+            if getattr(self, "_jobs_dropped_only", False):
                 self._jobs_count_btn.setText(f"📜 {vis_cnt} DROPPED RECIPES")
             else:
                 self._jobs_count_btn.setText(f"{vis_cnt} RECIPES")
@@ -565,27 +690,52 @@ class CraftPageBase:
 
     def _craft_reorder_sections(self, order: list[str]) -> None:
         """Re-arrange the job sections (header + its rows) into `order` in
-        place. takeItem/addItem keeps the QListWidgetItem objects, so
-        queue badges and filter state survive; the selection is restored
-        so the detail pane doesn't flicker while typing a search."""
+        place, moving only the sections that are actually out of place.
+
+        Each job is one contiguous block, so leading a search with the
+        selected job's group only has to move that one block. Taking every
+        row out and adding it back (the old way) cost ~0.6 s per call, and
+        each takeItem moved the current row, which rebuilt the whole
+        detail card a dozen times per keystroke — the search appeared to
+        lock the app up. Signals stay blocked for the entire rearrangement
+        (the take phase included) so only the finished order paints, and
+        the selection is restored around it.
+
+        takeItem/insertItem keeps the QListWidgetItem objects, so queue
+        badges and filter state survive.
+        """
         lst = self._craft_list
-        prev_current = lst.currentItem()
-        kept = [lst.takeItem(0) for _ in range(lst.count())]
         blocks: dict[str, list] = {}
         cur: str | None = None
-        for li in kept:
+        for i in range(lst.count()):
+            li = lst.item(i)
             if li.data(detail.HEADER_ROLE):
                 cur = li.data(detail.CAT_ROLE)
                 blocks.setdefault(cur, [])
             if cur is not None:
                 blocks[cur].append(li)
+        target = [jid for jid in order if jid in blocks]
+        # a group the caller's order does not name keeps its place at the end
+        # instead of drifting to wherever the cursor happens to land
+        target += [jid for jid in blocks if jid not in target]
+        if target == list(blocks):
+            return          # already in that order — nothing to move
+        prev_current = lst.currentItem()
         lst.blockSignals(True)
-        for jid in order:
-            for li in blocks.get(jid, []):
-                lst.addItem(li)
-        if prev_current is not None:
-            lst.setCurrentItem(prev_current)
-        lst.blockSignals(False)
+        try:
+            cursor = 0
+            for jid in target:
+                block = blocks[jid]
+                if lst.row(block[0]) != cursor:
+                    for li in block:
+                        lst.takeItem(lst.row(li))
+                    for off, li in enumerate(block):
+                        lst.insertItem(cursor + off, li)
+                cursor += len(block)
+            if prev_current is not None:
+                lst.setCurrentItem(prev_current)
+        finally:
+            lst.blockSignals(False)
 
     def _craft_refilter(self, _=None) -> None:
         if not hasattr(self, "_craft_list"):
@@ -600,21 +750,26 @@ class CraftPageBase:
         if searching and job:
             # a search looks up ALL jobs (the chip is suspended, not
             # cleared — clearing the search restores it), and the selected
-            # job's group leads the results
+            # job's group leads the results. This is a no-op once that
+            # group already leads, so typing never re-shuffles the list.
             self._craft_reorder_sections(
                 [job] + [j for j in order if j != job])
-        elif not searching and self._craft_header_order() != order:
+        elif not searching:
             # back to the default group order once the search (and the
             # selected-group-first reorder) is over
             self._craft_reorder_sections(order)
         # the row meta keeps the job name only when results span jobs —
         # a chip filter already says it, so the browse rows read "LV N"
         self._craft_list._craft_meta_job = searching or not job
+        # Only rows whose visibility actually changes are touched: a
+        # keystroke that matches the same set must not re-lay the whole
+        # list (every setHidden re-lays it on the next paint).
         vis_by_job: dict[str, int] = {}
         for i in range(self._craft_list.count()):
             li = self._craft_list.item(i)
             if li.data(detail.HEADER_ROLE):
-                li.setHidden(not searching)   # group bars: search only
+                if not searching and not li.isHidden():
+                    li.setHidden(True)   # group bars: search only
                 continue
             r = li.data(detail.DATA_ROLE)
             if searching:
@@ -622,25 +777,17 @@ class CraftPageBase:
                 ok = q in hay
             else:
                 ok = not job or r["job"] == job
-            li.setHidden(not ok)
+            if li.isHidden() == ok:
+                li.setHidden(not ok)
             if ok:
                 vis_by_job[r["job"]] = vis_by_job.get(r["job"], 0) + 1
         if searching:
             for i in range(self._craft_list.count()):
                 li = self._craft_list.item(i)
                 if li.data(detail.HEADER_ROLE):
-                    jid = li.data(detail.CAT_ROLE)
-                    n = vis_by_job.get(jid, 0)
-                    li.setText(
-                        f"{li.data(detail.NAME_ROLE).upper()}  ·  {n}")
-                    li.setHidden(n == 0)
-
-    def _craft_header_order(self) -> list[str]:
-        """The current left-to-right / top-to-bottom order of the section
-        headers (job ids), in list-widget order."""
-        out: list[str] = []
-        for i in range(self._craft_list.count()):
-            li = self._craft_list.item(i)
-            if li.data(detail.HEADER_ROLE):
-                out.append(li.data(detail.CAT_ROLE))
-        return out
+                    n = vis_by_job.get(li.data(detail.CAT_ROLE), 0)
+                    txt = f"{li.data(detail.NAME_ROLE).upper()}  ·  {n}"
+                    if li.text() != txt:
+                        li.setText(txt)
+                    if li.isHidden() != (n == 0):
+                        li.setHidden(n == 0)

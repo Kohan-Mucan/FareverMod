@@ -14,7 +14,7 @@ import math
 import sys
 import time
 
-from PySide6 import QtCore
+from PySide6 import QtCore, QtWidgets
 
 from .nav_needle import NeedleOverlay
 from ..core import game_state
@@ -28,6 +28,17 @@ ARRIVE = 4.0          # world units = "you are here" (matches nav_needle)
 # row clears itself
 ARRIVE_CLEAR = 15.0
 ARRIVE_CLEAR_KINDS = ("dungeon", "soulstone", "rift", "obelisk")
+# Gather Assist: a target that is not one node but the NEXT one.
+#
+# The candidates are the LIVE scene walk (`model.gatherables()`), which is the
+# SAME cached walk the red orbs, chest orbs and obelisks read - `scene.elements`
+# is one scan per ELEMS_TTL (150 ms) shared by every accessor - so the loop
+# costs no process reads of its own and a picked node is simply absent from
+# the next scan. The static node table is only the fallback for a scene that
+# holds none of the ticked types (another zone, a loading screen, a failed
+# read), never a way to outvote the scan: a table entry the scene does not
+# have is a node that is gone, at any distance.
+GATHER_NEXT = "*"
 # A FIXED waypoint is a world coordinate in ONE space - the open world or one
 # instance. An overworld spot means nothing inside a dungeon/rift (and a chest
 # tracked inside one means nothing once you leave), so the target dies on the
@@ -115,6 +126,8 @@ class TrackController(QtCore.QObject):
         self._track_in_instance = False
         self._rect = None                     # game window rect cache
         self._rect_at = 0.0
+        self._gather_pick = None              # last harvest-loop pick (hysteresis)
+        self._gather_name = ""                # its display name (HUD row highlight)
         self._timer = QtCore.QTimer(self)
         self._timer.timeout.connect(self._tick)
 
@@ -128,6 +141,10 @@ class TrackController(QtCore.QObject):
                 self._needle.hide()
         elif self.s.track_kind and self.s.track_id:
             self._start()
+        elif getattr(self.s, "gather_assist", False):
+            # The loop is a TARGET and targets are never written to disk, so
+            # the settings bit is what brings Gather Assist back on attach.
+            self.track("gather", GATHER_NEXT)
 
     def shutdown(self) -> None:
         self._timer.stop()
@@ -155,6 +172,11 @@ class TrackController(QtCore.QObject):
             else:
                 return False
         
+        # Harvest loop (`GATHER_NEXT`): the row of the node it is heading to
+        # is the tracked one, so the list says which ore/plant comes next.
+        if tk == "gather" and self.s.track_id == GATHER_NEXT:
+            return bool(self._gather_name) and str(key) == self._gather_name
+
         if self.s.track_id == s_key: return True
         # Match against technical ID at the end of a coordinate string (x,y,z|Label|ID)
         if self.s.track_id.endswith(f"|{s_key}"): return True
@@ -192,6 +214,12 @@ class TrackController(QtCore.QObject):
         if kind == "orb" and key not in geo_orbs.by_id():
             return
         self.s.track_kind, self.s.track_id = kind, key
+        # The switch IS this target: tracking anything else (a row click, an
+        # orb, a specific plant type) turns the harvest loop off.
+        if hasattr(self.s, "gather_assist"):
+            self.s.gather_assist = (kind == "gather" and key == GATHER_NEXT)
+        self._gather_pick = None
+        self._gather_name = ""
         self._track_in_instance = self._in_instance()
         self._lock_addr = addr
         self._hard_lock = addr is not None
@@ -202,6 +230,10 @@ class TrackController(QtCore.QObject):
 
     def clear(self) -> None:
         self.s.track_kind = self.s.track_id = ""
+        if hasattr(self.s, "gather_assist"):
+            self.s.gather_assist = False
+        self._gather_pick = None
+        self._gather_name = ""
         self._lock_addr = None
         self._hard_lock = False
         self._track_in_instance = False
@@ -278,31 +310,12 @@ class TrackController(QtCore.QObject):
         if kind in ("pos", "chest", "chest_orb", "gather", "recipe", "dungeon", "rift", "obelisk", "respawn", "soulstone"):
             # fixed waypoint: "x,y,z|label[|id]" (any minimap marker)
             if kind == "gather" and "|" not in key:
-                # Dynamic gatherable tracking by type: find nearest matching instance
-                from ..geo import gatherables as geo_gatherables
-                xyz = self.model.player_xyz()
-                if xyz is None: return ("searching", key)
-
-                # Check live memory first
-                cands = []
-                for g in self.model.gatherables(max_dist=1000.0, use_2d=True):
-                    if geo_gatherables.get_display_name(g.elem_id or "") == key:
-                        cands.append((g.x, g.y, g.z, g.dist2d(*xyz[:2])))
-
-                # Check static nodes
-                for node in geo_gatherables.load_nodes():
-                    if geo_gatherables.get_display_name(node.name) == key:
-                        # Avoid duplicates if already in live list (approximate)
-                        if not any(math.hypot(node.x - cx, node.y - cy) < 2.0 for cx, cy, cz, cd in cands):
-                            d = math.hypot(node.x - xyz[0], node.y - xyz[1])
-                            # If we are close to where a node SHOULD be, but it's not in memory, skip it
-                            if d < 25.0:
-                                continue
-                            cands.append((node.x, node.y, node.z, d))
-
-                if not cands: return ("searching", key)
-                tx, ty, tz, _td = min(cands, key=lambda t: t[3])
-                return (tx, ty, tz, key)
+                # One resolver for both: Gather Assist (`GATHER_NEXT`) walks
+                # every ticked type, a row click pins ONE type. Neither may
+                # point at a node the scan no longer has, which is what the
+                # old per-type path did with its "static nodes within 25 m"
+                # guess - it kept the needle on a node already picked.
+                return self._next_gatherable(None if key == GATHER_NEXT else key)
 
             try:
                 parts = key.split("|")
@@ -364,7 +377,15 @@ class TrackController(QtCore.QObject):
                 from ..data import dungeons
                 d_info = dungeons.get_dungeon_info(label)
                 if d_info:
-                    label = f"{d_info['boss_name']} · Level {d_info['level']} ({d_info['name']})"
+                    # `level` is the one sheet field a dungeon row can lack (the
+                    # POI_Def for a freshly added dungeon states none), and this
+                    # label is built on the tracker's tick — a KeyError here
+                    # aborted the tick before the needle was ever drawn, which
+                    # reads as "this dungeon cannot be tracked".
+                    lvl = d_info.get("level")
+                    label = (f"{d_info.get('boss_name') or d_info['name']} · Level {lvl} ({d_info['name']})"
+                             if lvl is not None
+                             else f"{d_info.get('boss_name') or d_info['name']} ({d_info['name']})")
                 elif label:
                     label = names.poi_label(label)
             elif label:
@@ -431,6 +452,93 @@ class TrackController(QtCore.QObject):
             return (e.x, e.y, e.z, label)
         return None
 
+    def _next_gatherable(self, only_name: str | None = None):
+        """Nearest gatherable to walk to: an ENABLED type, or `only_name`.
+
+        Every tick it re-picks from LIVE scene memory, and that is what makes
+        the loop work: the node you just picked leaves the scene, so it leaves
+        the candidates, and the needle turns to the next one without anything
+        having to clear the target.
+
+        That walk is the app's one element scan: `scene.elements` is cached for
+        `ELEMS_TTL` (150 ms) and shared by the red orbs, the chest orbs, the
+        obelisks and this - so the loop costs no process reads of its own and
+        sees exactly what those layers see. Because of that the scan IS the
+        answer: a static table entry the scene does not have is a node that is
+        gone, with no distance to guess at. The table is consulted only when
+        nothing live matches - and even then only for nodes OUTSIDE the
+        player's own area, because a node standing in it would be in the scan
+        if it still existed.
+        Types and sizes are the ones ticked in Settings > Layers > Gatherables.
+
+        A remembered pick survives only while it is still a candidate, so a
+        harvested node drops out on the very next tick - the hysteresis is
+        there to stop two equally-close nodes flapping the needle, not to
+        hold a node that is no longer there.
+        """
+        from ..geo import gatherables as geo_gatherables
+        xyz = self.model.player_xyz() if self.model is not None else None
+        if xyz is None:
+            return ("searching", "Gatherable")
+        enabled = set(getattr(self.s, "show_gatherable_types", []) or [])
+        cands: list[tuple[float, float, float, float, str]] = []
+
+        def wanted(name: str | None) -> str:
+            """Display name of a live/table node when it is in scope."""
+            if not geo_gatherables.is_size_enabled(self.s, name or ""):
+                return ""
+            label = geo_gatherables.get_display_name(name or "")
+            if only_name is not None:
+                return label if label == only_name else ""
+            key = geo_gatherables.get_type_key(name)
+            return label if key and key in enabled else ""
+
+        try:
+            live = self.model.gatherables()   # the cached scene walk, shared
+        except Exception:
+            live = []
+        for g in live:
+            label = wanted(g.elem_id)
+            if label:
+                cands.append((g.x, g.y, g.z, g.dist2d(xyz[0], xyz[1]), label))
+        if not cands:
+            # Nothing live matches, so the needle can only be pointed from the
+            # placement table - and then only at nodes the scan COULD NOT have
+            # seen. A table entry standing in the player's own area would be in
+            # the scan; it is not, so that node is gone (picked). Skipping those
+            # is what keeps the needle off a harvested node instead of parking
+            # it on the spot you just emptied.
+            from ..geo import zones as geo_zones
+            try:
+                pzone = geo_zones.resolve_zone(xyz[0], xyz[1], xyz[2])
+            except Exception:
+                pzone = None
+            for node in geo_gatherables.load_nodes():
+                label = wanted(node.name)
+                if not label:
+                    continue
+                if pzone and geo_gatherables.node_zone(node) == pzone:
+                    continue
+                cands.append((node.x, node.y, node.z,
+                              math.hypot(node.x - xyz[0], node.y - xyz[1]),
+                              label))
+        if not cands:
+            self._gather_pick = None
+            self._gather_name = ""
+            return ("searching", only_name or "Gatherable")
+
+        best = min(cands, key=lambda c: c[3])
+        pick = best
+        if self._gather_pick is not None:
+            cur = next((c for c in cands
+                        if math.hypot(c[0] - self._gather_pick[0],
+                                      c[1] - self._gather_pick[1]) < 0.5), None)
+            if cur is not None and cur[3] <= best[3] * 1.25:
+                pick = cur
+        self._gather_pick = (pick[0], pick[1], pick[2])
+        self._gather_name = pick[4]
+        return (pick[0], pick[1], pick[2], pick[4])
+
     def _game_rect(self):
         now = time.monotonic()
         if now - self._rect_at > 2.0:
@@ -474,8 +582,32 @@ class TrackController(QtCore.QObject):
         squash = nav.ground_squash(m.camera_pitch())
         self._needle.set_state(ang, dist, tz - pz, label, squash)
 
+    def _display_scale(self) -> float:
+        """Qt's device pixel ratio for the screen the game is on.
+
+        `_game_window_rect` asks Win32, which answers in PHYSICAL pixels, while
+        Qt sizes and paints this overlay in LOGICAL ones. On a scaled display
+        (125% = 1.25) the two differ, so the raw rect put a 1.25x-too-large
+        needle window on the screen AND painted the ring 25% away from the
+        character's feet — the "compass is off my char" symptom on a 1440p
+        panel at Windows' default scaling.
+        """
+        scr = self._needle.screen() if self._needle is not None else None
+        if scr is None:
+            app = QtWidgets.QApplication.instance()
+            scr = app.primaryScreen() if app is not None else None
+        try:
+            return float(scr.devicePixelRatio()) if scr is not None else 1.0
+        except Exception:
+            return 1.0
+
     def _tick_projected(self, M, rect, xyz, tgt, searching: bool) -> bool:
-        rx, ry, rw, rh = rect
+        # Win32 rect -> Qt logical rect (see `_display_scale`): every projected
+        # point below is a logical pixel of THIS window, so the conversion has
+        # to happen once, here, before anything is scaled or positioned.
+        dpr = self._display_scale() or 1.0
+        rx, ry = round(rect[0] / dpr), round(rect[1] / dpr)
+        rw, rh = round(rect[2] / dpr), round(rect[3] / dpr)
         px, py, pz = xyz
 
         def scr(wx, wy, wz):

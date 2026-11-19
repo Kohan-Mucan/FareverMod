@@ -863,11 +863,13 @@ def test_hud_display_config_writes(host):
     by_attr = dict(host._hud_toggles)
     assert set(by_attr) == {
         "entity_bare", "entity_transparent", "show_compass",
-        "auto_select_next_collectible", "limit_by_zone",
+        "gather_assist", "auto_select_next_collectible", "limit_by_zone",
         "entity_hide_collected", "PlayerNames",
         # per-section switches (2026-09-19): the HUD's titlebar buttons
         "entity_show_rift", "show_loot",
     }
+    # Gather Assist (the harvest loop) starts OFF: it takes the target over.
+    assert host.s.gather_assist is False
     by_attr["entity_bare"].setChecked(True)
     assert host.s.entity_bare is True
     assert ("entity_bare", True) in host.writes
@@ -884,6 +886,12 @@ def test_hud_display_config_writes(host):
     assert host.s.auto_select_next_collectible is False
     assert ("auto_select_next_collectible", False) in host.writes
 
+    # With no overlay manager (game closed) the switch only records the want;
+    # `TrackController.set_model` starts the loop on attach.
+    by_attr["gather_assist"].setChecked(True)
+    assert host.s.gather_assist is True
+    assert ("gather_assist", True) in host.writes
+
 
 def test_minimap_section_writes(host):
     by_attr = dict(host._minimap_toggles)
@@ -891,8 +899,14 @@ def test_minimap_section_writes(host):
         "minimap_bare", "minimap_transparent", "minimap_rotate",
         "minimap_texture", "minimap_icons",
         "minimap_hide_collected", "minimap_limit_by_zone",
-        "minimap_compass_labels",
+        "minimap_compass_labels", "minimap_snap_player",
     }
+    # Snap-to-player defaults ON: the radar is meant to follow the player, and
+    # a panned view used to stick for the whole session instead.
+    assert host.s.minimap_snap_player is True
+    by_attr["minimap_snap_player"].setChecked(False)
+    assert host.s.minimap_snap_player is False
+    assert ("minimap_snap_player", False) in host.writes
     # N/E/S/W labels default ON (own toggle, independent of the needle)
     assert host.s.minimap_compass_labels is True
     by_attr["minimap_compass_labels"].setChecked(False)
@@ -1040,7 +1054,7 @@ def test_the_dummy_card_owns_the_dummy_settings(host):
     option was what made it wrong where it was."""
     assert not hasattr(host, "_top_dps_range")   # gone from the meter card
     st = host._dummy_range
-    assert st.value() == 5                      # default radius (metres)
+    assert st.value() == 10                      # default radius (metres)
     st.setValue(35)
     assert host.s.dps_dummy_range == 35
     assert ("dps_dummy_range", 35) in host.writes
@@ -1796,8 +1810,14 @@ def test_the_run_timer_cards_chips_hug_their_content(host):
             f"row's tallest card ({host._dummy_card.height()}px)")
         cells = [f for f in card.findChildren(QtWidgets.QFrame)
                  if f.objectName() == "Cell"]
-        assert len(cells) == 1, "expected exactly one chip cell on the card"
-        cell = cells[0]
+        # Two grids live on this card now: its own ON/OFF switch and the chip
+        # cell. Pick the one that actually holds the Borderless/Transparent
+        # chips, and keep pinning THAT one to its content.
+        chip_cells = [c for c in cells
+                      if any(c.isAncestorOf(b)
+                             for _k, b in host._speedrun_toggles if b is not None)]
+        assert len(chip_cells) == 1, "expected exactly one chip cell on the card"
+        cell = chip_cells[0]
 
         # The cell is its content, not the row's leftover space: a row of the
         # two 32 px chips (plus the cell's 3 px inset) is ~38 px tall, and this

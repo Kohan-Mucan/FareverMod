@@ -43,6 +43,9 @@ class _FakeSource:
         self.stats = DpsEventStats()
         # One bool per update() tick, as the real manager records it.
         self.combat_hints: list[bool] = []
+        # One call per update() tick of the coordinator's fallback check,
+        # which never fires here (a fake has no outdated DLL to fall from).
+        self.fallback_checks = 0
 
     def ensure_started(self):
         pass
@@ -54,6 +57,11 @@ class _FakeSource:
     def note_watched(self, in_watched: bool) -> None:
         """The tracker's per-tick capture-watch flag (a bool write)."""
         self.watched = bool(in_watched)
+
+    def check_fallback(self) -> bool:
+        """The coordinator's Option 3 fallback check: never fires here."""
+        self.fallback_checks += 1
+        return False
 
     def force_wide_rehunt(self, why: str = ""):
         self.rehunt_calls += 1

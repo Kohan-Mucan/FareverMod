@@ -333,7 +333,7 @@ class LoadoutWeaponsMixin:
             # different build than the one it is annotating — and no role
             # resolves to the damage build, matching `_auto_fill_slots_for_class`
             role = getattr(self, "_loadout_role", "") or "damage"
-            rows = (idata.rank_offhand_shields(class_filter=cls, level=25,
+            rows = (idata.rank_offhand_shields(class_filter=cls, level=idata.GEAR_LEVEL,
                                                role=role)
                     if cls else [])
             # one contender is not a comparison
@@ -433,7 +433,7 @@ class LoadoutWeaponsMixin:
         box._tile.set("item", iid, col)
         # the ladder max, which is the rank the totals read it at
         cap = self._weapon_max_upgrades(iid)
-        stat_txt = idata.format_item_stats_summary(iid, level=25,
+        stat_txt = idata.format_item_stats_summary(iid, level=idata.GEAR_LEVEL,
                                                    upgrades=cap)
         if stat_txt:
             box._stat_lbl.setText(f"+{cap} · {stat_txt}" if cap else stat_txt)
@@ -741,7 +741,7 @@ class _ItemPickerDialog(QtWidgets.QFrame):
 
             rar = idata.item_display_rarity(iid)
             col = theme.rarity_color(rar)
-            stats_txt = idata.format_item_stats_summary(iid, level=25)
+            stats_txt = idata.format_item_stats_summary(iid, level=idata.GEAR_LEVEL)
             in_coll = pdata.is_in_owned_collection(iid)
             coll_tag = "  [✓ Collection]" if in_coll else ""
 

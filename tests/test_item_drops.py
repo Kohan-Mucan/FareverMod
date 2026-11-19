@@ -3103,6 +3103,52 @@ def test_the_dump_ships_both_rifts_so_nothing_is_recovered_here():
     assert sum(len(b["weapons"]) for b in demon["bosses"]) == 4
 
 
+def test_z4_groups_are_built_from_the_payload():
+    """The Z4 section of the gear Dungeons pane is derived, not hand-listed:
+    a three-row hand list stopped covering new Z4 dungeons, so Crystalline
+    Galleries, Yet'Ibear's Throne and Egglektra's Nest never reached the
+    pane (and Yetina's Den had no dungeon row to resolve against at all).
+    One row per BOSS, carrying every DOOR it guards, so Yet'Ina's second
+    dungeon (Yetina's Den) rides the row next to Crystalline Galleries
+    instead of one silently replacing the other."""
+    from farever_companion.data import dungeons
+
+    groups = {g["faction"]: g for g in idata.z4_dungeon_groups()}
+    assert set(groups) == {"Bagon", "Swarowl"}
+    by = {b["boss_id"]: b for g in groups.values() for b in g["bosses"]}
+    want = {}
+    for row in dungeons.load_dungeons():
+        if dungeons.zone_tag(row) != "Z4" or not row.get("boss_id"):
+            continue
+        rank = (1 if row.get("dungeon_loc") else 0, row.get("level") or 0)
+        if row["boss_id"] not in want or rank > want[row["boss_id"]][0]:
+            want[row["boss_id"]] = (rank, row)
+    # every Z4 boss WITH a loot table is listed once, under its boss's
+    # faction. Yet'Iri Anri's two weapons are filed under its entrance unit
+    # (`YetiriEntrance`), so the boss adopts the same-display-name twin's
+    # rows: Ismud's Hot Springs is listed with both signature weapons
+    assert set(by) == set(want), set(want) ^ set(by)
+    assert by["Yetiri"]["dungeon"] == "Ismud's Hot Springs"
+    assert sorted(by["Yetiri"]["weapons"]) == ["Crescent_Dance", "Mace_Ice"]
+    for bid, (_rank, row) in want.items():
+        assert by[bid]["dungeon"] == (row.get("name") or row["id"]), bid
+        assert by[bid]["boss"] == (row.get("boss_name") or bid), bid
+    # Yet'Ina guards two dungeons: the row carries BOTH doors
+    assert sorted(by["Yetina"]["doors"]) == ["Crystalline Galleries",
+                                            "Yetina's Den"]
+    assert by["Yetina"]["dungeon"] == "Crystalline Galleries"
+    # the three a hand list of three rows never named
+    assert "Yet'Ibear's Throne" in by["BagonKing"]["doors"]
+    assert "Egglektra's Nest" in by["Egglektra"]["doors"]
+    # a dungeon sits under its BOSS's faction, never a second one
+    fac = {b["boss_id"]: g["faction"] for g in groups.values()
+           for b in g["bosses"]}
+    assert fac["Yetina"] == "Bagon" and fac["Marylyn"] == "Swarowl"
+    # and the five ITEM-SHEET families stay with `dungeon_drop_groups`
+    assert {g["faction"] for g in idata.dungeon_drop_groups()} == {
+        "Bee", "Kobold", "Manfish", "Crimson", "Demon"}
+
+
 def test_infusion_and_mog_acquisition_surface():
     """The pattern's card names the crucible mechanic under Drops From and
     resolves its heroic boss drop; the Medal of Glory — a currency with no

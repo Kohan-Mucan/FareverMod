@@ -69,7 +69,7 @@ use.
 ## Layout
 
 ```
-companion/
+FareverMod/
   native/            Rust memory reader (farever_native, PyO3)
   farever_companion/ the app (core / data / combat / geo / ui)
   tests/             headless logic tests
@@ -89,7 +89,7 @@ preview page under `build_tools/dev/`, and the pre-build environment doctor
 ## Run from source
 
 ```bat
-:: from companion\  (a .venv with the deps is already set up)
+:: from the repo root  (a .venv with the deps is already set up)
 .venv\Scripts\python.exe -m maturin develop --release -m native\Cargo.toml   :: build the Rust extension (farever_native)
 .venv\Scripts\python.exe -m farever_companion
 ```
@@ -101,8 +101,28 @@ py -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-If you don't build the Rust extension, the app falls back to `pymem` for basic
-reads, but the **player locate** (memory scan) needs `farever_native`.
+If Rust isn't installed, install the prebuilt module instead — it is the same
+artifact maturin produces (PyO3 `cdylib`, `abi3-py310`, so it loads on any
+Python 3.10+). The file that has to exist is
+`.venv\Lib\site-packages\farever_native.pyd`:
+
+```bat
+copy native\target\release\farever_native.dll .venv\Lib\site-packages\farever_native.pyd
+```
+
+Either way, check the reader is live — this must print `native`:
+
+```bat
+.venv\Scripts\python.exe -c "from farever_companion.core import proc; print(proc.backend_name())"
+```
+
+Without `farever_native` the app falls back to `pymem`, which covers plain
+reads only: no **player locate**, so the overlay shows nothing and the Map
+Calibrator reports *"Game found. Player not in-world."* even though the game is
+loaded. The Map Calibrator runs from this same `.venv`, so one install fixes
+both. Keep in mind the `.pyd` lives inside the venv — recreating `.venv` means
+installing it again (`build-mod.bat` builds and bundles it for the packaged
+build).
 
 ## Test
 
@@ -110,17 +130,61 @@ reads, but the **player locate** (memory scan) needs `farever_native`.
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-## Build the single-file .exe
+## Build the release archive
 
 ```bat
-build-mod.bat    :: one-shot pipeline: Rust ext -> compile data shims -> PyInstaller -> verify
+build-mod.bat    :: one-shot pipeline: Rust ext -> compile data shims -> PyInstaller -> verify -> .7z
 ```
 
 `build-mod.bat` handles the whole pipeline in one go (Rust `farever_native`,
 `compiler.py` embedded shims, PyInstaller, `build_tools/verify_assets.py`) and
-names the output `dist\FareverMod-<version>-<commit>.exe` from the latest git
-commit. The resulting exe (~105 MB, self-contained) is published as a GitHub
-**release asset**, not committed to the repo.
+names its output from the latest git commit:
+
+```
+dist\FareverMod.exe + dist\_internal\     the built app, built in place and reused
+dist\FareverMod-<version>-<commit>.7z     what gets published (~27 MB)
+```
+
+`dist\` is the build output folder: the exe and `_internal\` sit there side by
+side and the archives are made from those exact files - nothing is copied,
+renamed or staged first, and anything else in `dist\` (archives, `moddata\`,
+`dev-moddata\`) is left alone and kept out of the package. `FareverMod.spec`
+subclasses `COLLECT` so a bundled file that is already there, byte for byte, is
+not written again: a rebuild only writes what it actually remade (the exe, the
+code archive, changed data) instead of re-copying the ~70 MB of unchanged
+Qt/Python DLLs. Delete `dist\FareverMod.exe` and `dist\_internal\` for a
+from-scratch build.
+
+The archive holds the folder **contents**, so extracting it gives you
+`FareverMod.exe` beside `_internal\` with no wrapper folder to dig through. It
+is a one-folder build, not a one-file exe: the exe runs from where it sits and
+nothing is unpacked to `%TEMP%` at launch, which is what keeps startup under a
+second. The archive is published as a GitHub **release asset**, not committed
+to the repo.
+
+The build writes one file, a `.7z` (~27 MB against ~34 MB for a zip of the same
+files), so **extracting it needs 7-Zip** on Windows 10 — Windows 11 23H2 and
+newer open it natively. It never deletes an older archive — every build's file
+stays in `dist\` so past versions can be unpacked and compared — and if the
+archive for this exact version is already there, the build says so and leaves
+it alone instead of overwriting it. Delete the file to package that version
+again.
+
+## Install (release)
+
+The download is a `.7z`. Windows 11 (23H2 and newer) opens it by itself;
+**Windows 10 needs 7-Zip first** — get it free from
+[7-zip.org](https://www.7-zip.org/download.html) (or `winget install 7zip.7zip`).
+
+1. Download `FareverMod-<version>-<commit>.7z`.
+2. **Right-click the file → 7-Zip → Extract here.** *Extract here* leaves
+   `FareverMod.exe` and `_internal\` right where the archive is; *Extract to
+   "…"* adds an extra folder you then have to open. Extract into an empty
+   folder, or straight over your current install.
+3. Run `FareverMod.exe` from that folder, beside `_internal\`.
+4. To update, extract the next release **over the same folder**. It replaces
+   `FareverMod.exe` and `_internal\`; your settings, collection and fight
+   history in `moddata\` are left alone.
 
 ## Use
 
@@ -148,6 +212,8 @@ See [`CREDITS.md`](CREDITS.md) for full attribution. In short:
 - **Farever** is made by its developers — this is an unofficial community fan
   tool. Please support the game on Steam. Taken down / stripped on request.
 - Based on **[Popparoni/FareverPal](https://github.com/Popparoni/FareverPal)**
-  — credit for the original codebase and concept.
+  v0.2.5 (7 June 2026), forked at upstream commit `017ca8e` (9 June 2026) —
+  credit for the original codebase, concept and the data files it shipped with
+  goes to Popparoni.
 - Built on the **Heaps** engine + **HashLink** VM (the game's stack); bundled
   fonts (Roboto Condensed) and Lucide icons under their own licenses.

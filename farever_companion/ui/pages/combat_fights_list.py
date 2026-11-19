@@ -174,17 +174,28 @@ def _filter_verdict(row: dict, filter_kind: str) -> str:
       failure. `summarize` counts only fights that dealt damage, so a wipe with
       nothing on the board leaves no trace in the sidecar: `has_failure` can
       prove a fail, never its absence.
-    * the Test Dummy filter rules out nothing but a `dummy`-named log. Dummy
-      engagement has been missed before and the fight routed to the trash
-      session (see `_fight_matches_filter`), so only the name is certain.
+    * the Test Dummy filter is answered by the sidecar's `kinds`, not only by
+      the name. It used to rule out nothing but a `dummy`-NAMED log (a dummy
+      engagement could be missed and the fight filed under trash), which meant
+      the filter left every boss and trash log on screen - reported live as
+      "Test Dummy is showing all fights". Every archive is written per kind, so
+      a log that holds no dummy session can now be folded; a row with no
+      `kinds` (indexed before that key existed, or a legacy day-wide file) is
+      still `unknown` and keeps its row, so nothing is hidden on a guess.
     """
     if filter_kind == "all":
         return _VERDICT_HAS            # nothing is hidden, so nothing is empty
     kind = (row.get("kind") or "overall").lower()
+    if filter_kind == "dummy":
+        if kind == "dummy":
+            return _VERDICT_HAS
+        summary = row.get("summary")
+        kinds = summary.get("kinds") if isinstance(summary, dict) else None
+        if isinstance(kinds, list) and kinds:
+            return _VERDICT_HAS if "dummy" in kinds else _VERDICT_NONE
+        return _VERDICT_UNKNOWN
     if kind not in _NAME_SAFE_KINDS:
         return _VERDICT_UNKNOWN
-    if filter_kind == "dummy":
-        return _VERDICT_HAS if kind == "dummy" else _VERDICT_UNKNOWN
     if filter_kind == "failed":
         if kind != "boss":
             return _VERDICT_NONE       # only a boss fight can fail

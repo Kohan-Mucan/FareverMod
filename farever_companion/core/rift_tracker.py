@@ -83,13 +83,72 @@ def _hxd_hash(n: int, seed: int | None = None) -> int:
     n = _xor32(n, _shr32(n, 16))
     return n
 
+# The rift entrances the hourly LCG indexes.
+#
+# ALL THREE COUNT. Obral Summit's `POI_Rift_Entrance_2` (Z4_Almaz_LowMountain)
+# was held out of the predictor because the rift had not been seen opening
+# there. The report that the last two rifts were the new zone retired that
+# hold-out, so the list is three long again.
+#
+# THE ORDER IS DERIVED, not read out of the game - and the report fixes only
+# half of it:
+#
+#   * Two rifts "in a row" can only share a zone where two NEIGHBOURING hours
+#     land on the same LCG residue. The last three boundaries
+#     (2026-12-04 08:00/09:00/10:00 UTC) all give residue 1, so the report puts
+#     the Z4 gate at INDEX 1. Of the six possible orders exactly two satisfy
+#     that: (E1, E2, E3) and its mirror (E3, E2, E1) - the new gate sits in the
+#     middle either way, so the middle slot is evidence, not a guess.
+#   * The tie-break is history. Before the Z4 gate was released the two known
+#     gates predicted in the order `poi_locs` lists them, (E1 Tiocha, then E3
+#     Talitha), and were not reported wrong - which is why the Z4 row was held
+#     out and not the algorithm. Keeping E1 before E3 gives (E1, E2, E3), which
+#     is also the entrance-id numbering.
+#
+# So the only doubt left is the MIRROR IMAGE (Tiocha and Talitha swapped) -
+# never the middle slot.
+#
+# IF A RIFT LANDS ON A ZONE THIS ORDER PREDICTS WRONG, REORDER THIS ONE TUPLE
+# and nothing else, by what the miss says:
+#   * predicted Tiocha, saw Talitha (or the reverse): swap Entrance_1 and
+#     Entrance_3, leave Entrance_2 alone.
+#   * predicted the new zone and it opened elsewhere, or predicted another zone
+#     and it opened at the new one: the middle slot itself is wrong, so the
+#     ordering assumption needs revisiting rather than a swap.
+# Every prediction reads this tuple (Entity HUD, sidebar widget, the upcoming
+# list, and the Rift Predictor tool's `--next`/`--json`), the modulo follows its
+# length, and the live world-event slot still overrides the prediction once the
+# game announces where the rift is.
+_RIFT_GATE_IDS: tuple[str, ...] = (
+    "POI_Rift_Entrance_1",
+    "POI_Rift_Entrance_2",
+    "POI_Rift_Entrance_3",
+)
+
 _CACHED_RIFT_POIS = None
+_CACHED_RIFT_GATES = None
 
 def _get_rift_pois():
     global _CACHED_RIFT_POIS
     if _CACHED_RIFT_POIS is None:
         _CACHED_RIFT_POIS = [p for p in geo_pois.load_pois() if p.sub_kind == "rift"]
     return _CACHED_RIFT_POIS
+
+def _rift_gates():
+    """The gates the hourly LCG picks from, in `_RIFT_GATE_IDS` order.
+
+    A gate this build's data does not carry is skipped rather than narrowing
+    the modulo (a wrong count shifts every hour), and a gate the list has not
+    heard of yet (a future patch's fourth entrance) still counts - it is
+    appended by id so the index stays deterministic.
+    """
+    global _CACHED_RIFT_GATES
+    if _CACHED_RIFT_GATES is None:
+        by_id = {p.id: p for p in _get_rift_pois() if p.id}
+        ordered = [by_id.pop(gid) for gid in _RIFT_GATE_IDS if gid in by_id]
+        ordered.extend(by_id[gid] for gid in sorted(by_id))
+        _CACHED_RIFT_GATES = ordered
+    return _CACHED_RIFT_GATES
 
 def predict_rift_zone_id(timestamp: float) -> str | None:
     """Predicts hourly rift zone ID using the game's exact hxd.Rand LCG algorithm."""
@@ -104,11 +163,35 @@ def predict_rift_zone_id(timestamp: float) -> str | None:
     s2 = _i32(18000 * (seed2 & 65535) + _shr32(seed2, 16))
     combined = _i32((s1 << 16) + s2) & 0x3FFFFFFF
     
-    r_pois = _get_rift_pois()
-    if not r_pois:
+    gates = _rift_gates()
+    if not gates:
         return None
-    idx = combined % len(r_pois)
-    return r_pois[idx].zone or r_pois[idx].id
+    idx = combined % len(gates)
+    return gates[idx].zone or gates[idx].id
+
+
+def split_rift_zone(raw: str | None) -> tuple[str, str]:
+    """`(entrance_poi_id, zone_id)` from a world-event rift name.
+
+    The live slot names the entrance POI, not the zone: `POI_Rift_Entrance_3`
+    on its own, and `POI_Rift_Entrance_3@Z1_Enripit_Falls` on the builds that
+    append the zone. Feeding either to the zone lookup humanized it into
+    "POI Rift Entrance 3", so the HUD read "Rift · POI Rift Entrance 3
+    Starting In" while the rift page (which saw the chat zone) said "Talitha
+    Falls". Split the entrance id off and let the `@` zone resolve like any
+    other - the entrance id is only good for matching its own POI row.
+    """
+    s = (raw or "").strip()
+    if not s:
+        return "", ""
+    head, sep, tail = s.partition("@")
+    if sep:
+        if head.strip().upper().startswith("POI_"):
+            return head.strip(), tail.strip()
+        return "", s
+    if s.upper().startswith("POI_"):
+        return s, ""
+    return "", s
 
 
 class RiftTracker:
@@ -145,7 +228,9 @@ class RiftTracker:
             except Exception:
                 pass
 
-        if not ann_zone_id:
+        ann_poi_id, ann_zone_id = split_rift_zone(ann_zone_id)
+
+        if not ann_zone_id and not ann_poi_id:
             now_ts = time.time()
             struct_utc = time.gmtime(now_ts)
             curr_min = struct_utc.tm_min
@@ -163,7 +248,7 @@ class RiftTracker:
             res = names.zone_name(tid)
             if res:
                 return res
-            for prefix in ("Z1_", "Z2_", "Z3_"):
+            for prefix in ("Z1_", "Z2_", "Z3_", "Z4_"):
                 pre_tid = f"{prefix}{tid}"
                 res = names.zone_name(pre_tid)
                 if res:
@@ -177,8 +262,13 @@ class RiftTracker:
 
         if in_range and px is not None and py is not None and r_pois:
             matched_poi = min(r_pois, key=lambda p: p.dist2d(px, py))
-        elif ann_zone_id and r_pois:
-            target = ann_zone_id.lower()
+        elif (ann_poi_id or ann_zone_id) and r_pois:
+            if ann_poi_id:
+                for p in r_pois:
+                    if (p.id or "").lower() == ann_poi_id.lower():
+                        matched_poi = p
+                        break
+            target = (ann_zone_id or ann_poi_id).lower()
             for p in r_pois:
                 p_zone = (p.zone or "").lower()
                 p_id = (p.id or "").lower()

@@ -107,6 +107,26 @@ _ASSET_NAME = re.compile(
     re.I)
 
 
+_INSTANCE_ID = re.compile(r"^R[0-9]+_", re.I)
+_WORLD_ID = re.compile(r"^(World[/_]|POI_|Z[0-9])", re.I)
+
+
+def _is_instance_map(s: str | None) -> bool:
+    """An INSTANCE activity id, e.g. `R1_POI_Boss_Ratsar` (live 2026-09-20)."""
+    return bool(s and _INSTANCE_ID.match(s))
+
+
+def _is_world_map(s: str | None) -> bool:
+    """A WORLD map id, e.g. `World/W1_Siagarta` / `POI_Forest_Z1`.
+
+    Live 2026-12-04: the Top DPS badge read VETERAN on a NORMAL run. Nothing
+    checked WHICH config supplied the number: outside an instance the same slot
+    holds a different field and its word (1) read as a rung. Instance ids
+    carry an `R#_` prefix, so a world id is the mismatch worth refusing.
+    """
+    return bool(s and _WORLD_ID.match(s) and not _is_instance_map(s))
+
+
 def _looks_like_config_id(s: str | None) -> bool:
     """Is this String the CONFIG's own map/activity id, or a resource path?
 
@@ -159,6 +179,7 @@ _FOOD_NAME_HINTS = ("consumable", "feast", "cauldron", "food", "cook")
 # read that fails validation degrades to None, never a confident lie.
 ELEM_ID_FIELDS = ("kind", "elemId", "id", "name")        # ent.Element.kind (String)
 ELEM_STATE_FIELDS = ("currentVisualState", "visualState", "state")
+HARVEST_HP_FIELDS = ("hitPoints",)            # ent.interactible.Gatherable
 LOOT_ITEM_FIELDS = ("item", "itemPtr", "lootItem")        # LootDrop.item (st.Item*)
 LOOT_COUNT_FIELDS = ("count", "stack", "amount")          # LootDrop.count (i32)
 ITEM_KIND_FIELDS = ("kind", "id", "itemId")               # st.Item.kind (String)
@@ -219,6 +240,19 @@ class Entity:
         return math.hypot(self.x - x, self.y - y)
 
 
+def is_picked(el) -> bool:
+    """True if a gatherable has already been harvested.
+
+    `hitPoints` is the node's remaining harvest health: the prefab's full
+    value (60 for a small node, 200 for a large one) until it is picked,
+    then exactly 0. The live report (4 Dec 2026) is why this exists at all:
+    the game does NOT remove a collected gatherable from the scene - it
+    stays, with no state and no fx - so "still in the walk" says nothing.
+    Unknown (None) is never treated as collected.
+    """
+    return el.harvest_hp is not None and el.harvest_hp <= 0.0
+
+
 @dataclass
 class Element:
     addr: int
@@ -229,6 +263,7 @@ class Element:
     y: float
     z: float
     type_ptr: int = 0       # hl_type of the instance (0 = unknown/reflection off)
+    harvest_hp: float | None = None   # Gatherable.hitPoints (0 = picked)
 
     @property
     def kind(self) -> str:
@@ -254,6 +289,11 @@ class Element:
             if self.is_teleporter:
                 return "dungeon"
         return k
+
+    @property
+    def depleted(self) -> bool:
+        """This gatherable has been picked (see :func:`is_picked`)."""
+        return is_picked(self)
 
     @property
     def is_gatherable(self) -> bool:
@@ -375,7 +415,9 @@ class Scene:
         self._elems: list[Element] = []
         self._elems_key: int | None = None
         self._elems_at = 0.0
-        # Per-type resolved element-field offsets, cached by type_ptr        # (type pointers are stable for the process life — same reasoning as        # hl._field_off_cache). Maps field name -> offset | None.
+        # Per-type resolved element-field offsets, cached by type_ptr
+        # (type pointers are stable for the process life — same reasoning as
+        # hl._field_off_cache). Maps field name -> offset | None.
         self._elem_off_cache: dict[int, dict[str, int | None]] = {}
 
     def gamelayer(self, pbase: int | None) -> int | None:
@@ -396,7 +438,12 @@ class Scene:
         rule orb_fx_present learned the hard way on 2026-09-18: a drifted
         hardcoded slot read garbage that passed a plausibility gate and lied).
         """
-        key = type_ptr if is_ptr(type_ptr) else 0
+        # Keyed by (type, field set): one type needs BOTH the id and the
+        # visual-state slot, and single-slot keys made the two evict each
+        # other every walk - 171 reflection misses per walk in the
+        # 2026-12-04 measurement, i.e. the flood this cache exists to
+        # prevent.
+        key = ((type_ptr if is_ptr(type_ptr) else 0), names)
         sig = (names, fallback is not None)
         cached = self._elem_off_cache.get(key)
         if cached is not None and cached.get("_sig") == sig:
@@ -675,6 +722,25 @@ class Scene:
         fallback.  A raw I32 fallback outside reflection is NOT used — an
         unset slot reads as 0 and would fake "Normal" (see test_null_box)."""
         if not cfg:
+            return None
+
+        # Refuse a WORLD config's number: the difficulty slot only exists in an
+        # instance config, so outside one the same offset is another field and
+        # any 0/1/2 it holds is not a rung (live 2026-12-04: NORMAL run read
+        # VETERAN). When the config's map id cannot be read the old behaviour
+        # stays, so this gate cannot blank a working instance read.
+        mapped = None
+        for off in self._config_field_offsets(ctip, self.CONFIG_MAPID_FIELDS):
+            try:
+                sp = self.hl.ptr(cfg + off)
+                if is_ptr(sp) and self.hl.class_of(sp) == "String":
+                    cand = self.hl.hl_string(sp)
+                    if _looks_like_config_id(cand):
+                        mapped = cand
+                        break
+            except Exception:
+                pass
+        if mapped is not None and _is_world_map(mapped):
             return None
 
         reflected = self._config_field_offsets(ctip, self.CONFIG_DIFF_FIELDS)
@@ -1374,6 +1440,18 @@ class Scene:
                 x=x, y=y, z=z,
                 type_ptr=type_ptr,
             ))
+        picks = []
+        for el in out:
+            if el.cls == "ent.interactible.Gatherable" and is_ptr(el.type_ptr):
+                offs = self._elem_field_offsets(el.type_ptr,
+                                                 HARVEST_HP_FIELDS, None)
+                if offs.get("reflected"):
+                    picks.append((el, el.addr + offs["reflected"]))
+        if picks:
+            # ONE batched read for the handful of gatherables in the walk
+            reads = self.proc.read_many([a for _e, a in picks], 8)
+            for (el, _a), raw in zip(picks, reads):
+                el.harvest_hp = attributes.decode_health(raw)
         return out
 
     def _scan_string(self, blk: bytes, obj: int,
@@ -1386,9 +1464,11 @@ class Scene:
         try:
             if ref is None or ref == const:
                 v = struct.unpack_from("<Q", blk, const)[0]
-                if is_ptr(v):
-                    s = self.hl.hl_string(v)
-                    return s if (s and self._is_string_obj(v)) else None
+                # hl.is_string_obj caches its verdict by pointer, so a settled
+                # slot costs no read at all - only the first sighting of each
+                # String object pays the type check.
+                if is_ptr(v) and self.hl.is_string_obj(v):
+                    return self.hl.hl_string(v) or None
                 return None
             sp = self.hl.ptr(obj + ref)
             if is_ptr(sp) and self.hl.class_of(sp) == "String":
@@ -1396,19 +1476,6 @@ class Scene:
         except ProcError:
             return None
         return None
-
-    def _is_string_obj(self, strobj: int) -> bool:
-        """Cheap classifier for a candidate String object. The batched-block
-        fast path trusts the heap's own +0 type pointer instead of paying a
-        full class_of; class_of (used on the slow path) is stricter and
-        remains the tie-breaker."""
-        try:
-            tp = self.hl.ptr(strobj)
-        except ProcError:
-            return False
-        if not is_ptr(tp):
-            return False
-        return self.hl.type_is_a(tp, "String") or self.hl.class_of(strobj) == "String"
 
     _RARITY_NAMES = ("Common", "Uncommon", "Rare", "Epic", "Legendary")
 

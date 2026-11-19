@@ -23,7 +23,7 @@ from __future__ import annotations
 import struct
 
 from .hl import Hl, is_ptr, utf16z as _utf16z
-from ..constants import TO_NAME, TO_SUPER, TO_GLOBALVAL
+from ..constants import TO_NAME, TO_SUPER, TO_GLOBALVAL, OFF_GAMELAYER
 from .proc import Proc, ProcError
 
 # Anchor class names.
@@ -271,7 +271,38 @@ class GameAppLocator:
         if self.off_hero is None:
             return None
         hero = self._u64(singleton + self.off_hero)
-        return hero if is_ptr(hero) else None
+        if self._hero_live(hero):
+            return hero
+        # Self-heal: the cached hero offset latched while at the menu /
+        # loading (preview hero, transient field) or the layout drifted
+        # under us. Clear it so _resolve_fields re-scans, then re-read
+        # once. A blind run recovers the next tick after loading in
+        # instead of staying blind for the session.
+        self.off_hero = None
+        self._resolve_fields(singleton)
+        if self.off_hero is None:
+            return None
+        hero = self._u64(singleton + self.off_hero)
+        return hero if self._hero_live(hero) else None
+
+    def _hero_live(self, hero) -> bool:
+        """A resolved hero counts only if it really is an in-world ent.Hero:
+        right class AND attached to a live GameLayer. The menu preview hero
+        passes the class check but has no GameLayer, which is exactly the
+        stale latch this heals."""
+        if not is_ptr(hero):
+            return False
+        try:
+            c = self.hl.class_of(hero) or ""
+        except ProcError:
+            return False
+        if not (c == CLS_HERO or c.startswith("ent.hero.")
+                or "Hero" in c):
+            return False
+        try:
+            return self.hl.ptr(hero + OFF_GAMELAYER) is not None
+        except ProcError:
+            return False
 
     def me(self) -> int | None:
         if self._addr is None or self.off_me is None:

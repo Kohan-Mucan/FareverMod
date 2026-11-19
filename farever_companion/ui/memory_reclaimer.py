@@ -100,11 +100,36 @@ class MemoryReclaimerMixin:
         owned = {id(o) for o in page.findChildren(QtCore.QObject)}
         owned.add(id(page))
         for name, val in list(vars(self).items()):
-            if id(val) in owned:
+            if id(val) in owned or self._container_owned(val, owned):
                 try:
                     delattr(self, name)
                 except AttributeError:
                     pass
+
+    @classmethod
+    def _container_owned(cls, val, owned: set) -> bool:
+        """True when a CONTAINER attribute holds this page's widgets (and no
+        other page's) — a dict of chips, a list of rows.
+
+        Those keep dead C++ objects just like a bare attribute does, and
+        `hasattr` still finds them: a chip dict left behind after the Gear
+        page was evicted crashed mouse BACK with `Internal C++ object
+        (FilterChip) already deleted`. Non-widget leaves (counts, ids, the
+        recipe rows' data dicts) are ignored, so a mixed container still
+        counts as owned when every Qt object in it belongs to the page.
+        """
+        if not isinstance(val, (dict, list, tuple, set, frozenset)):
+            return False
+        items = val.values() if isinstance(val, dict) else val
+        hits = 0
+        for item in items:
+            if isinstance(item, QtCore.QObject):
+                if id(item) not in owned:
+                    return False        # another page's (or the panel's)
+                hits += 1
+            elif cls._container_owned(item, owned):
+                hits += 1
+        return hits > 0
 
     def _evict_page(self, key: str) -> None:
         """Shed one built page's widget tree (swapped for a fresh placeholder)."""
@@ -274,6 +299,10 @@ class MemoryReclaimerMixin:
 
     def _on_page_evicted(self, key: str) -> None:
         """Per-page cleanup when a page's widget tree is shed."""
+        if key == "gear":
+            # the gear page's category back-stack belongs to the tree that
+            # was just shed; a hop into a rebuilt page would be meaningless
+            self._items_category_history = []
         if key == "settings":
             _reset_page_state(self)
             self._dummy_range = None

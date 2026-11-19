@@ -1,4 +1,11 @@
 @echo off
+REM Delayed expansion is REQUIRED by the colour block below: !ESC! is only
+REM substituted in phase 2, so without it every %C_*% here would carry the
+REM literal text "!ESC![92m" into the log and the console. It also keeps this
+REM wrapper's variables (ESC, C_*, BUILD_LOG, HOOKS_BUILD, _LOGSIZE...) out of
+REM the caller's environment, which matters when it is launched from another
+REM script that reuses those names.
+setlocal EnableDelayedExpansion
 REM --- Colour: red = failed, green = built/updated, orange = unchanged ------
 REM A build log is read in one pass, and its three answers are different in
 REM kind: a red line is a step that did NOT do its job, a green line is one that

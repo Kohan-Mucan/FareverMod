@@ -7,6 +7,50 @@ from .. import components as C
 from ..overlay_manager import dev_scanner_available
 
 class OverlaysPageMixin:
+    #: Shown inside the DPS HUD / Test Dummy HUD cards when that window is on
+    #: while DPS capture is off: the short state, then a "settings" link. It
+    #: sits on the card's Borderless/Transparent row, not on a row of its own.
+    _CAPTURE_OFF_NOTE = "DPS capture is off —"
+
+    def _open_dps_settings(self) -> None:
+        """Jump to the page that turns capture back on (Settings → DPS)."""
+        nav = getattr(self, "_select_nav", None)
+        if callable(nav):
+            nav("settings:DPS")
+
+    def _overlay_window_open(self, key: str) -> bool:
+        """Same truth the cards' switch is painted from: manager, then intent."""
+        try:
+            if self.overlay_mgr.overlays.get(key) is not None:
+                return True
+        except Exception:
+            pass
+        return bool(getattr(self.s, f"open_overlay_{key}", False))
+
+    def _capture_is_off(self) -> bool:
+        mode = str(getattr(self.s, "dps_mode", "proxy") or "proxy").lower()
+        return mode == "off"
+
+    def _refresh_overlay_capture_notes(self) -> None:
+        """Show the capture-off hint under a combat window only while BOTH
+        conditions hold: the window is on and no engine is recording. A window
+        that is off has nothing to warn about, and a session with capture on
+        shows nothing at all."""
+        off = self._capture_is_off()
+        for key, note in (getattr(self, "_overlay_capture_notes", None) or {}).items():
+            try:
+                note.setVisible(bool(off and self._overlay_window_open(key)))
+            except Exception:
+                pass   # page evicted/teardown: nothing to paint
+
+    def _on_overlay_open_toggled(self, key: str, on: bool) -> None:
+        req = getattr(self, "_request_overlay", None)
+        if callable(req):
+            req(key, on)
+        else:
+            self.overlay_mgr.request(key, on)
+        self._refresh_overlay_capture_notes()
+
     def _page_overlays(self):
         page, v = self._page_container()
 
@@ -32,7 +76,7 @@ class OverlaysPageMixin:
              "and both stop on the kill. The kill log is on the PB History "
              "page.",
              self.s.speedrun_bare, getattr(self.s, "speedrun_transparent", False), True, True),
-            ("dps", "activity", "Top DPS Meter",
+            ("dps", "activity", "DPS HUD",
              "Real-time ranked damage meters and group DPS — dungeons and "
              "rifts, or everywhere with Instances Only off.",
              getattr(self.s, "dps_bare", False), getattr(self.s, "dps_transparent", False), True, True),
@@ -52,6 +96,11 @@ class OverlaysPageMixin:
               if dev_scanner_available() else []),
         ]
 
+        # Soft capture-off notes under the two combat windows (see
+        # _refresh_overlay_capture_notes): a HUD can be switched on while DPS
+        # capture is off, and it would then sit on screen showing nothing.
+        self._overlay_capture_notes = {}
+
         for i, spec in enumerate(specs):
             key, icon, t, d, bare, trans, has_bare, has_trans = spec
             card = C.OverlayCard(icon, t, d,
@@ -62,7 +111,8 @@ class OverlaysPageMixin:
                 card.set_checked_silent(self.s.show_compass)
                 self.compass_toggle = card
             else:
-                card.toggled.connect(lambda on, k=key: self._request_overlay(k, on))
+                card.toggled.connect(
+                    lambda on, k=key: self._on_overlay_open_toggled(k, on))
                 if has_bare:
                     card.bareToggled.connect(lambda on, k=key: self._set_bare(k, on))
                 if has_trans:
@@ -71,8 +121,40 @@ class OverlaysPageMixin:
                 card.set_checked_silent(init_checked)
             
             self._register_card(key, card)
+            if key in ("dps", "dummy"):
+                # The hint lives INSIDE the card, under its own description:
+                # it is about that window, so it belongs to that card and not
+                # to the page. One short sentence + a link to the page that
+                # turns capture back on.
+                cap_row = QtWidgets.QWidget()
+                cl = QtWidgets.QHBoxLayout(cap_row)
+                cl.setContentsMargins(0, 0, 0, 0)
+                cl.setSpacing(4)
+                note = QtWidgets.QLabel(self._CAPTURE_OFF_NOTE)
+                note.setWordWrap(False)
+                # Amber and small: information, not an error. Red is reserved
+                # for things the reader has to fix right now.
+                note.setStyleSheet(
+                    f"font-size: 11px; font-weight: 600; color: #FBBF24;")
+                link = QtWidgets.QPushButton("settings")
+                link.setCursor(QtCore.Qt.PointingHandCursor)
+                link.setStyleSheet(
+                    f"QPushButton {{ background: transparent; border: none; "
+                    f"color: {theme.ACCENT}; font-weight: 700; font-size: 11px; "
+                    f"padding: 0; }} "
+                    f"QPushButton:hover {{ text-decoration: underline; }}")
+                link.clicked.connect(self._open_dps_settings)
+                cl.addWidget(note, 0, QtCore.Qt.AlignVCenter)
+                cl.addWidget(link, 0, QtCore.Qt.AlignVCenter)
+                cap_row.setVisible(False)
+                # Same line as Borderless / Transparent; fall back to the card's
+                # own layout if a future card has no chrome pills.
+                if not card.add_option_widget(cap_row):
+                    card.layout().addWidget(cap_row)
+                self._overlay_capture_notes[key] = cap_row
             cards.addWidget(card, i // 3, i % 3)
 
+        self._refresh_overlay_capture_notes()
         v.addLayout(cards)
         v.addSpacing(14)
 

@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 from ..data import names
+from ..constants import OFF_SCENE_UNIT_ID
 from .damage_events import clean_wire_name
 from .dps_dummy import DpsTrackerDummy
 from .dps_tracker_tick import DpsTrackerTick
@@ -191,6 +192,12 @@ class DpsTracker(DpsTrackerDummy, DpsTrackerTick):
         self._hero_pointers: dict[int, tuple[str, bool]] = {}
         self._foe_names: dict[int, str] = {}
         self._foe_raw_ids: dict[int, str] = {}   # addr -> raw unit id (kill-uid matching)
+        # {server numeric id: scene addr}, learned as units are scanned, kept so
+        # a kill line that names its dead unit by number can still be matched to
+        # the active boss after the corpse left the scene
+        # (`_events_confirm_boss_kill`); cleared with the rest of the per-fight
+        # routing state in `reset()`.
+        self._drain_server_ids: dict[int, int] = {}
         self._src_cursor: int = 0
         self._boss_kill_pending: float = 0.0        # wall clock of a "killed" flag
         self._boss_last_seen: float = 0.0
@@ -303,7 +310,7 @@ class DpsTracker(DpsTrackerDummy, DpsTrackerTick):
         # auto-show rule and the auto-end can never disagree about which dummies
         # count. The default matches the setting's default, so a tracker that
         # has never seen a settings push still behaves.
-        self.dummy_range: float = 5.0
+        self.dummy_range: float = 10.0
         # How close the player must get to the boss before the accumulated
         # trash run is closed out, in metres (0 = never). Mirrors
         # `dps_boss_clear_range` and is pushed by the same 1 Hz drain. The
@@ -583,6 +590,7 @@ class DpsTracker(DpsTrackerDummy, DpsTrackerTick):
         self._hero_pointers.clear()
         self._foe_names.clear()
         self._foe_raw_ids.clear()
+        self._drain_server_ids.clear()
         self.dummy_near = None
         self.dummy_cluster = []
         self._dummy_diag_addrs = set()
@@ -633,10 +641,14 @@ class DpsTracker(DpsTrackerDummy, DpsTrackerTick):
         engage), on capture-mode switch and on attach: snapshots recorded
         under the old fight/source are stale for the next one.
         """
+        # Only a boundary that actually HAD snapshots changed anything: the
+        # open-world pack edge and every dummy test start call this too, and
+        # logging those unconditionally printed a line per pack.
+        had = bool(self._foe_max_hp)
         self._foe_max_hp.clear()
-        if callable(self.log_line):
+        if had and callable(self.log_line):
             try:
-                self.log_line(f"Top DPS: foe max-HP reset ({reason})")
+                self.log_line(f"foe max-HP reset ({reason})")
             except Exception:
                 pass
 
@@ -1061,6 +1073,63 @@ class DpsTracker(DpsTrackerDummy, DpsTrackerTick):
         self._hero_pointers[src_addr] = (fallback_name, False)
         self._fallback_rows[src_addr] = fallback_name
         return fallback_name, False
+
+    def _server_id_addr_map(self, pa, heroes, foes) -> dict[int, int]:
+        """{server numeric id: scene addr} for this tick's scene objects.
+
+        Dec-2026 build: DamageInfo target/source are server numeric ids, not
+        scene addrs (live hunt 2026-12-04: foe id 23390435 filed at its scene
+        object +0x20, hero id 23390039 at the hero object +0x20). Every piece
+        of routing below is addr-keyed, so an untranslated id matches no foe,
+        no hero and pa — the event decodes, pulls, keeps, and then dies as
+        unresolved with the meter reading zero. One small-read pass per
+        non-empty drain batch; any failure (no proc in a test, a racing
+        despawn) returns {} and the batch behaves exactly as before.
+        """
+        try:
+            proc = getattr(self.model, "proc", None)
+            if proc is None or pa is None:
+                return {}
+            addrs = {pa}
+            for scope in (heroes, foes):
+                try:
+                    if scope:
+                        addrs.update(scope.keys())
+                except Exception:
+                    pass
+            out: dict[int, int] = {}
+            for a in addrs:
+                if not isinstance(a, int) or a <= 0:
+                    continue
+                raw = proc.try_read(a + OFF_SCENE_UNIT_ID, 8)
+                if not raw or len(raw) < 8:
+                    continue
+                v = int.from_bytes(bytes(raw[:8]), "little")
+                if 0 < v < 0x100000000:
+                    out.setdefault(v, a)
+            return out
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _resolve_server_ids(ev, id_map: dict[int, int]) -> None:
+        """Rewrite id-shaped addrs on one event to scene addrs, in place.
+
+        Only values that LOOK like server ids (a 32-bit positive int that is
+        actually a key in this batch's map) are touched: real scene addrs are
+        64-bit and can never collide with a key, so addr-carrying events —
+        and every existing test pushing raw addrs — pass through unchanged.
+        """
+        if not id_map:
+            return
+        try:
+            for field in ("target_addr", "source_addr"):
+                v = getattr(ev, field, 0)
+                if isinstance(v, int) and 0 < v < 0x100000000 \
+                        and v in id_map:
+                    setattr(ev, field, id_map[v])
+        except Exception:
+            pass
 
     def _attribute_caster(self, ev, src: int, pa: int,
                           heroes: dict[int, tuple[str, bool, tuple[float, float, float], str]]):
@@ -1515,6 +1584,13 @@ class DpsTracker(DpsTrackerDummy, DpsTrackerTick):
         if src is None:
             return "Top DPS: capture unknown (no event source attached)."
         parts = [f"mode={getattr(src, 'mode', '?')}"]
+        try:
+            fb = src.fallback_reason
+        except Exception:
+            fb = ""
+        if fb:
+            parts.append(f"DLL outdated ({fb}) — using the memory "
+                         "scanner (Option 3)")
         for label, get in (("status", getattr(src, "status", None)),
                            ("source", getattr(src, "live_source_name", None))):
             if not callable(get):

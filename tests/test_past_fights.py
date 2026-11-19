@@ -1051,30 +1051,58 @@ def test_the_fold_reveals_on_click_and_outlives_the_rebuilds(
 
 def test_the_fold_never_hides_a_row_the_name_cannot_answer(
         tmp_path, monkeypatch):
-    """Only a row the filter's own question RULES OUT is folded.
+    """A row is folded only when the filter's question can be ANSWERED.
 
-    `unknown` exists because some names cannot answer - a boss log can hold a
-    wipe with nothing on the board - so those rows stay visible, and `all`
-    filters nothing at all, so it folds nothing either.
+    `all` filters nothing, so it folds nothing. The dummy filter CAN answer now
+    - the sidecar's `kinds` names every session kind a log holds (every archive
+    is written per kind) - so a boss and a trash log fold under it; that is the
+    report this fixes, "Test Dummy is showing all fights". A row indexed before
+    `kinds` existed still cannot be answered and keeps its row rather than being
+    hidden on a guess. Failed stays the mixed case: the trash log cannot BE a
+    failure, so it folds, while the boss log stays put for the verdict that
+    cannot answer.
     """
     host = _fights_host(tmp_path, monkeypatch)
     day = tmp_path / "2026-10"
     _write_log(day, "King Ratsar.json.gz", [_fight("boss")])
     _write_log(day, "trash.json.gz",
                [_fight("trash")])
+    dummy = _write_log(day, "dummy.json.gz",
+                       [_fight("dummy", name="Test dummy",
+                              target="Training Dummy")])
 
-    for filt in ("all", "dummy"):
-        host._cp_fights_filter = filt
-        host._render_past_fights(force=True)
-        assert _fold_rows(host) == [], filt
-        assert len(_visible_log_rows(host)) == 2, filt
+    host._cp_fights_filter = "all"
+    host._render_past_fights(force=True)
+    assert _fold_rows(host) == []
+    assert len(_visible_log_rows(host)) == 3
 
-    # Failed is the mixed case: the trash log cannot BE a failure, so it folds,
-    # while the boss log stays put for the verdict that cannot answer.
+    # Only the dummy log survives the dummy filter; the boss and trash logs are
+    # ruled out by the sidecar's `kinds`, which is the report this fixes.
+    host._cp_fights_filter = "dummy"
+    host._render_past_fights(force=True)
+    assert _drawn_paths(host) == {dummy}
+    assert len(_visible_log_rows(host)) == 1
+    assert [f.text() for f in _fold_rows(host)] == \
+        ["2 logs with no Test Dummy  ·  show"]
+
+    # ...but an index row written before `kinds` existed has no answer, so
+    # every log keeps its row instead of being hidden on a guess.
+    from farever_companion.core import dps_archive
+    idx = dps_archive.index_path(tmp_path)
+    data = json.loads(idx.read_text(encoding="utf-8"))
+    for r in data["files"]:
+        (r.get("summary") or {}).pop("kinds", None)
+    idx.write_text(json.dumps(data), encoding="utf-8")
+    host._render_past_fights(force=True)
+    assert len(_visible_log_rows(host)) == 3
+    assert _fold_rows(host) == []
+
+    # Failed: the trash and dummy logs cannot BE a failure, so they fold, while
+    # the boss log stays put for the verdict that cannot answer.
     host._cp_fights_filter = "failed"
     host._render_past_fights(force=True)
     assert len(_visible_log_rows(host)) == 1
-    assert _fold_rows(host)[0].text() == "1 log with no Failed  ·  show"
+    assert _fold_rows(host)[0].text() == "2 logs with no Failed  ·  show"
 
 
 def test_a_day_whose_logs_all_fold_keeps_its_header(tmp_path, monkeypatch):

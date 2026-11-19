@@ -1,4 +1,5 @@
 from __future__ import annotations
+import re
 from functools import lru_cache
 from .raw_data import DATA
 
@@ -79,15 +80,18 @@ def unit_to_dungeon_map() -> dict[str, dict]:
     return mapping
 
 def zone_tag_from_zone_id(zone_id: str) -> str | None:
-    """'Z1_Enripit_Falls' -> 'Z1' (Crimson -> Z3), or None."""
+    """'Z1_Enripit_Falls' -> 'Z1' (Crimson -> Z3), or None.
+
+    Every open-world zone counts, not just Z1/Z2/Z3: the Obral Summit update
+    added Z4, and a fixed prefix table made its dungeons, NPCs and chests
+    report 'Other' instead of the region they stand in.
+    """
     if not zone_id:
         return None
     if "Crimson" in zone_id:
         return "Z3"
-    for prefix in ("Z1_", "Z2_", "Z3_"):
-        if zone_id.startswith(prefix):
-            return prefix[:2]
-    return None
+    m = re.match(r"(?i)z(\d+)(?:_|$)", zone_id)
+    return f"Z{m.group(1)}" if m else None
 
 
 def zone_tag(d: dict) -> str | None:
@@ -142,6 +146,41 @@ def get_dungeon_info(activity_id_or_name: str | None) -> dict | None:
             if d_name == v or d_ig == v or d_name == v_clean or d_ig == v_clean:
                 return d
             
+    return None
+
+
+def display_name(d: dict) -> str:
+    """A dungeon's display name: `ingame_name` whenever the sheet spells
+    one out ('Crimson Sacristy'), else its `name`. The two Nightling rifts
+    are the only rows whose `ingame_name` is the raw key ('maat' /
+    'shaarlize') while `name` carries the real title, so a single-token
+    value falls back to it rather than printing the key."""
+    ig = str(d.get("ingame_name") or "").strip()
+    nm = str(d.get("name") or "").strip()
+    if ig and (" " in ig or not nm):
+        return ig
+    return nm or ig
+
+
+def name_for_poi(name: str | None, activity: str | None) -> str | None:
+    """The dungeon an entrance POI marks, under its readable title.
+
+    An entrance row carries a technical `target_activity`
+    (`Z4_POI_Dungeon_RailsCrystal`) and a sheet-ish name ('Z4 POI
+    Dungeon RailsCrystal'); neither is what the game calls the instance
+    ('Crystalline Galleries'). `get_dungeon_info` resolves either key to
+    the dungeon row, and `display_name` prints it the way the Codex and
+    the Dungeons tab do. None when no row matches (a rift gate: both
+    gates share `POI_Rift_01`, so the row cannot say which is which).
+    """
+    for key in (activity, name):
+        if not key:
+            continue
+        row = get_dungeon_info(key)
+        if row:
+            title = display_name(row)
+            if title:
+                return title
     return None
 
 

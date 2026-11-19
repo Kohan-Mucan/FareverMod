@@ -481,10 +481,27 @@ def _categorize_companion(uid: str) -> str:
     return "pets"
 
 
+# Canonical gatherable type keys, in the order Settings > Layers lists
+# them (flowers, then ores): the picker's `_GATHER_GROUPS` flattens to
+# this list and `_on_gather_type_toggle` rewrites the saved list into it.
+# A node whose base name is in neither this list nor
+# `geo.gatherables._GATHER_TYPE_KEYS` can never be shown on any surface.
+# The Z4 (Obral Summit) update shipped Iron, Chrome and Frostite ore plus
+# Everweiss, Arnica, Tulipear, Peppermint and Birdock exactly that way -
+# present in the node table, invisible in the app.
 ALL_GATHER_TYPES: list[str] = [
     "lavendula", "madrigold", "zealotus", "ancientthyme",
-    "copperore", "tinore", "tungstene",
+    "everweiss", "arnica", "tulipear", "peppermint", "birdock",
+    "copperore", "tinore", "tungstene", "ironore", "chrome", "frostite",
 ]
+
+# Node size tiers, in the order the Layers picker's size rows list them.
+# The tier is in the node's own name (`CopperOre_Small_Generic`,
+# `TinOre_Large_1`, the older `Iron_Big`); a bare name is the plain node,
+# offered as Medium. `settings.show_gatherable_sizes` is a dict of one ON list
+# per picker group ({"flowers": [...], "ore": [...]}), because each type row
+# has its own size row under it.
+ALL_GATHER_SIZES: list[str] = ["small", "medium", "large"]
 
 # Dynamic attribute mapping: maps legacy boolean attribute names to their compact list container and key
 _PROP_MAP: dict[str, tuple[str, str]] = {

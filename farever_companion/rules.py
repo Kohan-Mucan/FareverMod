@@ -173,6 +173,7 @@ RATING_ATTR_LABELS = {
 GEAR_TYPES = frozenset({
     "GreatAxe", "Daggers", "Halos", "Staff", "DualAxes", "Scepter", "Axe",
     "Crescent", "Spear", "Shield", "Fists", "DualMaces", "Thrown", "Sword",
+    "Katana",
     "Book", "Bow", "Mace", "GreatMace", "DualSwords", "GreatSword",
     "Cloth", "Leather", "Back", "Feet", "Head", "Legs", "Chest", "Hands",
     "Waist", "Shoulders",
@@ -272,6 +273,33 @@ def shop_item_ids_from_payload(data: dict,
                         for r in rows):
             out.add(iid)
     return frozenset(out)
+
+
+#: Unit-id tag for an instance-only spawn: 'Swarowl_Z4D_Sniper' -> a dungeon.
+DUNGEON_UNIT_TAG_RE = re.compile(r"_Z\d+D_", re.I)
+
+
+def is_dungeon_only_unit(unit_id: str | None, in_dungeon: bool,
+                         coords=None) -> bool:
+    """True when a unit exists ONLY inside an instance.
+
+    Membership in a dungeon's mob list is NOT enough, and treating it as
+    enough is what put the dungeon gate marker on every open-world spawn of
+    the Z4 units the instances reuse: `Bear_Z4W` (15 world spawns) and
+    `Swarowl_Bat_Z4W` (13) are listed as dungeon mobs, so they were flagged
+    `is_dungeon` and the codex drew their world spawns as dungeon entrances
+    while the zone list showed them as ordinary mobs.
+
+    The id's own `_Z<n>D_` tag is authoritative - that is the game saying
+    "this unit is a dungeon spawn". An untagged or world-tagged unit counts
+    only when it has no open-world spawn at all (dungeon bosses, instance-only
+    elites), which is the case the entrance lookup exists for.
+    """
+    if not unit_id:
+        return False
+    if DUNGEON_UNIT_TAG_RE.search(str(unit_id)):
+        return True
+    return bool(in_dungeon) and not coords
 
 
 def heroic_boss_items(loot_rows) -> dict[str, tuple[str, ...]]:

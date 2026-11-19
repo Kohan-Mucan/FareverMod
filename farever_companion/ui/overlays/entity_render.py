@@ -21,7 +21,18 @@ from .minimap_render import done_marker
 def _static_waypoint_marker(kind: str) -> str:
     """Map-marker asset name for a tracked static-POI kind (the Entity HUD
     waypoint row icon, matching the minimap's marker art). Soulstones use the
-    bundled `soulstone` gem marker; unknown kinds fall back to 'map-pin'."""
+    bundled `soulstone` gem marker; a plain tracked position (an NPC or a
+    codex-card mob) uses the `npc` marker.
+
+    It used to fall back to 'map-pin'. That pin DOES draw as a HUD tile —
+    `tile_marker('map-pin')` reads the loose map_icons file, so the row was
+    never blank (a tracked bear's WAYPOINT row, 2026-12-03) — what has no art
+    is the MINIMAP's map-pin: no minimap-atlas sprite and an empty
+    `ui_icon('map-pin')`, so the map drew the bare dot. The row now asks for
+    `npc` so the HUD and the map show the same waypoint art, and a tracked
+    NPC reads as an NPC rather than a generic pin. Only `pos` reaches here:
+    the static list carries pos / dungeon / rift / obelisk / soulstone, and
+    the four named kinds return above."""
     if kind in ("dungeon", "rift"):
         return "rift" if kind == "rift" else "dungeon"
     if kind == "obelisk":
@@ -30,7 +41,24 @@ def _static_waypoint_marker(kind: str) -> str:
         return "respawnpoint"
     if kind == "soulstone":
         return "soulstone"
-    return "map-pin"
+    if kind == "pos":
+        return "npc"
+    return "npc"
+
+
+def _waypoint_mob_uid(kind: str, p_data) -> str | None:
+    """The unit id a tracked 'pos' waypoint names, or None.
+
+    A codex card's Track pins a LIVE unit: its key ('x,y,z|name|unit_id') keeps
+    the unit id as the trailing field, which `entity_gather` copies into the
+    row's sid. That mob's own sprite is the row's tile (an enemy row's icon).
+    A plain position (an NPC or a chest poi id) has no Units sprite and keeps
+    the neutral marker.
+    """
+    if kind != "pos" or len(p_data) <= 5:
+        return None
+    uid = p_data[5]
+    return uid if uid and icons.has_icon("Units", uid) else None
 
 
 class EntityRenderMixin:
@@ -317,6 +345,11 @@ class EntityRenderMixin:
             # Group them for rendering (similar to enemies)
             groups = defaultdict(list)
             for g_data, d in self._gatherables:
+                # Size is filtered before grouping: a row is named by its
+                # nearest variant, so a node the size row hides must not be
+                # the one that keeps the group on screen.
+                if not geo_gatherables.is_size_enabled(self.s, g_data[4]):
+                    continue
                 base = geo_gatherables.get_display_name(g_data[4])
                 groups[base].append((g_data, d))
 
@@ -333,7 +366,7 @@ class EntityRenderMixin:
                 tracked = self._is_tracked("gather", name)
 
                 name_l = label.lower()
-                is_ore = "ore" in name_l or "tungstene" in name_l or "tin" in name_l or "copper" in name_l
+                is_ore = geo_gatherables.is_ore(label)
                 # Per-type ore color (used to tint the fallback ore sprite).
                 # Ores keep a grey icon ring + grey text so the icon reads clearly.
                 ore_color = None
@@ -633,6 +666,18 @@ class EntityRenderMixin:
                 ui_icon = ""
                 marker_name = _static_waypoint_marker(kind)
 
+                # A codex card's Track pins a LIVE unit: the row draws the
+                # mob's own sprite (an enemy row's tile) instead of the
+                # generic waypoint marker.
+                mob_uid = _waypoint_mob_uid(kind, p_data)
+                has_mob = bool(mob_uid)
+                flow_col = theme.DANGER
+                if has_mob:
+                    marker_name = ""
+                    flow_col = (theme.GOLD if udata.is_boss(mob_uid)
+                                else theme.SILVER if udata.is_elite(mob_uid)
+                                else theme.DANGER)
+
                 sub = ""
                 sub_color = None
 
@@ -671,10 +716,14 @@ class EntityRenderMixin:
                         key=key,
                         size_override=isz + 2 if kind in ("dungeon", "rift") else None))
                 else:
-                    acc = self.s.hud_accent if sel else (soul_col if kind == "soulstone" else None)
+                    acc = self.s.hud_accent if sel else (
+                        flow_col if has_mob
+                        else soul_col if kind == "soulstone" else None)
                     color = self.s.hud_accent if sel else theme.TEXT
                     specs.append(RowSpec(
-                        None, None, acc, label or kind.capitalize(), color,
+                        "Units" if has_mob else None,
+                        mob_uid if has_mob else None,
+                        acc, label or kind.capitalize(), color,
                         sub=sub, sub_color=sub_color, value=f"{d:>6.0f}m",
                         bold=False, highlight=sel, outlined=True,
                         cb=(lambda k=key: self._select(*k)),

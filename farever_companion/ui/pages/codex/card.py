@@ -300,13 +300,18 @@ class CodexUnitCard(QtWidgets.QFrame):
         else:
             self._hide_badge("_dungeon_ico")
 
-        # Chest badge
+        # Chest badge. A chest that rolls the droppers' own loot table (the
+        # Meropsian Featherbeak's WorldChest 66 uses `Swarowl`) is a real
+        # second source, so such a card wears BOTH markers: the sword in the
+        # usual top slot, the chest stacked under it.
         is_chest_item = "chest" in item_sources
-        if is_chest_item and "dungeon" not in item_sources and not is_achievement_item and not is_shop_item:
+        is_dual_source = is_chest_item and "mob" in item_sources
+        if is_chest_item and "dungeon" not in item_sources \
+                and not is_achievement_item and not is_shop_item:
             b = self._badge("_chest_ico", 21)
             b.set_marker("chest", theme.GOLD if active else theme.DIM, outlined=True)
             b.setStyleSheet("background: black; border-radius: 4px;")
-            b.move(x_off, icon_top + 4)
+            b.move(x_off, icon_top + (50 if is_dual_source else 4))
             b.setVisible(True)
         else:
             self._hide_badge("_chest_ico")
@@ -338,7 +343,7 @@ class CodexUnitCard(QtWidgets.QFrame):
         # Mob Drop badge
         is_mob_item = "mob" in item_sources and not is_soulstone_item
         if is_mob_item and not is_achievement_item and not is_shop_item \
-                and "dungeon" not in item_sources and not is_chest_item and not is_vendor_item:
+                and "dungeon" not in item_sources and not is_vendor_item:
             b = self._badge("_mob_ico", 21)
             b.set_marker("sword", theme.BROWN if active else theme.DIM, outlined=True)
             b.setStyleSheet("background: black; border-radius: 4px;")
@@ -356,7 +361,7 @@ class CodexUnitCard(QtWidgets.QFrame):
             b = self._badge("_spark_ico", 21)
             b.set_marker("sparkdust", theme.GOLD if active else theme.DIM, outlined=True)
             b.setStyleSheet("background: transparent; border: 0;")
-            b.move(x_off, icon_top + 50)
+            b.move(x_off, icon_top + (96 if is_dual_source else 50))
             b.setVisible(True)
         else:
             self._hide_badge("_spark_ico")

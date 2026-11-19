@@ -9,7 +9,7 @@ from shiboken6 import isValid as _is_valid
 from ... import theme
 from ....core import game_state
 from ....core.updater import is_frozen
-from ....data import codex
+from ....data import codex, units as udata
 from .map import CodexZoneMapCanvas
 
 # Secret-orb pins on the codex preview map plot red; everywhere else
@@ -229,7 +229,21 @@ class CodexMapUiMixin:
         was actually clicked (enemies_data collapses them to one uid row).
         Copies the coord dicts so callers can never mutate the shared cache."""
         hint = item.get("dungeon_name") or item.get("type") or None
-        coords, d_title, is_rift = codex.resolve_locations(uid, hint)
+        # The zone tab the CARD sits in (baked by the compiler), not the open
+        # tab: a mob listed under several tabs (the Z2 world spawn
+        # `Elemental_Z2W_Lava` is also in the Z4 dungeon Ismud's Hot Springs)
+        # must plot only its own tab's recorded spawns, and a cross-region
+        # search result must keep its pins while another tab is open.
+        zone = item.get("zone")
+        if not (isinstance(zone, str) and zone.startswith("Z") and zone != "Z0"):
+            # Curated-only cards (Bosses / Collection / Others) carry no zone
+            # tab stamp; the open tab is the only context left for those.
+            zone = None
+            if hasattr(self, "_codex_current_region"):
+                rid = self._codex_current_region()[0] or ""
+                if rid.startswith("Z") and rid != "Z0":
+                    zone = rid
+        coords, d_title, is_rift = codex.resolve_locations(uid, hint, zone)
         return [dict(c) for c in coords], d_title, is_rift
 
     def _resolve_item_coords(self, item: dict, uid: str) -> list[dict]:
@@ -291,7 +305,9 @@ class CodexMapUiMixin:
                 all_pins.append({
                     "x": c.get("x", 0), "y": c.get("y", 0),
                     "color": m_col, "name": item.get("name") or card.uid,
-                    "is_dungeon": is_dung})
+                    # Per-coord: a mixed unit's entrance pin carries the flag,
+                    # its world spawns do not, so the gate sprite appears once.
+                    "is_dungeon": bool(c.get("is_dungeon", is_dung))})
 
         canvas = self._codex_map_canvas()
         if canvas is not None:
@@ -301,10 +317,83 @@ class CodexMapUiMixin:
         if lbl is not None:
             lbl.setText(f"Plotted {len(all_pins)} Pins ({mob_count} Mobs)" if all_pins else "No visible pins to plot")
 
+    # --- mob tracking ----------------------------------------------------
+    def _mob_is_unit(self, item: dict, uid: str) -> bool:
+        """True when this card is a MOB, not a pet/mount/glider or an item.
+
+        Pets are companions (the Collection cards) and items are not in the
+        enemy table at all; both keep their plot-only click. Everything the
+        enemy table knows is a unit you can walk to and track.
+        """
+        if item.get("is_critter") or udata.is_companion(uid):
+            return False
+        return uid in codex.enemies_data()
+
+    def _mob_track_key(self, item: dict, uid: str, coords: list[dict]) -> str | None:
+        """Tracker waypoint key for a mob at its NEAREST known spawn.
+
+        The 'x,y,z|name|unit_id' shape is what an NPC placement and a minimap
+        marker click build, so the compass needle resolves it
+        (`ui.tracker._target`) and the Entity HUD forces it into its
+        'WAYPOINT ◈ TRACKING' row (`ui/overlays/entity_gather.py`). Nearest
+        spawn rather than the first: a mob that lives in four corners of a
+        zone should not point at the one three zones away.
+        """
+        if not coords:
+            return None
+
+        pts: list[tuple[float, float, float]] = []
+        for c in coords:
+            try:
+                pts.append((float(c.get("x") or 0.0), float(c.get("y") or 0.0),
+                            float(c.get("z") or 0.0)))
+            except (AttributeError, TypeError, ValueError):
+                continue        # a malformed row must not cost the whole track
+        if not pts:
+            return None
+
+        model = getattr(self, "model", None)
+        xyz = model.player_xyz() if model is not None else None
+        if xyz is not None:
+            px, py = xyz[0], xyz[1]
+            x, y, z = min(pts, key=lambda p: (p[0] - px) ** 2 + (p[1] - py) ** 2)
+        else:
+            x, y, z = pts[0]
+        return f"{x:.1f},{y:.1f},{z:.1f}|{item.get('name') or uid}|{uid}"
+
+    def _track_mob(self, item: dict, uid: str, coords: list[dict]) -> bool:
+        """Track / untrack this mob from its codex card, and say which.
+
+        Tracking is the same act as an NPC row or a minimap marker click: a
+        compass needle plus the Entity HUD waypoint row. Clicking the same
+        card again stops it. The untrack test asks the tracker for the UNIT
+        ID rather than the full key, because the key's coordinates are the
+        nearest spawn *right now* — by the second click the player has moved
+        and a full-key compare would track a second spawn instead of
+        stopping (`Tracker.is_tracked` matches on the trailing '|id').
+        """
+        tr = getattr(getattr(self, "overlay_mgr", None), "tracker", None)
+        if tr is None:
+            return False
+        if tr.is_tracked("pos", uid):
+            tr.clear()
+            return False
+        key = self._mob_track_key(item, uid, coords)
+        if key is None:
+            return False
+        tr.toggle("pos", key)
+        return True
+
     def _on_codex_mob_selected(self, uid: str, item: dict):
         mname = item.get("name") or uid
         coords, d_title, is_rift = self._find_item_coords(item, uid)
         self._last_codex_item = item  # right-click menu can dump the full data dict
+
+        # Mob cards track as well as plot (pets/mounts/items do not: they have
+        # no live unit to walk to). This is the missing half the click-to-track
+        # dungeon/soulstone/NPC lists already had.
+        tracked = (self._track_mob(item, uid, coords)
+                   if self._mob_is_unit(item, uid) else False)
 
         # Update Right-Side Zone Spawn Map canvas
         canvas = self._codex_map_canvas()
@@ -353,6 +442,9 @@ class CodexMapUiMixin:
         # 'Achievement · <name>', so they'd double up).
         if ach_line and "Achievement" not in label:
             label += ach_line
+
+        if tracked:
+            label += "  ·  ◈ TRACKING (click again to stop)"
 
         lbl = self._codex_info_label()
         if lbl is not None:
@@ -416,6 +508,17 @@ class CodexMapUiMixin:
                     btn.blockSignals(True)
                     btn.setChecked(False)
                     btn.blockSignals(False)
+        # Collection sub-view back to All: a jump (and the first open after a
+        # search) used to land on Pets, which hid every mount/glider target.
+        if hasattr(self, "_collection_btn_group"):
+            all_btn = getattr(self, "_collection_sub_btns", {}).get("All")
+            if all_btn is not None and not all_btn.isChecked():
+                all_btn.blockSignals(True)
+                all_btn.setChecked(True)  # exclusive group unchecks the rest
+                all_btn.blockSignals(False)
+                self._collection_sub = "all"
+                self._chest_orb_kind = None
+
         # Collection species-family filter (the secondary Pets/Mounts/Gliders
         # sub-menu): reset to All so the jump target can't be hidden.
         if getattr(self, "_codex_group_filter", "All") != "All":
@@ -520,9 +623,13 @@ class CodexMapUiMixin:
         view = getattr(self, "_codex_dungeon_list", None)
         if view is None or not getattr(self, "_dungeon_list_mode", False):
             return
-        row = next((c for c in view._cells
-                    if c.dungeon.get("boss_id") == unit_id
-                    or c.dungeon.get("boss_name") == name), None)
+        # two dungeons can share a boss (Crystalline Galleries and Yetina's
+        # Den are both Yet'Ina's), and one of them may carry no entrance
+        # location — prefer the cell the click can actually track
+        cells = [c for c in view._cells
+                 if c.dungeon.get("boss_id") == unit_id
+                 or c.dungeon.get("boss_name") == name]
+        row = next((c for c in cells if c.key), cells[0] if cells else None)
         if row is None:
             # not a dungeon-list row (a world mob / pet shared with a
             # dungeon) — fall back to the card grid and click the card
@@ -625,7 +732,10 @@ class CodexMapUiMixin:
                 coords = ()
         if not coords:
             return None
-        x, y = float(coords[0]["x"]), float(coords[0]["y"])
+        # A mixed unit's list starts with its world spawns; the entrance is
+        # the coord the resolver flagged `is_dungeon`.
+        src = next((c for c in coords if c.get("is_dungeon")), coords[0])
+        x, y = float(src["x"]), float(src["y"])
         z, pid = 0.0, d.get("id") or ""
         if is_rift:
             # Both rifts share the single "Rifts" entrance zone, so the codex

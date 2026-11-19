@@ -54,17 +54,26 @@ _USE_ITEM_SOURCE_CAPS = os.environ.get("FAREVER_SOURCE_CAPS") == "1"
 _INFUSION_PX = 14
 
 
+# The 2026-11 patch raised the game's level cap to 35, so gear is read at 35:
+# it is both the top of the gear-scale slider and the level a piece OPENS on.
+# The number itself lives in the data layer (`idata.GEAR_LEVEL`, shared with
+# the loadout stat previews), so the gear side cannot drift apart again. The
+# stat curves are authored to L50 (`LevelScalingFormula_EarlyMaxLevel`), but
+# WEAPON upgrade steps stop gaining stats around L45 — at 50 every rarity
+# column collapses to the same base — so previewing past the cap would show
+# numbers the game cannot hand out.
+_GEAR_LEVEL_CAP = idata.GEAR_LEVEL
+
+
 def _item_scale_cap(item_id: str) -> int:
-    """The top of the gear-scale slider: deliberately LOCKED at 35 until the
-    max-level update ships (~2 months out). The stat curves are authored to
-    L50 (`LevelScalingFormula_EarlyMaxLevel`), but WEAPON upgrade steps stop
-    gaining stats around L45 — at 50 every rarity column collapses to the
-    same base — so previewing 45+ would show fake numbers. Armor is unaffected
-    (no upgrades, base level only), but the shared cap waits for the update.
-    FAREVER_SOURCE_CAPS=1 swaps in the item's real-source cap instead."""
+    """The top of the gear-scale slider — the game's level cap (35 since the
+    Obral Summit patch; it used to be a placeholder lock while the max-level
+    update was still pending). Armor is unaffected (no upgrades, base level
+    only), so one shared cap is right. FAREVER_SOURCE_CAPS=1 swaps in the
+    item's real-source cap instead."""
     if _USE_ITEM_SOURCE_CAPS:
         return idata.item_scale_max_level(item_id)
-    return 35
+    return _GEAR_LEVEL_CAP
 
 
 class ItemDetailMixin:
@@ -157,7 +166,23 @@ class ItemDetailMixin:
         meta.setStyleSheet(
             f'color:{theme.MUTED};font-family:"{theme.MONO_FONT}", "Consolas", monospace;'
             "font-size:11px;letter-spacing:0.5px;background:transparent;")
-        ncol.addWidget(name)
+        name_row = QtWidgets.QHBoxLayout()
+        name_row.setSpacing(8)
+        name_row.setContentsMargins(0, 0, 0, 0)
+        name_row.addWidget(name)
+        if idata.item_unreleased(it["id"]):
+            # the card's half of the gear list's UNRELEASED mark (see
+            # support.UNRELEASED_TIP): the piece exists, nothing hands it out
+            tag = QtWidgets.QLabel("UNRELEASED")
+            tag.setToolTip(support.UNRELEASED_TIP)
+            tag.setStyleSheet(
+                f"color:{theme.GOLD};border:1px solid {theme.GOLD};"
+                "border-radius:3px;padding:1px 6px;font-size:10px;"
+                f'font-family:"{theme.MONO_FONT}", "Consolas", monospace;'
+                "font-weight:700;letter-spacing:1px;background:transparent;")
+            name_row.addWidget(tag, 0, QtCore.Qt.AlignTop)
+        name_row.addStretch(1)
+        ncol.addLayout(name_row)
         ncol.addWidget(meta)
         hrow.addLayout(ncol, 1)
         lay.addLayout(hrow)
@@ -260,13 +285,14 @@ class ItemDetailMixin:
         # place — rebuilding the whole detail pane on every change made the
         # UI flash.
         if idata.is_gear(it):
-            # the ladder opens on default level 25 (scalable up to max 35).
-            # Crafted gear is locked at its FIXED level instead, handled inside
-            # _items_render_stat_block.
+            # the ladder opens on the CAP (35 — the game's level cap since the
+            # Obral Summit patch), so a piece reads at what the endgame can
+            # actually wear. Crafted gear is locked at its FIXED level instead,
+            # handled inside _items_render_stat_block.
             max_lvl = _item_scale_cap(it["id"])
             if not hasattr(self, "_items_level") \
                     or self._items_item_id != it["id"]:
-                self._items_level = min(25, max_lvl)
+                self._items_level = max_lvl
                 self._items_item_id = it["id"]
             stat_block = self._items_render_stat_block(it, max_lvl)
             self._items_stat_block = stat_block
@@ -816,7 +842,7 @@ class ItemDetailMixin:
         if 0 <= value < len(steps):
             snapped = steps[value]
         else:
-            snapped = min(25, max_lvl)
+            snapped = steps[-1]
         if hasattr(self, "_items_level") and self._items_level == snapped:
             return
         self._items_level = snapped

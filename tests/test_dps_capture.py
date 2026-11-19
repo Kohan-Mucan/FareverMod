@@ -133,6 +133,37 @@ def test_status_follows_the_selected_engine(make):
     mgr.shutdown()
 
 
+def test_capture_can_be_switched_off_entirely(make):
+    """"Don't use any" is a real mode, not a missing one: it stops whichever
+    engine was capturing and reports off, so a session can record nothing on
+    purpose instead of forcing a pair of DLL options on the user."""
+    mgr = make()
+    mgr.ensure_started()
+    mgr.set_mode("injector")
+    assert mgr.status() == "need_inject"
+
+    mgr.set_mode("off")
+    assert mgr.mode == "off"
+    assert mgr.status() == "off"
+    mgr.shutdown()
+
+
+def test_off_mode_never_starts_an_engine(make):
+    """A session opened with capture off must not attach anything — and the
+    next engine choice has to start normally from that state."""
+    mgr = make()
+    mgr.set_mode("off")
+    mgr.ensure_started()
+    assert mgr.started is False
+    assert mgr.status() == "off"
+
+    mgr.set_mode("injector")
+    mgr.ensure_started()
+    assert mgr.started is True
+    assert mgr.status() == "need_inject"
+    mgr.shutdown()
+
+
 def test_noscan_is_an_option_3_condition(make):
     """A scanner-less build still works on Options 1 & 2 - only 3 is blocked."""
     mgr = make(proc=_NoScan())
@@ -364,6 +395,62 @@ def test_set_mode_before_start_leaves_both_engines_stopped(make):
     assert mgr.bridge.started is False
     assert mgr.memory.started is False
     assert mgr.status() == "off"
+    mgr.shutdown()
+
+
+def test_an_outdated_dll_falls_back_to_the_memory_scanner(make, monkeypatch):
+    """The anomaly the fallback exists for: the DLL is loaded and armed, so
+    the meter reads "bridge ready", and every fight then reads zero because
+    its build predates the game's offsets. Capture must move to Option 3
+    once and keep the reason the Top DPS badge shows."""
+    mgr = make()
+    mgr.ensure_started()
+    mgr.set_mode("injector")
+    monkeypatch.setattr(mgr.bridge, "is_loaded", lambda: True)
+    assert mgr.mode == "injector" and mgr.fallback_reason == ""
+
+    mgr.note_watched(True)
+    assert mgr.check_fallback(now=1000.0) is False   # the fight's clock starts
+    assert mgr.check_fallback(now=1019.0) is False   # 19 s: no verdict yet
+    assert mgr.mode == "injector"
+
+    assert mgr.check_fallback(now=1021.0) is True    # 21 s silent: outdated
+    assert mgr.mode == "memory"
+    assert "silent" in mgr.fallback_reason
+    # One-way, once: the tick must not switch or log a second time.
+    assert mgr.check_fallback(now=1200.0) is False
+    mgr.shutdown()
+
+
+def test_a_bridge_that_is_still_talking_never_falls_back(make, monkeypatch):
+    """Every quiet path on its own: an event inside the window, a live
+    heartbeat, a bridge that is not loaded (the inject watchdog's case), a
+    fight that ended, and a new fight's fresh clock."""
+    mgr = make()
+    mgr.ensure_started()
+    mgr.set_mode("injector")
+    monkeypatch.setattr(mgr.bridge, "is_loaded", lambda: True)
+    mgr.note_watched(True)
+    mgr.check_fallback(now=1000.0)
+
+    mgr.bridge._last_event_ts = time.monotonic()
+    assert mgr.check_fallback(now=1025.0) is False   # it just delivered
+    mgr.bridge._last_event_ts = 0.0
+
+    mgr.bridge._last_heartbeat_ts = time.monotonic()
+    assert mgr.check_fallback(now=1026.0) is False   # still talking
+    mgr.bridge._last_heartbeat_ts = 0.0
+
+    monkeypatch.setattr(mgr.bridge, "is_loaded", lambda: False)
+    assert mgr.check_fallback(now=1100.0) is False   # the watchdog's case
+
+    monkeypatch.setattr(mgr.bridge, "is_loaded", lambda: True)
+    mgr.note_watched(False)
+    assert mgr.check_fallback(now=1200.0) is False   # fight over: quiet world
+    mgr.note_watched(True)
+    assert mgr.check_fallback(now=1200.0) is False   # a new fight's clock
+    assert mgr.check_fallback(now=1210.0) is False   # only 10 s of it
+    assert mgr.mode == "injector" and mgr.fallback_reason == ""
     mgr.shutdown()
 
 
@@ -2437,6 +2524,13 @@ def test_capture_badge_maps_the_status_vocabulary(make):
     mgr.memory.proc.has_scan = False
     text, color, _tip = capture_badge(mgr)
     assert text == "⚠" and color == theme.DANGER
+
+    # The Top DPS says WHY capture left the bridge: after an outdated DLL
+    # the badge names it, so a zero board is not read as "nothing hit".
+    mgr._fallback_reason = "loaded but silent 20s in a live fight"
+    text, color, tip = capture_badge(mgr)
+    assert text == "⚠" and color == theme.ORANGE
+    assert "DLL outdated" in tip and "memory scanner" in tip
     mgr.shutdown()
 
 

@@ -51,40 +51,50 @@ def _header_class_segments(rows: list[dict]) -> tuple:
 class ItemListMixin:
     def _items_populate_list(self, all_items: list) -> None:
         """Fill the list once: a non-selectable type section header per gear
-        type followed by its items as rarity-colored name tiles."""
+        type followed by its items as rarity-colored name tiles.
+
+        Unreleased gear (`idata.item_unreleased`) is not filed into its
+        type's section: each tab gets one UNRELEASED bar at the end of its
+        grid. A piece with no loot table, recipe or vendor is not part of
+        that type's live list, and mixing it in made the grid read as if
+        the drops existed; the bar keeps it findable without claiming a
+        source. Armour is most of them (208 of its 762 pieces), so filing
+        those into Head/Chest/Legs buried the pieces that do drop."""
         grouped: dict[str, dict[str, list]] = {}
+        unreleased: dict[str, list] = {}
         for it in all_items:
             typ = it.get("type") or ""
-            grouped.setdefault(idata.category(typ), {}).setdefault(typ, []).append(it)
+            cat = idata.category(typ)
+            if idata.item_unreleased(it.get("id") or ""):
+                unreleased.setdefault(cat, []).append(it)
+                continue
+            grouped.setdefault(cat, {}).setdefault(typ, []).append(it)
         self._items_total = len(all_items)
-        for cat in idata.categories():
-            types = grouped.get(cat) or {}
-            for typ in sorted(types):
-                rows = types[typ]
-                # every gear section sorts by max item level, best first —
-                # that's the rarity order (Epic 320, Rare 290, Uncommon 270,
-                # Common 250), so weapons and armor read strongest-to-
-                # weakest the same way jewelry does
-                rows = sorted(rows, key=support.max_item_level,
-                              reverse=True)
-                th = QtWidgets.QListWidgetItem(
-                    support.type_header_label(typ, len(rows)))
-                th.setData(_IS_TYPE_HEADER, True)
-                th.setData(_CAT, cat)
-                th.setData(_TYPE, typ)
-                # per-class count line on the header ('Warrior 4 · Rogue 3 ·
-                # Universal 2') for sections with class gear; all-universal
-                # sections (rings/necks) stay single-line
-                segs = _header_class_segments(rows)
-                th.setData(support.HEADER_CLASS_ROLE, segs)
-                th.setFlags(QtCore.Qt.ItemIsEnabled)   # non-selectable section
-                # full-width row: the tile grid wraps to a fresh line after it
-                th.setSizeHint(QtCore.QSize(
-                    support.HEADER_W,
-                    support.HEADER_H
-                    + (support.HEADER_EXTRA_CLASS if segs else 0)))
-                self._items_list.addItem(th)
-                for it in rows:
+
+        def emit(cat: str, typ: str, title: str, rows: list) -> None:
+            # every gear section sorts by max item level, best first —
+            # that's the rarity order (Epic 320, Rare 290, Uncommon 270,
+            # Common 250), so weapons and armor read strongest-to-
+            # weakest the same way jewelry does
+            rows = sorted(rows, key=support.max_item_level,
+                          reverse=True)
+            th = QtWidgets.QListWidgetItem(title)
+            th.setData(_IS_TYPE_HEADER, True)
+            th.setData(_CAT, cat)
+            th.setData(_TYPE, typ)
+            # per-class count line on the header ('Warrior 4 · Rogue 3 ·
+            # Universal 2') for sections with class gear; all-universal
+            # sections (rings/necks) stay single-line
+            segs = _header_class_segments(rows)
+            th.setData(support.HEADER_CLASS_ROLE, segs)
+            th.setFlags(QtCore.Qt.ItemIsEnabled)   # non-selectable section
+            # full-width row: the tile grid wraps to a fresh line after it
+            th.setSizeHint(QtCore.QSize(
+                support.HEADER_W,
+                support.HEADER_H
+                + (support.HEADER_EXTRA_CLASS if segs else 0)))
+            self._items_list.addItem(th)
+            for it in rows:
                     li = QtWidgets.QListWidgetItem(support.pool_row_label(it))
                     # the tier the tile READS at — normally the DISPLAY
                     # rarity (Guild Merchant gear, the starter weapons, is
@@ -119,7 +129,19 @@ class ItemListMixin:
                     li.setData(_ID, it["id"])
                     li.setData(_CAT, cat)
                     li.setData(_TYPE, typ)
+                    if idata.item_unreleased(it["id"]):
+                        li.setToolTip(support.UNRELEASED_TIP)
                     self._items_list.addItem(li)
+
+        for cat in idata.categories():
+            types = grouped.get(cat) or {}
+            for typ in sorted(types):
+                rows = types[typ]
+                emit(cat, typ, support.type_header_label(typ, len(rows)), rows)
+            strays = unreleased.get(cat) or []
+            if strays:
+                emit(cat, support.UNRELEASED_TYPE,
+                     f"{support.UNRELEASED_HEADER} · {len(strays)}", strays)
         self._items_fill_icons()
 
     def _items_fill_icons(self, batch: int = 160) -> None:
@@ -169,6 +191,8 @@ class ItemListMixin:
                 li.setData(_ID, it["id"])
                 li.setData(_CAT, idata.category(typ))
                 li.setData(_TYPE, typ)
+                if idata.item_unreleased(it["id"]):
+                    li.setToolTip(support.UNRELEASED_TIP)
                 lw.addItem(li)
         self._items_fill_icons_for(lw)
 

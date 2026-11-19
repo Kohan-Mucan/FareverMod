@@ -36,7 +36,16 @@ log = logging.getLogger(__name__)
 
 RING_LIMIT = 20000          # events kept for lagging consumers
 
-CAPTURE_MODES = ("proxy", "injector", "memory")   # Option 1 | Option 2 | Option 3
+#: The selectable capture engines, then "off" - no engine at all. "off" is a
+#: real state, not a missing one: Settings' "Don't use any" switch persists it,
+#: and a session started with it must not attach a bridge or start the scanner
+#: (the tracker keeps ticking; it just has nothing to drain).
+CAPTURE_MODES = ("proxy", "injector", "memory", "off")
+
+"""A bridge that receives a live fight yet delivers nothing for
+this long is outdated: the game moved its offsets, and this DLL build
+can no longer read them. Option 3 is the fallback that needs no DLL."""
+FALLBACK_SILENT_S = 20.0
 
 
 class DpsEventStats:
@@ -165,6 +174,13 @@ class DamageSourceManager:
         # on it (see BridgeSource._health_line_wanted), so open-world hits still
         # feed the meter without writing a line per 50 events forever.
         self._watched_hint_val: bool = False
+        # The Option 3 fallback: when the current watched fight began,
+        # and why capture left the bridge for the scanner ("" while it
+        # has not). One-way per session on purpose - a stale DLL does
+        # not heal itself, and hopping back would run both engines
+        # mid-fight.
+        self._watched_since: float = 0.0
+        self._fallback_reason: str = ""
 
         # --- the two capture engines (keep them apart!) --------------------
         # Strict isolation: the bridge (Options 1 & 2) and the scanner
@@ -233,6 +249,59 @@ class DamageSourceManager:
     def _watched_hint(self) -> bool:
         return self._watched_hint_val
 
+    def check_fallback(self, now: float | None = None) -> bool:
+        """Move capture to Option 3 when the bridge stops feeding a
+        live fight.
+
+        The anomaly this exists for: a DLL built against older
+        offsets stays loaded and armed, so the status reads
+        ``bridge_ready`` and every fight then reads zero - the mirror
+        image of a missing DLL, which ``ui/inject_watchdog.py``
+        answers by re-injecting. Only inside a watched fight (a
+        dungeon/rift run or a dummy test), after ``FALLBACK_SILENT_S``
+        with no event AND no heartbeat from the bridge: silence
+        outside a fight is just a quiet world, and calibrating the
+        scanner there would race the first pull for nothing.
+
+        Returns True exactly on the tick that switches, so the caller
+        logs once. A bridge that is not loaded is left to the inject
+        watchdog, whose retry line the switch would hide.
+        """
+        if not self._started or self._stop or self._fallback_reason:
+            return False
+        if self.mode not in ("proxy", "injector"):
+            return False
+        now = time.monotonic() if now is None else now
+        if not self._watched_hint_val:
+            self._watched_since = 0.0
+            return False
+        if self._watched_since <= 0.0:
+            self._watched_since = now
+            return False
+        if self.bridge.had_events(FALLBACK_SILENT_S):
+            return False
+        # A bridge still sending its periodic health roll-up is
+        # talking: the damage rows are what is wrong then, and that is
+        # ``bridge_issue()``'s story, not an outdated build.
+        if self.bridge.heartbeat_ts > 0.0 and self.bridge.heartbeat_alive():
+            return False
+        if not self.bridge.is_loaded():
+            return False
+        if now - self._watched_since < FALLBACK_SILENT_S:
+            return False
+        self._fallback_reason = (f"loaded but silent "
+                                 f"{FALLBACK_SILENT_S:.0f}s in a live fight")
+        self.set_mode("memory")
+        self._emit_log(f"DPS fallback: the combat bridge is outdated - "
+                       f"{self._fallback_reason}; switched to the "
+                       "memory scanner (Option 3)")
+        return True
+
+    @property
+    def fallback_reason(self) -> str:
+        """Why capture left the bridge for the scanner ("" if not)."""
+        return self._fallback_reason
+
     # --- activity log -------------------------------------------------------
     @property
     def log_line(self) -> Callable[[str], None] | None:
@@ -257,6 +326,11 @@ class DamageSourceManager:
     # --- lifecycle ----------------------------------------------------------
     def ensure_started(self) -> None:
         """Start the selected capture engine (exactly one — never both)."""
+        if self.mode == "off":
+            # Capture disabled in Settings: nothing may start. `_started` stays
+            # False, so choosing an engine later starts it through this same
+            # path on the next tick.
+            return
         if self._started or self._stop:
             return
         self._started = True
@@ -292,18 +366,30 @@ class DamageSourceManager:
         return self._started
 
     def set_mode(self, mode: str) -> None:
-        """Switch capture: 'proxy' (Option 1) | 'injector' (Option 2) | 'memory' (Option 3).
+        """Switch capture: 'proxy' (Option 1) | 'injector' (Option 2) |
+        'memory' (Option 3) | 'off' (\"Don't use any\").
 
         Exactly one engine stays live: the engine losing ownership is
         stopped before the winner starts, so a leftover mapped DLL stops
         feeding the ring the moment Option 3 takes over (and the scanner
-        stops polling the moment a bridge option takes over).
+        stops polling the moment a bridge option takes over). 'off' stops
+        both and starts nothing.
         """
         mode = (mode or "proxy").strip().lower()
         if mode not in CAPTURE_MODES:
             mode = "proxy"
         old_mode = self.mode
         self.mode = mode
+        if mode == "off":
+            # "Don't use any": stop whichever engine was feeding the ring, and
+            # leave the mode there so ensure_started() and the fallback stay
+            # quiet. The ring keeps what it already holds for the consumers.
+            self.bridge.stop()
+            self.memory.stop()
+            log.info("[dps-source] DPS capture off")
+            if old_mode != mode:
+                self._emit_log("DPS capture disabled (no engine attached)")
+            return
         if mode != "memory":
             self.bridge.set_mode(mode)
         log.info("[dps-source] Switched DPS capture mode to: %s", self.mode)
@@ -358,7 +444,7 @@ class DamageSourceManager:
         never hijacks the status (it is stopped, and its stream is ignored
         even if the game still has it resident).
         """
-        if not self._started:
+        if self.mode == "off" or not self._started:
             return "off"
         if self.mode == "memory":
             return self.memory.status()

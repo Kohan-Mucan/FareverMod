@@ -1378,3 +1378,53 @@ def test_the_three_shop_kinds_draw_three_different_minimap_kiosks():
     chest = bytes(mr.poi_pixmap(None, "chest", "x", 18).toImage().constBits())
     gold = bytes(icons.marker("chest", 18, accent=theme.GOLD).toImage().constBits())
     assert chest == gold, "the uncollected chest's gold border was asked for"
+
+
+def test_a_tracked_mob_waypoint_draws_the_mobs_own_sprite():
+    """A tracked bear's waypoint had no map icon: a codex card's Track pins a
+    LIVE unit, and the MINIMAP asked for 'map-pin' — no minimap-atlas sprite
+    and an empty `ui_icon` — so the map drew a bare dot. (The Entity HUD's row
+    was not blank: `tile_marker('map-pin')` reads the loose map_icons pin, and
+    the row now uses the same `npc` marker as the map so one waypoint looks
+    the same on both surfaces.) The mob's own Units sprite is drawn instead,
+    the way an enemy marker does, so the waypoint says WHICH mob it is.
+    """
+    from farever_companion.data import icons
+    from farever_companion.ui import theme
+    from farever_companion.ui.overlays import entity_render as er, minimap_render as mr
+
+    uid = "Bear_Z4W"
+    assert not icons.has_icon("minimap", "map-pin"), "the minimap sheet has none"
+    # the old HUD fallback was not blank — the loose map_icons pin drew as a
+    # tile — so switching to `npc` is an art change, not a blank-tile fix
+    pin_pm = icons.tile_marker("map-pin", 18, theme.GOLD, outlined=True)
+    npc_pm = icons.tile_marker(er._static_waypoint_marker("pos"), 18,
+                                theme.GOLD, outlined=True)
+    assert bytes(pin_pm.toImage().constBits()) \
+        != bytes(npc_pm.toImage().constBits()), "the HUD art changed on purpose"
+    assert icons.has_icon("minimap", er._static_waypoint_marker("pos"))
+    assert icons.has_icon("minimap", er._static_waypoint_marker("no-such-kind"))
+
+    # Only a live unit's id resolves; an NPC poi id or the placeholder keeps
+    # the neutral pin.
+    assert er._waypoint_mob_uid("pos", (0, 0, 0, "pos", "Brown Bear", uid)) == uid
+    assert er._waypoint_mob_uid(
+        "pos", (0, 0, 0, "pos", "Waypoint", "tracked_pos")) is None
+    assert er._waypoint_mob_uid(
+        "dungeon", (0, 0, 0, "dungeon", "Cave", uid)) is None
+
+    # The map pin is the bear's own sprite in an enemy-style outline.
+    pin = mr.poi_pixmap(None, "pos", "Brown Bear", 18, poi_id=uid)
+    want = icons.outlined("Units", uid, 18, theme.DANGER, border=1)
+    assert bytes(pin.toImage().constBits()) == bytes(want.toImage().constBits())
+
+    # ... and a plain position still draws the neutral npc marker, not the
+    # bare dot the map's empty `map-pin` glyph fell back to.
+    plain = mr.poi_pixmap(None, "pos", "Waypoint", 18)
+    npc = icons.marker("npc", 18)
+    assert bytes(plain.toImage().constBits()) == bytes(npc.toImage().constBits())
+
+    # The tracked key keeps its unit id so the map can look the sprite up.
+    assert mr.tracked_pos_poi("1.0,2.0,3.0|Brown Bear|Bear_Z4W") == (
+        1.0, 2.0, 3.0, "Brown Bear", "Bear_Z4W")
+    assert mr.tracked_pos_poi("1.0,2.0,3.0|Vendor Nella|tracked_pos")[4] == "tracked_pos"

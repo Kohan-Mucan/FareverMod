@@ -47,7 +47,8 @@ GLYPH_RIFT = "◆"
 FACTION_ORDER = ("Bee", "Kobold", "Manfish", "Crimson", "Demon",
                  "Nightling")
 FACTION_EMOJI = {"Bee": "🐝", "Kobold": "⛏", "Manfish": "🐟",
-                 "Crimson": "🍷", "Demon": "🩸", "Nightling": "🩸"}
+                 "Crimson": "🍷", "Demon": "🩸", "Nightling": "🩸",
+                 "Swarowl": "🪶", "Bagon": "🐻"}
 
 # item-sheet faction id -> the name the game shows. The 2026 patch renamed
 # the Demon faction to Nightling (its infusion patterns and set pieces read
@@ -545,10 +546,24 @@ def prewarm_tiles(parent=None, batch: int = 160) -> QtCore.QTimer | None:
     return timer
 
 
+# The one sentence both the tile badge and the row tooltip use (see
+# sources.item_unreleased — the reason line is the single source of truth).
+UNRELEASED_TIP = ("UNRELEASED — the game ships this piece but no loot table, "
+                  "recipe or vendor hands it out yet.")
+# The synthetic section unreleased gear is filed under — never a real gear
+# type. Those pieces get ONE bar at the end of a tab's grid instead of
+# sitting inside their type's section: a weapon no table, recipe or vendor
+# hands out is not part of that type's live list, and mixing it in made the
+# main grid read as if the data had drops for it.
+UNRELEASED_TYPE = "@unreleased"
+UNRELEASED_HEADER = "UNRELEASED"
+
+
 class TileDelegate(QtWidgets.QStyledItemDelegate):
     """Paints the item tile grid: type headers as full-width accent bars,
     item tiles as the codex-style icon-above-name, with the matched-stat
-    chips at the tile's top-right on search results."""
+    chips at the tile's top-right on search results and an UNRELEASED mark
+    along the bottom edge of gear the game does not hand out yet."""
 
     def paint(self, painter, option, index):
         if index.data(TYPE_HEADER_ROLE):
@@ -564,6 +579,42 @@ class TileDelegate(QtWidgets.QStyledItemDelegate):
         tags = index.data(TAG_ROLE) or ()
         if tags:
             paint_tag_chips(painter, option, tags, CHIP_SHORT)
+        iid = index.data(ID_ROLE)
+        if iid and idata.item_unreleased(iid):
+            _paint_unreleased(painter, option)
+
+
+# the tile's inner padding (QListWidget::item) — the icon starts this far
+# inside the item rect, so the mark's band is pinned to the icon's own edge
+_TILE_PAD = 4
+
+
+def _paint_unreleased(painter, option) -> None:
+    """The tile's UNRELEASED mark: a plate across the BOTTOM EDGE OF THE ICON.
+
+    It used to be a caption on the tile's bottom edge, which is where a
+    short name's single line runs — the two overlapped. The icon band is the
+    one strip the name can never reach: the name always starts below the
+    icon, and the plate is clipped to the icon's width.
+    """
+    w = min(option.rect.width(), TILE_ICON)
+    h = 13
+    x = option.rect.left() + (option.rect.width() - w) // 2
+    y = option.rect.top() + _TILE_PAD + TILE_ICON - h
+    plate = QtCore.QRect(x, y, w, h)
+    f = QtGui.QFont(option.font)
+    f.setPixelSize(8)
+    f.setBold(True)
+    painter.save()
+    painter.setPen(QtCore.Qt.NoPen)
+    band = QtGui.QColor(theme.PANEL)
+    band.setAlpha(225)
+    painter.setBrush(band)
+    painter.drawRect(plate)
+    painter.setFont(f)
+    painter.setPen(QtGui.QColor(theme.GOLD))
+    painter.drawText(plate, QtCore.Qt.AlignCenter, "UNRELEASED")
+    painter.restore()
 
 
 def quick_pick(page, text: str, record_history: bool = True) -> None:
@@ -739,7 +790,17 @@ def _listable(item_id: str) -> bool:
         return False            # Lost Package scan rows — no name or info
     nm = it.get("name") or ""
     if nm == item_id or (nm.startswith("[") and nm.endswith("]")):
-        # raw-id placeholder name — keep when the row has drops/recipes
+        # raw-id placeholder name — keep when the row has drops/recipes, or
+        # when it is SHIPPED gear the game does not hand out yet: its tile
+        # carries the UNRELEASED mark and its card the reason line, so it has
+        # real info even before the sheet gets a name (the Z4 weapons land
+        # here for a patch or two). WEAPONS only: the raw-id armor rows are
+        # unreachable scan artifacts the list has always dropped, and they
+        # would bury the weapon tab. `Test` rows stay out — dev fixtures.
+        if ("Test" not in item_id and idata.is_gear(it)
+                and idata.category(it.get("type")) == "Weapons"
+                and idata.item_unreleased(item_id)):
+            return True
         if not (idata.has_drops(item_id) or idata.recipe(item_id)
                 or idata.recipe_unlocked_by(item_id)):
             return False

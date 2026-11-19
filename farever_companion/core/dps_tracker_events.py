@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from ..data import names, units as udata
-from . import status_attrib
 from .damage_events import clean_affinity, clean_wire_name
 from .dps_data import (
     DamageEvent,
@@ -132,8 +131,21 @@ class DpsTrackerEvents:
         # at all and sent the unit's name instead. It is compared raw - a name
         # may legitimately carry its own parentheses.
         disp = (boss.target_name or "").replace("👑 ", "").strip()
-        if (raw and uid.lower() == raw.lower()) \
-                or (disp and uid_raw.lower() == disp.lower()):
+        matched = bool(raw and uid.lower() == raw.lower()) \
+            or bool(disp and uid_raw.lower() == disp.lower())
+        if not matched and uid.isdigit():
+            # Dec-2026 build: the wire's id can be the game's SERVER id (a plain
+            # number) rather than the prefab `unitId` this matcher was written
+            # on - the same change that made every DamageInfo target numeric
+            # (`_server_id_addr_map`). The batch that carried this line has
+            # already been translated to scene addrs, so a numeric uid that
+            # resolves to the ACTIVE boss is that boss's death notification by
+            # the only id the new build puts on the wire. Without this a kill is
+            # never confirmed when the corpse despawns before its HP reads 0,
+            # and the won pull is filed as an unfinished one (live 2026-12-05:
+            # a defeated boss only ever appeared as a failed fight).
+            matched = self._drain_server_ids.get(int(uid)) == boss.target_addr
+        if matched:
             if self._boss_kill_pending <= 0.0 and callable(self.log_line):
                 try:
                     self.log_line("Top DPS: boss defeat confirmed by kill notification")
@@ -729,20 +741,8 @@ class DpsTrackerEvents:
                     break
         from_group = bool(carriers) and len(carriers) > 1
 
-        if is_derived:
-            try:
-                status_attrib.log_event(
-                    sid=sid, attributed=caster, carriers=carriers,
-                    amount=amount, capture_mode=getattr(ev, "capture_mode", ""),
-                    is_me_attributed=is_me, target=target_name,
-                    fight_segment=("dummy" if on_dummy else
-                                   "boss" if on_boss else
-                                   "adds" if self.in_boss_fight else
-                                   "trash" if getattr(self, "_instance_now", False) else
-                                   "open"))
-            except Exception:
-                pass
-
+        # The per-event evidence log that used to be appended here is gone (see
+        # core/status_attrib): nothing read it and it grew without a cap.
         if on_dummy:
             self.dummy_session.record_hit(target_name=disp_name, target_addr=tgt,
                                           target_hp=target_hp, target_max_hp=target_max,

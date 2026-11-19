@@ -447,6 +447,11 @@ class ControlPanel(CombatPageMixin, PBPageMixin, PartyPageMixin,
             item.setSelected(k == key)
         self.stack.setCurrentIndex(idx)
 
+        if key == "overlays" and hasattr(self, "_refresh_overlay_capture_notes"):
+            # Capture is switched on the Settings page, so the Overlays page's
+            # capture-off hints are repainted on every visit, not just on toggle.
+            self._refresh_overlay_capture_notes()
+
         if key == "combat" and hasattr(self, "_set_combat_metric"):
             self._set_combat_metric("damage")
 
@@ -713,7 +718,14 @@ class ControlPanel(CombatPageMixin, PBPageMixin, PartyPageMixin,
                 cur = self.stack.currentWidget() if hasattr(self, "stack") and self.stack else None
                 if cur is not None and getattr(cur, "consume_pane_back", lambda: False)():
                     return True
-                if hasattr(self, "consume_pane_back") and self.consume_pane_back():
+                # `self.consume_pane_back` is the GEAR page's handler (the
+                # panel mixes ItemPageMixin in), so it only runs while the
+                # Gear page is the one on screen — calling it from Craft used
+                # to walk the gear page's history and touch its chips while a
+                # different page was up.
+                if (hasattr(self, "consume_pane_back")
+                        and (self._current_page() or "").startswith("gear")
+                        and self.consume_pane_back()):
                     return True
                 self._nav_history.back(self._current_page())
                 return True

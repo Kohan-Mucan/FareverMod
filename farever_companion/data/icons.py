@@ -51,9 +51,17 @@ def _qt():
 _MINIMAP_SHEET = None
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=6)
 def _get_cached_atlas_sheet(path: str):
-    """LRU cache for browsing heavy category atlas sheets (units, items, skills)."""
+    """Decoded atlas sheets for browsing (units, items, skills).
+
+    A page paints tiles from several sheets, so one slot made them evict each
+    other on alternating tiles (a gear page open re-decoded its sheets ~200
+    times, 10s of blocked UI). Six is the measured ceiling: the widest real
+    page is the Codex "Other" tab at 5 sheets (gear and craft use 2-4), and
+    the minimap is outside this cache. Decoded sheets are 4-16 MB, so worst
+    case ~60 MB; `trim_caches` clears it with the tile caches.
+    """
     QtGui, _ = _qt()
     pm = QtGui.QPixmap(path)
     return pm if not pm.isNull() else None
@@ -119,6 +127,45 @@ def _icon_path(sheet: str, id_: str):
     return None
 
 
+@lru_cache(maxsize=1)
+def _skill_weapon_ids() -> dict[str, str]:
+    """skill id -> the weapon that grants it, read once from the catalog.
+
+    The 2026 Z4 weapon skills shipped without icons: the katana's point at
+    `UI/Placeholder/Icons_Resources.png` (the engine's own placeholder, and
+    that file is not even in the extracted set) and the Bagon weapons'
+    (`GM_Winter`, `Mace_Ice`, `Shield_Avalanche`) carry `gfx: null`. There is
+    no sheet to slice — the art does not exist yet — so the tile falls back
+    to the WEAPON's icon, the one real picture of that skill's family.
+    """
+    from . import items as idata
+    out: dict[str, str] = {}
+    for it in idata.items():
+        if not it or idata.category(it.get("type")) != "Weapons":
+            continue
+        for row in it.get("skills") or ():
+            sid = row.get("skill") if isinstance(row, dict) else row
+            if sid:
+                out.setdefault(str(sid), it.get("id") or "")
+    return {k: v for k, v in out.items() if v and k != v}
+
+
+def _skill_fallback(sheet: str, id_: str) -> tuple[str, str] | None:
+    """(sheet, id) to draw instead of a skill icon the game never authored.
+
+    Skills only: their own sheet entry is missing, so the parent weapon's
+    `item` icon stands in. None when the skill has art, or when the weapon
+    has none either (Hasaki — the katana has no portrait anywhere in the
+    build), which leaves the tinted placeholder exactly as before.
+    """
+    if (sheet or "").lower() not in ("skills", "skill") or not id_:
+        return None
+    wid = _skill_weapon_ids().get(id_)
+    if not wid or not has_icon("item", wid):
+        return None
+    return ("item", wid)
+
+
 @lru_cache(maxsize=1024)
 def _raw(sheet: str, id_: str):
     """The icon's source pixmap at its native resolution — the atlas cell crop
@@ -157,6 +204,9 @@ def _raw(sheet: str, id_: str):
             pm = QtGui.QPixmap(str(path))
             if not pm.isNull():
                 return pm
+    fb = _skill_fallback(sheet, id_)
+    if fb is not None:
+        return _raw(*fb)
     return None
 
 
@@ -254,7 +304,10 @@ def has_icon(sheet: str, id_: str) -> bool:
         return False
     if atlas.find_entry(sheet, id_) is not None:
         return True
-    return _icon_path(sheet, id_) is not None
+    if _icon_path(sheet, id_) is not None:
+        return True
+    fb = _skill_fallback(sheet, id_)
+    return has_icon(*fb) if fb is not None else False
 
 
 def _is_mount_or_glider(item_id: str) -> bool:
@@ -312,9 +365,10 @@ def atlas_sprite_resolvable(sheet: str, id_: str) -> bool:
     if not sheet or not id_:
         return False
     entry = atlas.find_entry(sheet, id_)
-    if not entry or not isinstance(entry, dict):
-        return False
-    return atlas.resolve_path(entry.get("file", "")) is not None
+    if entry and isinstance(entry, dict):
+        return atlas.resolve_path(entry.get("file", "")) is not None
+    fb = _skill_fallback(sheet, id_)
+    return atlas_sprite_resolvable(*fb) if fb is not None else False
 
 
 def trim_caches() -> None:
@@ -431,45 +485,50 @@ def weapon_rungs(item_id: str) -> tuple[str, ...]:
     return rungs if len(rungs) > 1 else ()
 
 
-#: The rung frame's width on a tile: the single-colour 1px border is too
-#: fine to split, so a marked tile wears a 2px frame instead.
+#: The tier ring's smallest width on a tile: the single-colour 1px border
+#: is too fine to read a blend through. Bigger tiles scale up (size / 24).
 _RUNG_FRAME_PX = 2
 
 
 @lru_cache(maxsize=256)
 def rung_mark(size: int, rungs: tuple[str, ...]):
-    """One frame segment per rung, each in that rung's full-strength rarity
-    colour — the tri-colour frame a multi-rung weapon's tile wears.
+    """A ring around the whole tile, blending continuously through the tiers'
+    full-strength rarity colours — Rare across the top, Epic down both
+    sides, Legendary along the bottom — so the BORDER itself says the piece
+    can come out at any of them.
 
-    Every edge carries every rung (left to right on the horizontals, top to
-    bottom on the verticals), so the reading is the same whichever edge the
-    eye lands on. FLAT fills only, never a gradient: at tile size the flat
-    and gradient readings look the same, so the cheaper paint wins. `tile`
-    lays this OVER the tile (the interior is transparent and the sprite sits
-    padded inside the frame), so the art keeps its own colours and the edge
-    states the tiers — the same segmented-frame language as the weapon chips'
-    frames, at tile scale. A single rung is not a reading: that tile keeps
-    its plain single-colour border.
+    The ring replaces the single-rarity border when a piece has more than one
+    rung (see `tile`); a single-rung tile keeps its plain border and no ring.
+    It also replaced the older banded frame, which split every edge into the
+    same flat blocks: twelve hard colour breaks around a 24-40px tile read as
+    stickers fighting the sprite, while one blend reads as a single
+    iridescent frame and keeps the sprite's interior untouched.
     """
     QtGui, QtCore = _qt()
     from ..ui import theme
     pm = QtGui.QPixmap(size, size)
     pm.fill(QtGui.QColor(0, 0, 0, 0))
     p = QtGui.QPainter(pm)
-    p.setPen(QtCore.Qt.NoPen)
-    n = len(rungs)
+    p.setRenderHint(QtGui.QPainter.Antialiasing, True)
     cols = [QtGui.QColor(theme.rarity_color(r)) for r in rungs]
     for c in cols:
         c.setAlpha(255)
-    bw = _RUNG_FRAME_PX
-    for i, c in enumerate(cols):
-        p.setBrush(c)
-        x0, x1 = i * size / n, (i + 1) * size / n
-        y0, y1 = x0, x1
-        p.drawRect(QtCore.QRectF(x0, 0, x1 - x0, bw))
-        p.drawRect(QtCore.QRectF(x0, size - bw, x1 - x0, bw))
-        p.drawRect(QtCore.QRectF(0, y0, bw, y1 - y0))
-        p.drawRect(QtCore.QRectF(size - bw, y0, bw, y1 - y0))
+    # the ring runs Rare at the top, through Epic, to Legendary at the
+    # bottom, and back out through Epic — a one-way loop would have to jump
+    # from the last tier straight back to the first, and blue meeting gold
+    # blends to grey. Mirroring the ladder keeps every junction between
+    # neighbours, so the frame stays clean at every size.
+    ring = cols + list(reversed(cols[:-1]))
+    g = QtGui.QConicalGradient(QtCore.QPointF(size / 2.0, size / 2.0), 90.0)
+    last = len(ring) - 1
+    for i, c in enumerate(ring):
+        g.setColorAt(i / float(last), c)
+    bw = max(_RUNG_FRAME_PX, round(size / 24))
+    pen = QtGui.QPen(QtGui.QBrush(g), bw)
+    pen.setJoinStyle(QtCore.Qt.MiterJoin)
+    p.setPen(pen)
+    p.setBrush(QtCore.Qt.NoBrush)
+    p.drawRect(QtCore.QRectF(bw / 2.0, bw / 2.0, size - bw, size - bw))
     p.end()
     return pm
 
@@ -487,10 +546,11 @@ def tile(sheet: str | None, id_: str | None, size: int, accent: str,
     pixmap_cropped).
 
     A weapon the game can hand out at more than one rung (see `weapon_rungs`)
-    also wears its rung frame, one full-strength segment per rung around the
-    edge, so one tile carries the tiers a single-colour tile used to need
-    three of. `rungs` overrides which rungs are marked (a caller that knows
-    the reading states it); None derives them from the item id.
+    wears a tier RING instead of the single-rarity border: one continuous
+    blend through its rungs' colours around the whole edge, so one tile
+    carries the tiers a single-colour tile used to need three of. `rungs`
+    overrides which rungs are marked (a caller that knows the reading states
+    it); None derives them from the item id.
 
     `bg_alpha`/`border_alpha` override the tint strengths and DEFAULT TO THE
     VALUES ABOVE, so every existing caller is byte-identical. They exist for
@@ -509,9 +569,9 @@ def tile(sheet: str | None, id_: str | None, size: int, accent: str,
     bg = QtGui.QColor(accent); bg.setAlpha(bg_alpha)   # ~18%
     p.setBrush(bg)
     if len(marks) > 1:
-        # No single-colour border: the rung frame IS the border.
+        # No single-colour border: the tier ring (drawn over, below) IS the
+        # border, so the frame itself states every rung.
         p.setPen(QtCore.Qt.NoPen)
-        p.drawRect(QtCore.QRectF(0, 0, size, size))
     else:
         bd = QtGui.QColor(accent); bd.setAlpha(border_alpha)   # ~55%
         p.setPen(QtGui.QPen(bd, 1))
@@ -523,9 +583,8 @@ def tile(sheet: str | None, id_: str | None, size: int, accent: str,
             g = pixmap(sheet, id_, size - 4)
         p.drawPixmap((size - g.width()) // 2, (size - g.height()) // 2, g)
     if len(marks) > 1:
-        # OVER the tile: the interior is transparent and the sprite sits
-        # padded inside the frame, so the art is untouched and the edge
-        # states the tiers.
+        # OVER the tile: the interior is transparent, so only the ring lands —
+        # the sprite keeps its own colours under it.
         p.drawPixmap(0, 0, rung_mark(size, marks))
     p.end()
     return pm

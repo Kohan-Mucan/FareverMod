@@ -16,6 +16,8 @@ from ..constants import (
     OFF_DPS_RESULT_TARGET, OFF_DPS_RESULT_AMOUNT, OFF_DPS_RESULT_KILL,
     OFF_DPS_RESULT_CRITICAL, OFF_DPS_RESULT_AFFINITY,
     OFF_DPS_SKILL_ID, OFF_DPS_SKILL_OWNER,
+    OFF_DPS_INFO_AMOUNT, OFF_DPS_INFO_TARGET, OFF_DPS_INFO_CRITICAL,
+    OFF_DPS_INFO_TYPE_NAME,
     OFF_DPS_DISPLAY_TYPE_NAME, OFF_DPS_HEAL_DISPLAY_TYPE_NAME, OFF_DPS_RESULT_TYPE_NAME,
     HOBJ,
 )
@@ -124,16 +126,88 @@ def _small_rw_ranges(proc: Proc, cap: int = MAX_RW_REGION) -> list[tuple[int, in
     """Committed PAGE_READWRITE regions up to `cap` bytes, as (base, len)."""
     try:
         return [(b, s) for b, s, p, w in proc.regions()
-                if w and p == 0x04 and s <= cap]
+                if w and s <= cap]
     except Exception:
         return []
+# The runtime type table: hl_code_read allocates every hl_type of a module in
+# ONE contiguous array, so a class is always a few MiB from any other type.
+# The class NAME strings, on the other hand, are a separate allocation and can
+# be gigabytes away (live 2026-12-04: type at 0x2271e258230, name at
+# 0x800201e378 -- 1.8 TB). That is why the name-ref walk below can find the
+# name AND the hl_type_obj and then no hl_type at all: its +-128 MiB
+# back-reference window cannot span a terabyte, and the cold reader disables
+# the full-process sweep. Anchoring on a known TYPE (the local hero's, read
+# from instance[+0]) turns the same locate into a ~1 s window scan.
+TYPE_TABLE_WINDOW = 8 << 20      # +-8 MiB around the anchor type
+TYPE_TABLE_CHUNK = 1 << 20       # read size for the window walk
+
+
+def find_type_in_table(proc: Proc, hl: Hl, class_name: str,
+                       table_anchor: int, window: int = TYPE_TABLE_WINDOW
+                       ) -> int | None:
+    """Locate a class INSIDE the runtime type table, anchored on a known type.
+
+    Walks only the `+window` window around `table_anchor`, matching HOBJ headers
+    and validating each by its runtime class NAME - the same test every other
+    locate uses, so a shifted window can only miss, never return a wrong type.
+    """
+    if not proc.has_scan or not is_ptr(table_anchor):
+        return None
+    lo = max(0, table_anchor - window)
+    hi = table_anchor + window
+    try:
+        # Clip to the window on BOTH ends: a region can start far below `lo`
+        # (the type table sits inside a multi-MiB heap region), and reading it
+        # from its base would scan megabytes for a 1 MiB window.
+        ranges = []
+        for b, s, _p, _w in proc.regions():
+            start = max(b, lo)
+            end = min(b + s, hi)
+            if end > start:
+                ranges.append((start, end - start))
+    except (ProcError, OSError):
+        return None
+    for base, size in ranges:
+        off = 0
+        while off < size:
+            n = min(size - off, TYPE_TABLE_CHUNK)
+            raw = proc.try_read(base + off, n)
+            off += n
+            if raw is None or len(raw) < 16:
+                continue
+            # HOBJ is a tiny int: an aligned i32 equal to it is a rarity, so
+            # unpacking the chunk and filtering costs one C-level pass and
+            # leaves a handful of candidates to validate by name.
+            count = len(raw) // 4
+            try:
+                words = struct.unpack("<%di" % count, raw[:count * 4])
+            except struct.error:
+                continue
+            for i, w in enumerate(words):
+                if w != HOBJ:
+                    continue
+                cand = base + off - n + i * 4
+                try:
+                    if hl.type_name(cand) == class_name:
+                        return cand
+                except (ProcError, OSError, OverflowError, ValueError):
+                    continue
+    return None
+
+
 def find_type_by_name(proc: Proc, hl: Hl, class_name: str,
                       anchor_addr: int | None = None,
                       max_hits: int = 16,
-                      allow_wide: bool = True) -> int | None:
+                      allow_wide: bool = True,
+                      table_anchor: int | None = None) -> int | None:
     """Locate an hl_type without blocking on cold heaps unless allowed."""
     if not proc.has_scan:
         return None
+    # 0. The runtime type table first: one known type makes every class a
+    # ~1 s window scan, with no dependence on where the NAME string lives.
+    tp = find_type_in_table(proc, hl, class_name, table_anchor or 0)
+    if tp is not None:
+        return tp
     needle = _utf16z(class_name)
 
     try:
@@ -151,7 +225,7 @@ def find_type_by_name(proc: Proc, hl: Hl, class_name: str,
 
     # 2. Fast path: small RW metadata regions (skips cold multi-GB heap).
     if not names and all_regs:
-        small_rw = [(b, s) for b, s, p, w in all_regs if w and p == 0x04 and s <= 0x2000000]
+        small_rw = [(b, s) for b, s, p, w in all_regs if w and s <= 0x2000000]
         if small_rw:
             names = proc.find_bytes_in(needle, small_rw, align=2, max_hits=4)
 
@@ -162,6 +236,7 @@ def find_type_by_name(proc: Proc, hl: Hl, class_name: str,
         names = proc.find_bytes(needle, align=2, rw_only=True, max_hits=max_hits)
     if not names and allow_wide:
         names = proc.find_bytes(needle, align=2, rw_only=False, max_hits=max_hits)
+
     if not names:
         return None
 
@@ -218,6 +293,7 @@ class DamageReader:
     CLASS = OFF_DPS_DISPLAY_TYPE_NAME
     HEAL_CLASS = OFF_DPS_HEAL_DISPLAY_TYPE_NAME
     RESULT_CLASS = OFF_DPS_RESULT_TYPE_NAME
+    INFO_CLASS = OFF_DPS_INFO_TYPE_NAME
 
     # Reflection names per semantic; a runtime name match beats the constant.
     _DISPLAY_FIELDS = ("dmg", "result", "damageResult", "damage", "payload")
@@ -248,6 +324,10 @@ class DamageReader:
         self._heal_type_ptr: int | None = None
         self._type_hint: str | None = (type_hint
                                        or os.environ.get("FAREVER_DMG_TYPE"))
+        # A known hl_type* in the runtime type table (the local hero's own),
+        # resolved lazily: the one type pointer a cold reader can read without
+        # any scan, and every other class is a few MiB from it.
+        self._table_anchor_ptr: int | None = None
         # st.skill.DamageResult payload; trusted only when its header matches.
         self._result_type_ptr: int | None = None
         self._result_type_hint: str | None = (
@@ -301,6 +381,8 @@ class DamageReader:
         self._offs: dict[str, tuple[int | None, bool]] = {}
         self._res_offsets: dict[int, dict[str, tuple[int | None, bool]]] = {}
         self._kind_offsets: dict[int, tuple[int | None, bool]] = {}
+        self._skill_slot: dict[int, tuple[int | None, str]] = {}
+        self._fields_logged: set[int] = set()
         self._caster_offsets: dict[int, tuple[int | None, bool]] = {}
         # type ptrs verified as hashlink String (guards wrong-offset decodes).
         self._str_ok: set[int] = set()
@@ -315,10 +397,42 @@ class DamageReader:
         self._last_log_ts: float = 0.0
 
     # --- calibration gate -------------------------------------------------
-    @staticmethod
-    def calibrated() -> bool:
-        return None not in (OFF_DPS_DISPLAY_DAMAGE, OFF_DPS_RESULT_AMOUNT,
-                            OFF_DPS_RESULT_TARGET)
+    def calibrated(self) -> bool:
+        # Reflection supplies the offsets now (the game's runtime field
+        # table), so the capability gate is process access - not the old
+        # packed constants, which are gone because they read the wrong
+        # slots (packed Bool 4 / Dyn 16 walk).
+        return self.proc.has_scan
+
+    def _hint_address(self, hint: str) -> int | None:
+        """Resolve a SAVED type hint to an address in THIS process.
+
+        A plain hex value is a heap address from an older launch: ASLR moves
+        it, so on the next process it is always stale (live 2026-12-04:
+        `FAREVER_DMG_TYPE hint stale (class mismatch)` on every restart).
+        A `@` form is an OFFSET from the local hero's own hl_type pointer
+        (`instance + 0`), which survives a restart: the loader builds the
+        same type array in the same order, and the caller validates the
+        result by NAME before using it, so a shifted layout degrades to the
+        scan instead of a wrong read.
+        """
+        h = (hint or "").strip()
+        if not h:
+            return None
+        try:
+            if h.startswith("@"):
+                delta = int(h[1:], 0)
+                hero = self.my_hero
+                if not hero or not is_ptr(hero):
+                    return None
+                anchor = self.hl.ptr(hero)      # instance + 0 -> hl_type*
+                if not is_ptr(anchor):
+                    return None
+                cand = anchor + delta
+                return cand if is_ptr(cand) else None
+            return int(h, 0)
+        except (ProcError, OSError, ValueError):
+            return None
 
     @staticmethod
     def _debug() -> bool:
@@ -349,20 +463,119 @@ class DamageReader:
             self._offs["dmg"] = off
         return off
 
+    def _skill_field(self, res_type: int | None) -> tuple[int | None, str]:
+        """(offset, live field name) of the payload's skill slot.
+
+        The fixed aliases (`baseSkill`, `skill`, `skillId`, `castSkill`) cover
+        the shipped layouts. When a build renames the slot none of them match,
+        every hit lands on ONE "Unknown" row - which is what the Dec-2026 build
+        does. Reflection on the payload's own type closes that: any field whose
+        name mentions "skill" is the slot, whatever it is called this patch.
+
+        When the type names no such field the payload genuinely has no skill
+        slot (the name lives elsewhere), and the whole field table is logged
+        once so the next run says where - no guessing, no borrowed offset.
+        """
+        if res_type in self._skill_slot:
+            return self._skill_slot[res_type]
+        hit: tuple[int | None, str] = (None, "")
+        if res_type:
+            for n in self._SKILL_FIELDS:
+                try:
+                    off = self.hl.field_offset(res_type, n)
+                except (ProcError, OSError):
+                    off = None
+                if off:
+                    hit = (off, n)
+                    break
+            if hit[0] is None:
+                try:
+                    names = self.hl.field_names(res_type)
+                except (ProcError, OSError):
+                    names = []
+                for n in names:
+                    if "skill" not in n.lower():
+                        continue
+                    try:
+                        off = self.hl.field_offset(res_type, n)
+                    except (ProcError, OSError):
+                        off = None
+                    if off:
+                        hit = (off, n)
+                        break
+        self._skill_slot[res_type] = hit
+        if self._debug() and res_type and res_type not in self._fields_logged:
+            self._fields_logged.add(res_type)
+            try:
+                cls = self.hl.type_name(res_type) or "?"
+            except (ProcError, OSError):
+                cls = "?"
+            if hit[0]:
+                self._log(f"skill slot on {cls}: {hit[1]} @{hit[0]:#x}")
+            else:
+                self._log(f"no skill slot on {cls}; fields: "
+                          + self._field_table(res_type))
+        return hit
+
+    def _field_table(self, type_ptr: int) -> str:
+        """`name@0xoff:Type` for every field of a live hl_type."""
+        try:
+            names = self.hl.field_names(type_ptr)
+        except (ProcError, OSError):
+            return "<unreadable>"
+        out: list[str] = []
+        for n in names:
+            try:
+                off = self.hl.field_offset(type_ptr, n)
+            except (ProcError, OSError):
+                off = None
+            try:
+                ftp = self.hl.field_type_ptr(type_ptr, n)
+                tn = self.hl.type_name(ftp) if ftp else None
+            except (ProcError, OSError):
+                tn = None
+            where = f"0x{off:x}" if off else "?"
+            out.append(f"{n}@{where}:{tn or '?'}")
+        return ", ".join(out)
+
     def _result_offsets(self, res_type: int | None) -> dict[str, tuple[int | None, bool]]:
         """Field offsets for the header-verified DamageResult type."""
         if res_type in self._res_offsets:
             return self._res_offsets[res_type]
-        offs = {
-            "amount": self._first_field(res_type, self._AMOUNT_FIELDS, OFF_DPS_RESULT_AMOUNT),
-            "kill": self._first_field(res_type, self._KILL_FIELDS, OFF_DPS_RESULT_KILL),
-            "crit": self._first_field(res_type, self._CRIT_FIELDS, OFF_DPS_RESULT_CRITICAL),
-            "source": self._first_field(res_type, self._SOURCE_FIELDS, OFF_DPS_RESULT_SERVER_SOURCE),
-            "target": self._first_field(res_type, self._TARGET_FIELDS, OFF_DPS_RESULT_TARGET),
-            "skill": self._first_field(res_type, self._SKILL_FIELDS, OFF_DPS_RESULT_BASE_SKILL),
-            "affinity": self._first_field(res_type, self._AFFINITY_FIELDS,
-                                          OFF_DPS_RESULT_AFFINITY),
-        }
+        try:
+            _cls = self.hl.type_name(res_type) if res_type else ""
+        except (ProcError, OSError):
+            _cls = ""
+        if _cls == self.INFO_CLASS:
+            # Dec-2026 build: floaties carry a DamageInfo payload, not a
+            # DamageResult. Reflection-first like below; the fallbacks are
+            # the live-verified slots (amount f64@0x20 = landed hits).
+            # kill/skill/source have no known Info slot: None, never a
+            # borrowed Result offset (a wrong fallback forges kill flags
+            # and caster pointers out of unrelated bytes).
+            sk_off, sk_name = self._skill_field(res_type)
+            offs = {
+                "amount": self._first_field(res_type, self._AMOUNT_FIELDS, OFF_DPS_INFO_AMOUNT),
+                "kill": self._first_field(res_type, self._KILL_FIELDS, None),
+                "crit": self._first_field(res_type, self._CRIT_FIELDS, OFF_DPS_INFO_CRITICAL),
+                "source": self._first_field(res_type, self._SOURCE_FIELDS, None),
+                "target": self._first_field(res_type, self._TARGET_FIELDS, OFF_DPS_INFO_TARGET),
+                "skill": (sk_off, bool(sk_name)),
+                "affinity": self._first_field(res_type, self._AFFINITY_FIELDS, None),
+            }
+        else:
+            sk_off, sk_name = self._skill_field(res_type)
+            offs = {
+                "amount": self._first_field(res_type, self._AMOUNT_FIELDS, OFF_DPS_RESULT_AMOUNT),
+                "kill": self._first_field(res_type, self._KILL_FIELDS, OFF_DPS_RESULT_KILL),
+                "crit": self._first_field(res_type, self._CRIT_FIELDS, OFF_DPS_RESULT_CRITICAL),
+                "source": self._first_field(res_type, self._SOURCE_FIELDS, OFF_DPS_RESULT_SERVER_SOURCE),
+                "target": self._first_field(res_type, self._TARGET_FIELDS, OFF_DPS_RESULT_TARGET),
+                "skill": (sk_off if sk_off else OFF_DPS_RESULT_BASE_SKILL,
+                          bool(sk_name)),
+                "affinity": self._first_field(res_type, self._AFFINITY_FIELDS,
+                                              OFF_DPS_RESULT_AFFINITY),
+            }
         self._res_offsets[res_type] = offs
         if self._debug():
             self._log(f"DamageResult type@{'0x%x' % res_type if res_type else '?'}: "
@@ -382,13 +595,36 @@ class DamageReader:
     def type_ptr(self) -> int | None:
         return self._type_ptr
 
+    def _table_anchor(self) -> int | None:
+        """The local hero's own hl_type* - a cold table anchor, cached once found.
+
+        The hero is located by name (the player locator), and HL stores its
+        type at instance[+0], so this is one read in a working process. A
+        missing/unreadable hero returns None (the name walk still runs), which
+        is why this can never break a launch that worked before.
+        """
+        if self._table_anchor_ptr is not None:
+            return self._table_anchor_ptr or None
+        try:
+            hero = self.my_hero
+            if hero and is_ptr(hero):
+                tp = self.hl.ptr(hero)
+                if tp and is_ptr(tp) and self.hl.i32(tp) == HOBJ:
+                    self._table_anchor_ptr = tp
+                    self._log(f"table anchor (hero type) {tp:#x}")
+        except (ProcError, OSError):
+            pass
+        return self._table_anchor_ptr or None
+
     def find_type(self) -> int | None:
         """Locate the DamageDisplay hl_type once (background thread)."""
         if self._type_ptr is not None or not self.proc.has_scan:
             return self._type_ptr
         if self._type_hint:
             try:
-                cand = int(self._type_hint, 0)
+                cand = self._hint_address(self._type_hint)
+                if cand is None:
+                    raise ValueError("hint did not resolve to an address")
                 if self.hl.type_name(cand) == self.CLASS:
                     self._log(f"using FAREVER_DMG_TYPE hint {cand:#x}")
                     self._type_ptr = cand
@@ -399,7 +635,8 @@ class DamageReader:
             self._type_hint = None
         tp = find_type_by_name(
             self.proc, self.hl, self.CLASS,
-            allow_wide=self._allow_wide_type_scan)
+            allow_wide=self._allow_wide_type_scan,
+            table_anchor=self._table_anchor())
         if tp is not None:
             self._log(f"located type {tp:#x}")
             self._type_ptr = tp
@@ -413,7 +650,9 @@ class DamageReader:
             return self._result_type_ptr
         if self._result_type_hint:
             try:
-                cand = int(self._result_type_hint, 0)
+                cand = self._hint_address(self._result_type_hint)
+                if cand is None:
+                    raise ValueError("result-type hint did not resolve")
                 if self.hl.type_name(cand) == self.RESULT_CLASS:
                     self._log(f"using result-type hint {cand:#x}")
                     self._result_type_ptr = cand
@@ -425,7 +664,8 @@ class DamageReader:
         rt = find_type_by_name(
             self.proc, self.hl, self.RESULT_CLASS,
             anchor_addr=self._type_ptr,
-            allow_wide=self._allow_wide_type_scan)
+            allow_wide=self._allow_wide_type_scan,
+            table_anchor=self._table_anchor())
         if rt is not None:
             self._log(f"located result type {rt:#x}")
             self._result_type_ptr = rt
@@ -448,7 +688,8 @@ class DamageReader:
         ht = find_type_by_name(
             self.proc, self.hl, self.HEAL_CLASS,
             anchor_addr=self._type_ptr,
-            allow_wide=self._allow_wide_type_scan)
+            allow_wide=self._allow_wide_type_scan,
+            table_anchor=self._table_anchor())
         if ht is not None:
             self._log(f"located heal type {ht:#x}")
             self._heal_type_ptr = ht
@@ -935,7 +1176,7 @@ class DamageReader:
                     nm = ""
                 is_combat = (nm.startswith("st.skill.")
                              and (nm.endswith("Result") or "Heal" in nm
-                                  or "Shield" in nm))
+                                  or "Shield" in nm or nm == self.INFO_CLASS))
                 if not is_combat:
                     diag["bad_hdr"] += 1
                     continue
@@ -1003,7 +1244,20 @@ class DamageReader:
             sk_off = offs["skill"][0]
             sk = self.hl.ptr(res + sk_off) if sk_off else 0
             if is_ptr(sk):
-                skill = self._skill_name(sk)
+                # Dec-2026 DamageInfo carries the skill as a String object
+                # right on the payload (field `skill` @0x8) - read it
+                # directly. Anything else is a skill object (old path).
+                if self._is_string_obj(sk):
+                    try:
+                        s = self.hl.hl_string(sk)
+                    except (ProcError, OSError):
+                        s = ""
+                    if s and len(s) <= 64:
+                        skill = s
+                    else:
+                        skill = self._skill_name(sk)
+                else:
+                    skill = self._skill_name(sk)
         except (ProcError, OSError):
             skill = "?"
         # Optional: absent/renamed/garbage all read as "", and the hit stands.

@@ -46,6 +46,14 @@ class Hl:
         self.proc = proc
         self._name_cache: dict[int, str | None] = {}
         self._str_cache: dict[int, str | None] = {}
+        # String-object classification (is/not a String), cached by object
+        # pointer. The element walk asks this of the id and the visual-state
+        # slot of every element on every walk; re-deriving it cost 223 process
+        # reads of 226 in a walk (146 elements, ~1,500 reads/s at 6.7 walks/s,
+        # measured 2026-12-04) for an answer that cannot change for a given
+        # object - the same pointer-stability assumption `_str_cache` above
+        # already makes.
+        self._str_obj_cache: dict[int, bool] = {}
         self._anc_cache: dict[int, frozenset[str]] = {}
         self._field_off_cache: dict[tuple[int, str], int | None] = {}
         self._field_type_cache: dict[tuple[int, str], int | None] = {}
@@ -62,26 +70,30 @@ class Hl:
     def u64(self, addr: int) -> int:
         try:
             return self.proc.u64(addr)
-        except OSError as e:
+        except (OSError, OverflowError, ValueError) as e:
+            # An out-of-range address is an unreadable one: the native backend
+            # raises OverflowError ("int too big to convert") where pymem
+            # raises OSError, so a garbage pointer must fail the same way or
+            # it escapes every `except ProcError` candidate guard.
             raise ProcError(str(e)) from e
 
     def i32(self, addr: int) -> int:
         try:
             return self.proc.i32(addr)
-        except OSError as e:
+        except (OSError, OverflowError, ValueError) as e:
             raise ProcError(str(e)) from e
 
     def u8(self, addr: int) -> int:
         """One raw byte (the Haxe `Bool` / Int8 fields, e.g. ent.Unit.isInCombat)."""
         try:
             return self.proc.read(addr, 1)[0]
-        except OSError as e:
+        except (OSError, OverflowError, ValueError) as e:
             raise ProcError(str(e)) from e
 
     def f64(self, addr: int) -> float:
         try:
             return self.proc.f64(addr)
-        except OSError as e:
+        except (OSError, OverflowError, ValueError) as e:
             raise ProcError(str(e)) from e
 
     # --- type / class ----------------------------------------------------
@@ -285,7 +297,7 @@ class Hl:
         # Read the byte offset from the concrete type's runtime layout table.
         try:
             # Re-resolve the concrete type in case the original was HNULL-wrapped.
-            concrete_tp = self._unwrap_type(type_ptr)[0]
+            concrete_tp, kind = self._unwrap_type(type_ptr)
             obj_ptr = self.u64(concrete_tp + 8)
             rt = self.u64(obj_ptr + TO_RUNTIME)
             if not is_ptr(rt):
@@ -301,9 +313,19 @@ class Hl:
         if offsets is None or gidx >= len(offsets):
             return None
         off = offsets[gidx]
-        # The offset must be a real field slot (>0; slot 0 is the hl_type*) and,
-        # when the instance size is sane, lie inside the instance.
-        if off <= 0 or (0 < size < (1 << 20) and off + HL_WSIZE > size):
+        # A HSTRUCT has no per-instance hl_type* slot, so its fields start at
+        # byte 0 while the runtime offset table (shared with objects) counts
+        # that 8-byte slot. LIVE 2026-12-04: on st.skill.DamageInfo (a struct)
+        # the unshifted table read `source` where `amount` really was (51555),
+        # one pointer late for every field.
+        if kind == _HSTRUCT:
+            off -= HL_WSIZE
+        # The offset must be a real field slot (0 only for a struct's first
+        # field; 0 on an object is the hl_type*) and, when the instance size
+        # is sane, lie inside the instance.
+        if off < 0 or (off == 0 and kind != _HSTRUCT):
+            return None
+        if 0 < size < (1 << 20) and off + HL_WSIZE > size:
             return None
         return off
 
@@ -333,6 +355,37 @@ class Hl:
         return None
 
     # --- strings ---------------------------------------------------------
+    def is_string_obj(self, strobj: int | None) -> bool:
+        """True when `strobj` really is a String instance — resolved once.
+
+        The batched-block fast path of the element walk trusts the heap's own
+        +0 type pointer instead of paying a full class_of; class_of (also used
+        on the slow path) is stricter and remains the tie-breaker. Both cost
+        process reads, so the verdict is cached by pointer: a String object's
+        class never changes, and `hl_string` already caches its decoded text
+        per pointer on the same assumption.
+        """
+        if not is_ptr(strobj):
+            return False
+        cached = self._str_obj_cache.get(strobj)
+        if cached is not None:
+            return cached
+        val = self._classify_string_obj(strobj)
+        self._str_obj_cache[strobj] = val
+        return val
+
+    def _classify_string_obj(self, strobj: int) -> bool:
+        try:
+            tp = self.ptr(strobj)
+        except ProcError:
+            return False
+        if not is_ptr(tp):
+            return False
+        try:
+            return self.type_is_a(tp, "String") or self.class_of(strobj) == "String"
+        except ProcError:
+            return False
+
     def hl_string(self, strobj: int | None) -> str | None:
         if not is_ptr(strobj):
             return None

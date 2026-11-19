@@ -52,8 +52,12 @@ def _attach_capture_mode(requested: str, bridge: dict) -> tuple[str, bool]:
     proxy can still boot.
     """
     mode = (requested or "proxy").strip().lower()
-    if mode not in ("proxy", "injector", "memory"):
+    if mode not in ("proxy", "injector", "memory", "off"):
         mode = "proxy"
+    if mode == "off":
+        # "Don't use any" outranks the proxy question: a DLL left in the game
+        # folder must not be forced back on a user who disabled capture.
+        return "off", False
     proxy_present = bool(
         bridge.get("proxy_in_game_dir")
         or (bridge.get("detected") and bridge.get("option") == 1)
@@ -549,6 +553,9 @@ class GameAttachmentController(InjectWatchdogMixin, QtCore.QObject):
                 self.log.emit(f"Combat Bridge: {bridge['status_summary']}")
             elif dps_mode == "memory":
                 self.log.emit("Combat Bridge: Option 3 (Memory Reader fallback active, no DLL required).")
+            elif dps_mode == "off":
+                self.log.emit("Combat Bridge: DPS capture is off — no engine "
+                              "attached (Settings > DPS).")
 
         self._located_fail_logged = False
         # Clear a GO flag a previous session left behind BEFORE any locate can
@@ -731,7 +738,32 @@ class GameAttachmentController(InjectWatchdogMixin, QtCore.QObject):
             except Exception:
                 dp = rp = None
             if dp and rp:
-                d_hex, r_hex = f"{dp:#x}", f"{rp:#x}"
+                # Save a RESTART-STABLE hint: an offset from the local hero's
+                # own hl_type pointer (`instance + 0`), not a heap address.
+                # A plain address is always stale on the next launch (ASLR) -
+                # live 2026-12-04: `FAREVER_DMG_TYPE hint stale (class
+                # mismatch)` on every restart. The reader validates the name
+                # before using a hint, so a moved layout falls back to the
+                # scan instead of reading a wrong slot.
+                anchor = None
+                try:
+                    hero = None
+                    for name in ("player_address", "hero_address",
+                                 "local_hero_address"):
+                        fn = getattr(self.model, name, None)
+                        if callable(fn):
+                            hero = fn()
+                            if hero:
+                                break
+                    if hero:
+                        anchor = self.proc.u64(hero)
+                except Exception:
+                    anchor = None
+                if anchor:
+                    d_hex = f"@{dp - anchor:+#x}"
+                    r_hex = f"@{rp - anchor:+#x}"
+                else:
+                    d_hex, r_hex = f"{dp:#x}", f"{rp:#x}"
                 if (self.s.dmg_display_type != d_hex
                         or self.s.dmg_result_type != r_hex):
                     self.s.dmg_display_type = d_hex

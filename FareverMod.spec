@@ -307,12 +307,19 @@ a.datas = _trim_qt_datas(a.datas)
 
 pyz = PYZ(a.pure)
 
+# One-folder, not one-file: the bootloader below is the SAME exe, but the
+# payload lives beside it in _internal\ instead of inside it. A one-file exe
+# writes the whole ~65 MB bundle to %TEMP%\_MEIxxxxxx on EVERY launch and
+# deletes it on exit (leftovers if killed), which measured ~2.25 s to the first
+# painted window against ~0.79 s for this layout on the same machine, and is
+# also the package's only per-launch disk write churn. Nothing in the app
+# depends on one-file: run.py resolves frozen paths from sys.executable's
+# folder, and the updater only notifies.
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name="FareverMod",
     debug=False,
     bootloader_ignore_signals=False,
@@ -327,4 +334,115 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon="assets/app_icon.ico",
+)
+
+# COLLECT, except it never rewrites a bundled file that is already identical.
+#
+# Stock COLLECT wipes its output folder and copies every bundle entry again on
+# each build - ~72 MB of Qt/Python DLLs that did not change - because its
+# _check_guts() always says "rebuild" just to clean the output folder. This
+# subclass keeps the folder, skips the copy when the destination is already
+# byte-identical (size first, then a chunked compare), and then deletes anything
+# under _internal\ that is no longer part of the TOC so the folder still matches
+# the build exactly. Cost of a skipped file is a read of both copies, not a
+# write.
+#
+# The output is dist\ ITSELF (COLLECT name="."), so dist\FareverMod.exe and
+# dist\_internal\ ARE the build and the same copies are reused build after
+# build. Anything else in dist\ (archives, moddata, dev-moddata) is left alone:
+# pruning is limited to _internal\, which only ever holds bundled files.
+#
+# It reaches into PyInstaller's private helpers (pinned to pyinstaller==6.20.0
+# in requirements-build.txt): _make_clean_directory is replaced for the duration
+# of the copy loop so nothing is deleted up front, and shutil.copyfile is
+# wrapped because the copy loop resolves it at call time.
+class _ReuseCollect(COLLECT):
+    def assemble(self):
+        import shutil
+
+        from PyInstaller.building import api as _api
+        from PyInstaller.building import utils as _utils
+
+        reused = written = 0
+        _orig_copyfile = shutil.copyfile
+
+        def _identical(src, dst):
+            if os.path.getsize(src) != os.path.getsize(dst):
+                return False
+            with open(src, "rb") as fsrc, open(dst, "rb") as fdst:
+                while True:
+                    chunk = fsrc.read(1 << 20)
+                    if chunk != fdst.read(1 << 20):
+                        return False
+                    if not chunk:
+                        return True
+
+        def _copy(src, dst, *args, **kwargs):
+            nonlocal reused, written
+            if os.path.isfile(dst):
+                try:
+                    if _identical(src, dst):
+                        reused += 1
+                        return dst
+                except OSError:
+                    pass
+            written += 1
+            return _orig_copyfile(src, dst, *args, **kwargs)
+
+        # Same paths COLLECT.assemble() builds: the exe and the archive(s) at the
+        # root, everything else under _internal\.
+        expected = set()
+        for dest_name, _src_name, typecode in self.toc:
+            if typecode in ("DEPENDENCY", "SYMLINK"):
+                continue
+            if typecode in ("EXECUTABLE", "PKG"):
+                dest = os.path.join(self.name, dest_name)
+            else:
+                dest = os.path.join(self.name, self.contents_directory or "", dest_name)
+            expected.add(os.path.normcase(os.path.normpath(dest)))
+
+        _utils._check_path_overlap(self.name)
+        os.makedirs(self.name, exist_ok=True)
+        _orig_clean = _api._make_clean_directory
+        _api._make_clean_directory = lambda path: os.makedirs(path, exist_ok=True)
+        shutil.copyfile = _copy
+        try:
+            super().assemble()
+        finally:
+            shutil.copyfile = _orig_copyfile
+            _api._make_clean_directory = _orig_clean
+
+        # Prune only the contents directory: (name=".") writes into dist\ next
+        # to user files (archives, moddata\) that must never be touched.
+        stale = 0
+        contents = os.path.join(self.name, self.contents_directory or "")
+        for root, _dirs, files in os.walk(contents):
+            for fname in files:
+                path = os.path.normcase(os.path.normpath(os.path.join(root, fname)))
+                if path not in expected:
+                    os.remove(os.path.join(root, fname))
+                    stale += 1
+        for root, dirs, _files in os.walk(contents, topdown=False):
+            for dname in dirs:
+                try:
+                    os.rmdir(os.path.join(root, dname))
+                except OSError:
+                    pass
+
+        print(
+            f"COLLECT reuse: {reused} file(s) already identical and left alone, "
+            f"{written} written, {stale} stale file(s) removed"
+        )
+
+
+# name="." puts the bundle in dist\ itself: FareverMod.exe beside _internal\,
+# which is also the folder the release archive is made from, so the build never
+# has to be copied or renamed before it is zipped.
+coll = _ReuseCollect(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    name=".",
 )

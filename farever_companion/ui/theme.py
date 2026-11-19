@@ -167,6 +167,10 @@ ORE_COLOR = {
     "iron": "#8c7365",
     "ironore": "#8c7365",
     "iron ore": "#8c7365",
+    # Z4 ores: no atlas sprite exists for these, so the per-type tint is
+    # what distinguishes Chrome and Frostite from generic grey ore.
+    "chrome": "#9fb0c0",
+    "frostite": "#7fd3e6",
 }
 
 # Per-plant text color, sampled from the flower atlas sprite (single "flower"
@@ -177,6 +181,13 @@ FLOWER_COLOR = {
     "madrigold": "#8d653e",
     "zealotus": "#c34627",
     "ancientthyme": "#584725",
+    # Z4 (Obral Summit) plants - same reason as the ores above: the colour
+    # is the only thing telling these apart in the picker.
+    "everweiss": "#cfe3f2",
+    "arnica": "#e0a93c",
+    "tulipear": "#e2739b",
+    "peppermint": "#5cc9a7",
+    "birdock": "#9a7bc8",
 }
 
 
@@ -192,6 +203,78 @@ def with_alpha(hex_color: str, alpha: int) -> str:
     h = hex_color.lstrip("#")
     r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
     return f"rgba({r},{g},{b},{alpha / 255:.3f})"
+
+
+def _luminance(hex_color: str) -> float:
+    """Perceived brightness (0..1) of a `#rrggbb` colour.
+
+    The sRGB luma weights, not the gamma-corrected relative luminance: this
+    only has to answer "is this fill light or dark", and it matches what the
+    eye reads on the charcoal panels.
+    """
+    h = (hex_color or "").lstrip("#")
+    try:
+        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    except (ValueError, IndexError):
+        return 0.0
+    return (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+
+
+def readable_color(hex_color: str, min_lum: float = 0.42) -> str:
+    """`hex_color` mixed toward white until it is at least `min_lum` bright.
+
+    Several gatherable colours are deliberately dark (Lavendula `#5c3574`,
+    AncientThyme `#584725`) and disappear as text or as a fill on the charcoal
+    panels. Mixing toward white keeps the hue while making the chip legible -
+    the reported "hard to see what is collected".
+    """
+    h = (hex_color or "").lstrip("#")
+    if len(h) != 6:
+        return hex_color or MUTED
+    try:
+        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    except ValueError:
+        return hex_color or MUTED
+    lum = _luminance(hex_color)
+    if lum >= min_lum:
+        return f"#{r:02x}{g:02x}{b:02x}"
+    k = (min_lum - lum) / (1.0 - lum)
+    r, g, b = (round(c + (255 - c) * k) for c in (r, g, b))
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def text_on_fill(hex_color: str) -> str:
+    """Near-black or near-white, whichever reads on a solid `hex_color`."""
+    return BG if _luminance(hex_color) >= 0.38 else TEXT
+
+
+def multi_chip_qss(col: str | None = None, compact: bool = False) -> str:
+    """The Layers > Herbs & Ores chip style: checked is a FILLED tile.
+
+    These chips are coloured with their own type colour, and several of those
+    are dark. Drawn as coloured text on the charcoal card - what this style
+    used to do - a ticked and an unticked chip looked almost the same, the
+    reported "hard to see what is collected". Now the checked chip is a solid
+    fill of its (lightened enough to read) colour with contrasting text and
+    heavier weight, and the unticked one is just an outline with quieter text:
+    the fill itself carries the state, so reading the colours is not required.
+    Used by the type row and the small size row under it (`compact`).
+    """
+    base = col or MUTED
+    fill = readable_color(base, 0.36)
+    pad = "2px 6px" if compact else "6px 10px"
+    size = "11px" if compact else "12px"
+    return (
+        f"QPushButton#SegmentBtn {{ background: transparent; "
+        f"border: 1px solid {with_alpha(base, 90)}; padding: {pad}; "
+        f"color: {readable_color(base, 0.62)}; font-size: {size}; "
+        f"font-weight: 600; min-height: 0px; border-radius: 4px; }}"
+        f"QPushButton#SegmentBtn:hover {{ background: {with_alpha(base, 28)}; "
+        f"border-color: {fill}; color: {readable_color(base, 0.74)}; }}"
+        f"QPushButton#SegmentBtn:checked {{ background: {fill}; "
+        f"border: 1px solid {fill}; color: {text_on_fill(fill)}; "
+        f"font-weight: 800; }}"
+        f"QPushButton#SegmentBtn:checked:hover {{ background: {fill}; }}")
 
 
 # --- shared button QSS -----------------------------------------------------

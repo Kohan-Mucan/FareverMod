@@ -81,7 +81,12 @@ class DungeonView(QtWidgets.QScrollArea):
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(8)
 
-        groups = idata.dungeon_drop_groups()
+        # the five item-sheet set families, then the Z4 dungeons grouped by
+        # their REAL factions (Swarowl / Bagon — "Obral Summit" is the zone,
+        # not a faction). Both families carry real Rare set pieces, one pool
+        # per faction (so their dungeons share them); what the dump lacks is
+        # the pool size, so no per-piece odds — see sources.Z4_POOL_NOTE
+        groups = tuple(idata.dungeon_drop_groups()) + idata.z4_dungeon_groups()
         self._groups = {g["faction"]: g for g in groups}
         self._rows: dict[str, QtWidgets.QFrame] = {}
         # vendor lines, kept out of _rows on purpose: they are not clickable
@@ -353,6 +358,19 @@ class DungeonView(QtWidgets.QScrollArea):
         nm.setWordWrap(True)
         nm.setFocusPolicy(QtCore.Qt.NoFocus)
         nm.setTextInteractionFlags(QtCore.Qt.NoTextInteraction)
+        # EVERY dungeon the boss guards rides the row's tooltip: the row is
+        # the boss's own drops, and the pane's dungeon grid is where the
+        # names are drawn — a row like "Mary’Lyn Monrowl" would otherwise
+        # never say Gustwind Canyon anywhere on the page, and a boss with a
+        # second door (Yet'Ina: Crystalline Galleries + Yetina's Den) would
+        # show only the first
+        doors = tuple(b.get("doors") or ())
+        if not doors and b.get("dungeon"):
+            doors = (b["dungeon"],)
+        if doors:
+            names = "  ·  ".join(doors)
+            nm.setToolTip(f"{names} · level {b.get('level') or '?'}")
+            row.setToolTip(f"{names} · drops from {b['boss']}")
         h.addWidget(nm, 2)
         for wid in b["weapons"]:
             # this tab shows both tiers at once — the Rarity rail is hidden

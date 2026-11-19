@@ -54,11 +54,12 @@ Live Diagnostics card."""
     def _build_dps_engine_settings(self, v) -> None:
         v.setSpacing(10)
 
-        # 1. Main Section Header
-        v.addWidget(C.SectionHeader("Combat DPS Engine", tag="DATA CAPTURE ARCHITECTURE"))
-
-        # A little extra breathing room under the section header.
-        v.addSpacing(8)
+        # No "Combat DPS Engine / DATA CAPTURE ARCHITECTURE" heading here: the
+        # three option cards say what this page is, and the title line ate a
+        # full band before the first card. The master OFF switch is not here
+        # either — it sits in Option 3's action slot (see
+        # `_build_option3_card`), where a Select button used to be, so the row
+        # of cards keeps one button per slot.
 
         # Single compact 3rd-party DLL notice — one line in the DPS header
         # instead of separate boxes on the Option 1 card and Live Diagnostics.
@@ -212,7 +213,22 @@ Live Diagnostics card."""
             # second.
             worker = getattr(self, "_dps_diag_worker", None)
             if worker is None or not worker.isRunning():
-                self._request_dps_diag_scan(origin="poll")
+                # With the game CLOSED, an open DPS tab used to re-walk and
+                # re-parse every module in the game folder every 5 s for as
+                # long as the tab stayed open (the folder is the only thing
+                # being checked, and a cold folder with a real game install
+                # is slow enough that the first one looked like a hang).
+                # Nothing in that folder changes by itself while the game is
+                # closed: every writer of it (Install, Remove, Scan Folder, a
+                # mode change) calls _refresh_dps_diagnostics directly. So
+                # reuse the landed folder snapshot and only scan again when
+                # there is no snapshot yet or the game is attached (its module
+                # list really does change under a live process).
+                proc = getattr(getattr(self, "model", None), "proc", None)
+                game_attached = bool(getattr(proc, "pid", None)) if proc else False
+                have_snapshot = bool(getattr(self, "_dps_diag_binfo", None))
+                if (not was_visible) or game_attached or not have_snapshot:
+                    self._request_dps_diag_scan(origin="poll")
         self._paint_dps_diagnostics()
 
     def _build_option1_card(self) -> QtWidgets.QFrame:
@@ -535,11 +551,12 @@ Live Diagnostics card."""
 
         lay.addWidget(C.SectionHeader("Live Diagnostics", tag="CONNECTION & IPC STATUS"))
 
-        # Two columns: Status and Active Source get the full-width top rows
-        # (the conflict text is the longest line and shouldn't wrap into a
-        # tall half-width block); the short rows pair up side by side, and
-        # DLL sits next to the feedback cell (which collapses to zero when
-        # empty).
+        # Two columns for EVERY line, three rows deep: Status | Active Source,
+        # UDP Port | Attached Game, DLL Detection | feedback. The feedback
+        # sentence fills the cell beside DLL Detection (it collapses to nothing
+        # when empty), so the card is an even 3/3 instead of 4/2 with one
+        # full-width row. Everything wraps, so a long line wraps inside its
+        # half instead of setting the card's minimum width.
         grid = QtWidgets.QGridLayout()
         grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(4)
@@ -549,12 +566,12 @@ Live Diagnostics card."""
         self._dps_diag_status_lbl = QtWidgets.QLabel("Status: Checking…")
         self._dps_diag_status_lbl.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {theme.TEXT};")
         self._dps_diag_status_lbl.setWordWrap(True)
-        grid.addWidget(self._dps_diag_status_lbl, 0, 0, 1, 2)
+        grid.addWidget(self._dps_diag_status_lbl, 0, 0)
 
         self._dps_diag_source_lbl = QtWidgets.QLabel("Active Source: -")
         self._dps_diag_source_lbl.setStyleSheet(f"font-size: 13px; color: {theme.MUTED};")
         self._dps_diag_source_lbl.setWordWrap(True)
-        grid.addWidget(self._dps_diag_source_lbl, 1, 0, 1, 2)
+        grid.addWidget(self._dps_diag_source_lbl, 0, 1)
 
         self._dps_diag_port_lbl = QtWidgets.QLabel("UDP Port: 127.0.0.1:49152 (Listening)")
         # EVERY label in this card wraps, this one included. An unwrapped label
@@ -566,27 +583,26 @@ Live Diagnostics card."""
         # port text. Wrapped, its minimum is its longest word instead.
         self._dps_diag_port_lbl.setWordWrap(True)
         self._dps_diag_port_lbl.setStyleSheet(f"font-size: 13px; color: {theme.MUTED};")
-        grid.addWidget(self._dps_diag_port_lbl, 2, 0)
+        grid.addWidget(self._dps_diag_port_lbl, 1, 0)
 
         self._dps_diag_pid_lbl = QtWidgets.QLabel("Attached Game: Not attached")
         self._dps_diag_pid_lbl.setStyleSheet(f"font-size: 13px; color: {theme.MUTED};")
         self._dps_diag_pid_lbl.setWordWrap(True)
-        grid.addWidget(self._dps_diag_pid_lbl, 2, 1)
+        grid.addWidget(self._dps_diag_pid_lbl, 1, 1)
 
         self._dps_diag_dll_lbl = QtWidgets.QLabel("DLL Detection: Checking…")
         self._dps_diag_dll_lbl.setStyleSheet(f"font-size: 13px; color: {theme.MUTED};")
         self._dps_diag_dll_lbl.setWordWrap(True)
-        grid.addWidget(self._dps_diag_dll_lbl, 3, 0)
+        grid.addWidget(self._dps_diag_dll_lbl, 2, 0)
 
-        # The inject/uninject result line. Its own full-width row (a sentence
-        # next to "DLL Detection:" would be squeezed into half a card), wrapped
-        # so its length never becomes this card's minimum width, and hidden
-        # until a writer has something to say (see _set_dps_feedback).
+        # The inject/uninject result line, in the cell beside DLL Detection.
+        # Wrapped so its length never becomes this card's minimum width, and
+        # hidden until a writer has something to say (see _set_dps_feedback).
         self._dps_inject_feedback = QtWidgets.QLabel("")
         self._dps_inject_feedback.setStyleSheet("font-size: 12px;")
         self._dps_inject_feedback.setWordWrap(True)
         self._dps_inject_feedback.setVisible(False)
-        grid.addWidget(self._dps_inject_feedback, 4, 0, 1, 2)
+        grid.addWidget(self._dps_inject_feedback, 2, 1)
 
         lay.addLayout(grid)
 
