@@ -354,7 +354,7 @@ def test_weapons_pool_keeps_the_sourced_shop_gear_the_drops_index_sells():
                 and support.is_listable_item(it)
                 and not support.is_hidden_shop_item(it)}
     assert pool == expected
-    assert len(pool) == 36, sorted(pool)
+    assert len(pool) == 46, sorted(pool)
     # the gear-tab matcher for one item with no class/type/rating filter and
     # every tier lit (RARITY_BUTTONS covers the Common practice sword), so
     # only the list gates (shop / listable / gear) decide
@@ -768,3 +768,16 @@ def test_dungeons_pane_lists_the_recorded_seller_prose():
     labels = _pane_labels(p._items_detail)
     assert any(t.startswith("via ") and "Shiro James" in t for t in labels), (
         sorted(labels)[:20])
+
+
+def test_shared_table_piece_card_names_both_box_tiers():
+    """A piece in `HM_Items` comes from both the level-25 and level-35 Hero
+    Gear Caches. The card used to show only the level-25 box, so a player
+    reading the piece could not learn the level-35 box exists; both BOXES
+    rows must render on the card.
+    """
+    p = _page()
+    p._items_show_id("Head_EBee_AssWiz")
+    detail = _pane_labels(p._items_detail)
+    assert any("Hero Gear Cache I" in t for t in detail), detail
+    assert any("Hero Gear Cache II" in t for t in detail), detail

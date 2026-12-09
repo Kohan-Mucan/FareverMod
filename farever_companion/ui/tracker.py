@@ -16,18 +16,47 @@ import time
 
 from PySide6 import QtCore, QtWidgets
 
-from .nav_needle import NeedleOverlay
+from .nav_needle import LEVEL_DZ, NeedleOverlay
+from ..config.model import LAST_DEATH_CLEAR_RANGE
 from ..core import game_state
 from ..data import names
 from ..geo import nav, orbs as geo_orbs
 
 TICK_MS = 33
 ARRIVE = 4.0          # world units = "you are here" (matches nav_needle)
-# static waypoints (dungeons, rifts, obelisks, soulstone summon spots)
-# stop tracking once you're this close — you've arrived, so the needle/HUD
-# row clears itself
+# static waypoints (dungeons, rifts, obelisks, soulstone summon spots, and
+# the NPC / codex spawn pins that carry kind 'pos') stop tracking once
+# you're this close — you've arrived, so the needle/HUD row clears itself
 ARRIVE_CLEAR = 15.0
-ARRIVE_CLEAR_KINDS = ("dungeon", "soulstone", "rift", "obelisk")
+# A spot you have to stand ON — an NPC, a mob's or a pet's codex spawn —
+# lets go closer in than a gate does: 10m is "you're on it", 15m is
+# "you're at the gate".
+POS_CLEAR = 10.0
+# ...and the last death at the distance its own row and the map's skull clear
+# at: both drop the corpse once the player walks within
+# `LAST_DEATH_CLEAR_RANGE` of it, so the needle must let go there too rather
+# than point at a corpse neither surface still shows.
+ARRIVE_CLEAR_DIST = {"dungeon": ARRIVE_CLEAR, "soulstone": ARRIVE_CLEAR,
+                     "rift": ARRIVE_CLEAR, "obelisk": ARRIVE_CLEAR,
+                     "pos": POS_CLEAR,
+                     "death": LAST_DEATH_CLEAR_RANGE}
+# Both of those are places on a FLOOR, not just points on the map: a spawn
+# 8m away and 20m below (over a ledge, through the floor of a hatch) is not
+# walked onto, and a corpse on the floor under your feet is not walked up
+# to. `LEVEL_DZ` is the needle's own same-level threshold, so the ▲/▼ mark
+# it draws and the arrival rule agree on what "same level" means.
+SAME_LEVEL_KINDS = ("pos", "death")
+# The kinds whose tracked key is a world coordinate ("x,y,z|label[|id]"): the
+# minimap's markers and the codex's pins. ONE set, because three places used to
+# spell it out for themselves and had drifted - the HUD's `static` alias below,
+# `_fixed_waypoint` and `_target`'s coordinate branch.
+WAYPOINT_KINDS = frozenset({"pos", "chest", "chest_orb", "recipe", "dungeon",
+                            "rift", "obelisk", "soulstone", "death",
+                            "checkpoint"})
+# The HUD's `static` row kind stands in for every fixed waypoint that has no row
+# kind of its own, plus a respawn point (which the HUD files as static too).
+STATIC_ALIAS_KINDS = (WAYPOINT_KINDS | {"respawn"}) - {"chest", "chest_orb",
+                                                       "recipe", "death"}
 # Gather Assist: a target that is not one node but the NEXT one.
 #
 # The candidates are the LIVE scene walk (`model.gatherables()`), which is the
@@ -167,7 +196,7 @@ class TrackController(QtCore.QObject):
             if tk in ("chest", "recipe", "chest_orb") and curr_tk in ("chest", "recipe", "chest_orb"):
                 pass
             # Fallback for 'static' HUD kind matching specific sub-kinds
-            elif tk == "static" and curr_tk in ("dungeon", "rift", "obelisk", "pos", "respawn", "soulstone"):
+            elif tk == "static" and curr_tk in STATIC_ALIAS_KINDS:
                 pass
             else:
                 return False
@@ -207,7 +236,9 @@ class TrackController(QtCore.QObject):
                 self._hard_lock = True
 
     def track(self, kind: str, key: str, addr=None) -> None:
-        if kind in ("respawn", "checkpoint"):
+        # A goldorb checkpoint is a real target (the teleporter you click on
+        # the minimap). A bare respawn point is not.
+        if kind == "respawn":
             return
         if kind == "chest_orb":
             kind = "chest"
@@ -270,8 +301,7 @@ class TrackController(QtCore.QObject):
         """A target that IS a world coordinate, rather than a live entity or a
         gatherable re-resolved by type each tick (whose spot is wherever you are
         standing now, so it crosses no boundary)."""
-        if kind in ("orb", "pos", "chest", "chest_orb", "recipe", "dungeon",
-                    "rift", "obelisk", "soulstone"):
+        if kind == "orb" or kind in WAYPOINT_KINDS:
             return True
         return kind == "gather" and "|" in key
 
@@ -307,7 +337,7 @@ class TrackController(QtCore.QObject):
                 return None
             return (o.x, o.y, o.z,
                     f"{geo_orbs.orb_label(key)} · {geo_orbs.orb_region_name(o)}")
-        if kind in ("pos", "chest", "chest_orb", "gather", "recipe", "dungeon", "rift", "obelisk", "respawn", "soulstone"):
+        if kind in WAYPOINT_KINDS or kind in ("gather", "respawn"):
             # fixed waypoint: "x,y,z|label[|id]" (any minimap marker)
             if kind == "gather" and "|" not in key:
                 # One resolver for both: Gather Assist (`GATHER_NEXT`) walks
@@ -323,14 +353,23 @@ class TrackController(QtCore.QObject):
                 label = parts[1] if len(parts) > 1 else kind.capitalize()
                 x, y, z = (float(v) for v in coords.split(","))
 
-                # Auto-clear static waypoints (dungeons, rifts, obelisks,
-                # soulstone summon spots) once you arrive: within 15m the
-                # needle has done its job (and the HUD row drops via
-                # `changed`), same as gatherables clear on pickup.
-                if kind in ARRIVE_CLEAR_KINDS:
+                # Auto-clear a fixed waypoint once you arrive: the needle has
+                # done its job (and the HUD row drops via `changed`), same as
+                # gatherables clear on pickup. The distance is the kind's own,
+                # because a corpse clears much further out than a waypoint.
+                clear_at = ARRIVE_CLEAR_DIST.get(kind)
+                if clear_at is not None:
                     pxyz = self.model.player_xyz()
-                    if pxyz is not None and math.hypot(x - pxyz[0], y - pxyz[1]) <= ARRIVE_CLEAR:
-                        return None
+                    if pxyz is not None and math.hypot(x - pxyz[0], y - pxyz[1]) <= clear_at:
+                        # ...and only on the floor that spot is on. A
+                        # read without a z has no level to compare, so it
+                        # keeps the plain distance rule.
+                        try:
+                            same_level = abs(z - pxyz[2]) <= LEVEL_DZ
+                        except (IndexError, TypeError):
+                            same_level = True
+                        if kind not in SAME_LEVEL_KINDS or same_level:
+                            return None
 
                 # Auto-clear tracking for live gatherables once picked up
                 if kind == "gather" and len(parts) >= 3:
@@ -373,6 +412,9 @@ class TrackController(QtCore.QObject):
                     label = "Rift"
             elif kind == "respawn":
                 label = "Respawn"
+            elif kind == "death":
+                # the Entity HUD's corpse row: one name, never `poi_label`
+                label = "Last death"
             elif kind == "dungeon":
                 from ..data import dungeons
                 d_info = dungeons.get_dungeon_info(label)
@@ -576,7 +618,7 @@ class TrackController(QtCore.QObject):
             return
         px, py, pz = xyz
         tx, ty, tz, label = tgt
-        phi = nav.view_phi(m.camera_yaw(), m.player_heading())
+        phi = nav.live_view_phi(M, xyz, m.camera_yaw(), m.player_heading())
         ang = nav.needle_angle(px, py, tx, ty, phi)
         dist = ((tx - px) ** 2 + (ty - py) ** 2 + (tz - pz) ** 2) ** 0.5
         squash = nav.ground_squash(m.camera_pitch())

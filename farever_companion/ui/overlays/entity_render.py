@@ -14,7 +14,8 @@ from .. import theme
 from ...core import game_state
 from ...data import icons, names, units as udata
 from ...geo import orbs as geo_orbs
-from .entity_rows import RowSpec
+from .entity_rows import (
+    RowSpec, dist_text, hud_view_phi, level_dz, side_bearing)
 from .minimap_render import done_marker
 
 
@@ -41,6 +42,9 @@ def _static_waypoint_marker(kind: str) -> str:
         return "respawnpoint"
     if kind == "soulstone":
         return "soulstone"
+    if kind == "chest_orb":
+        # A tracked goldorb uses the minimap's own goldorb marker.
+        return "goldorb"
     if kind == "pos":
         return "npc"
     return "npc"
@@ -61,10 +65,41 @@ def _waypoint_mob_uid(kind: str, p_data) -> str | None:
     return uid if uid and icons.has_icon("Units", uid) else None
 
 
+def _height_sorted(groups, pz):
+    """Mob groups ordered by height, the one nearest the player first.
+
+    A group sits where its closest-height member is: a target on the
+    player's own floor (`0m`) sorts first, then the next height up or down,
+    and so on. Distance is the tie-break, so rows that share a height keep
+    the nearest-first order they had. A group whose z could not be read has
+    no reading and sorts after every measured one.
+    """
+    def key(item):
+        variants = item[1]
+        heights = [abs(r) for r in (level_dz(e.z, pz) for e, _d in variants)
+                   if r is not None]
+        return (not heights,
+                min(heights) if heights else 0.0,
+                min(d for _e, d in variants))
+    return sorted(groups.items(), key=key)
+
+
 class EntityRenderMixin:
     """Provides `_render_sections` and one helper per section."""
 
-    def _render_sections(self, profile, done_list, isz, show_e, show_s):
+    def _render_sections(self, profile, done_list, isz, show_e, show_s, xyz=None):
+        # The tick's own player position supplies every row's height column
+        # (`level_dz`); a direct render call (the dev tab, a test) passes
+        # none and falls back to the model's own position — the same
+        # fallback the loots section below already used. Without it only
+        # the loot rows got a reading, so the dev preview never showed a
+        # ▲/▼ and the height column could not be judged at all.
+        if xyz is None and self.model is not None:
+            xyz = self.model.player_xyz()
+        pz = xyz[2] if xyz else None
+        px, py = (xyz[0], xyz[1]) if xyz else (None, None)
+        phi = hud_view_phi(self, xyz)
+
         # 2.5) render spark mobs
         if show_s:
             self.spark_box.show()
@@ -73,7 +108,7 @@ class EntityRenderMixin:
                 name = names.unit_name(e.unit_id) or "?"
                 groups[name].append((e, d))
 
-            sorted_groups = sorted(groups.items(), key=lambda x: min(v[1] for v in x[1]))
+            sorted_groups = _height_sorted(groups, pz)
             specs = []
             for name, variants in sorted_groups:
                 variants.sort(key=lambda x: x[1])
@@ -89,10 +124,14 @@ class EntityRenderMixin:
                 name_col = self.s.hud_accent or theme.ACCENT
                 spark_sheet = "collection" if (icons.has_icon("collection", e.unit_id) and not icons.has_icon("Units", e.unit_id)) else "Units"
 
+                dz = level_dz(e.z, pz)
                 specs.append(RowSpec(
                     spark_sheet, e.unit_id, icon_col, name if count <= 1 else f"{name} (x{count})", name_col,
                     sub="◈ TRACKING" if tracked else "",
-                    value=f"{d:>6.0f}m", bold=tracked, highlight=tracked,
+                    value=dist_text(d,
+                                    side_bearing(phi, px, py, e.x, e.y)),
+                    level_dz=dz,
+                    bold=tracked, highlight=tracked,
                     outlined=True, outline_border=1,
                     cb=(lambda k=key: self._select(*k)),
                     key=key))
@@ -112,7 +151,7 @@ class EntityRenderMixin:
                 name = names.unit_name(e.unit_id) or "?"
                 groups[name].append((e, d))
 
-            sorted_groups = sorted(groups.items(), key=lambda x: min(v[1] for v in x[1]))
+            sorted_groups = _height_sorted(groups, pz)
 
             specs = []
             for name, variants in sorted_groups:
@@ -128,7 +167,11 @@ class EntityRenderMixin:
 
                 is_boss = udata.is_boss(e.unit_id)
                 is_elite = udata.is_elite(e.unit_id)
-                border_col = theme.GOLD if is_boss else None
+                # Bosses: a gold icon-box border. Elites: a silver one — the
+                # thicker 4px ring alone made an elite read as a boss in
+                # game, so the two could not be told apart.
+                border_col = (theme.GOLD if is_boss
+                              else theme.SILVER if is_elite else None)
 
                 # Base color for this row (Default: Danger/Red for enemies)
                 base_col = theme.KIND_COLOR.get(e.kind, theme.DANGER)
@@ -150,10 +193,14 @@ class EntityRenderMixin:
                     name_col = base_col
 
                 display_name = name if count <= 1 else f"{name} (x{count})"
+                dz = level_dz(e.z, pz)
                 specs.append(RowSpec(
                     "Units", e.unit_id, col, display_name, name_col,
                     sub="◈ TRACKING" if tracked else "",
-                    value=f"{d:>6.0f}m", bold=is_boss or tracked, highlight=tracked,
+                    value=dist_text(d,
+                                    side_bearing(phi, px, py, e.x, e.y)),
+                    level_dz=dz,
+                    bold=is_boss or tracked, highlight=tracked,
                     outlined=True, outline_border=4 if (is_boss or is_elite) else 2,
                     border_color=border_col,
                     cb=(lambda k=key: self._select(*k)),
@@ -230,10 +277,14 @@ class EntityRenderMixin:
                     nm = f"{self.model.player_name(pa) or 'You'} (You)"
                 else:
                     nm = self.model.hero_display_name(e)
+                dz = level_dz(e.z, pz)
                 specs.append(RowSpec(
                     None, None, col, nm, col,
                     sub="◈ TRACKING" if tracked else "",
-                    value=f"{d:>6.0f}m", bold=tracked, highlight=tracked, outlined=True,
+                    value=dist_text(d,
+                                    side_bearing(phi, px, py, e.x, e.y)),
+                    level_dz=dz,
+                    bold=tracked, highlight=tracked, outlined=True,
                     ui_icon="player",
                     cb=(lambda k=key: self._select(*k)) if addr is not None else None,
                     key=key))
@@ -302,11 +353,15 @@ class EntityRenderMixin:
                 if tracked:
                     sub_bits.append(unit_id)
                 icon_sheet = icons.map_icon_sheet(unit_id)
+                dz = level_dz(e.z, pz)
                 specs.append(RowSpec(
                     icon_sheet, unit_id, col,
                     display_name, col,
                     sub="  ·  ".join(sub_bits),
-                    value=f"{d:>6.0f}m", bold=missing or tracked or is_spark,
+                    value=dist_text(d,
+                                    side_bearing(phi, px, py, e.x, e.y)),
+                    level_dz=dz,
+                    bold=missing or tracked or is_spark,
                     highlight=missing or tracked, outlined=True,
                     outline_border=2,
                     border_color=theme.GOLD if is_spark else None,
@@ -414,6 +469,7 @@ class EntityRenderMixin:
                 if tracked:
                     sub = "◈ TRACKING"
 
+                dz = level_dz(g_data[2], pz)
                 specs.append(RowSpec(
                     None, None,
                     # Ores use their per-type color; plants use the single flower
@@ -421,7 +477,10 @@ class EntityRenderMixin:
                     accent,
                     display_name, col,
                     sub=sub,
-                    value=f"{d:>6.0f}m", bold=tracked or is_large,
+                    value=dist_text(d,
+                                    side_bearing(phi, px, py, g_data[0], g_data[1])),
+                    level_dz=dz,
+                    bold=tracked or is_large,
                     highlight=tracked, outlined=True,
                     # Ores keep a thin grey ring; flowers get NO outline — just the
                     # tinted sprite (cleaner, and the green ring read as ~2px thick).
@@ -451,10 +510,14 @@ class EntityRenderMixin:
 
                 col = self.s.hud_accent if tracked else orb_col
 
+                dz = level_dz(o.z, pz)
                 specs.append(RowSpec(
                     None, None, col if tracked else None, geo_orbs.orb_label(o.orb_id), col,
                     sub="◈ TRACKING" if tracked else "",
-                    value=f"{d:>6.0f}m", bold=tracked,
+                    value=dist_text(d,
+                                    side_bearing(phi, px, py, o.x, o.y)),
+                    level_dz=dz,
+                    bold=tracked,
                     highlight=tracked, outlined=True,
                     outline_border=2,
                     cb=(lambda oid=o.orb_id: self._select("orb", oid)),
@@ -498,9 +561,13 @@ class EntityRenderMixin:
 
                 name_col = self.s.hud_accent if is_tracked else color
 
+                dz = level_dz(c.z, pz)
                 specs.append(RowSpec(
                     None, None, None if (done or is_recipe) else accent, label, name_col,
-                    sub=sub, value=f"{c.dist:>6.0f}m",
+                    sub=sub,
+                    value=dist_text(c.dist,
+                                    side_bearing(phi, px, py, c.x, c.y)),
+                    level_dz=dz,
                     bold=is_tracked, highlight=is_tracked, outlined=True,
                     outline_border=2,
                     cb=(lambda k=(kind, c.chest_id): self._select(*k)),
@@ -515,11 +582,11 @@ class EntityRenderMixin:
         # --- LOOT (dropped loot on the ground; rarity floor + best first) --
         if getattr(self, "_loots", None):
             from .loot_rows import build_loot_specs
-            xyz = (self.model.player_xyz() if self.model is not None else None) or (0.0, 0.0, 0.0)
+            xyz = xyz or (self.model.player_xyz() if self.model is not None else None) or (0.0, 0.0, 0.0)
             loot_specs = build_loot_specs(
                 self._loots, xyz, getattr(self.s, "loot_filter", "Off"),
                 is_tracked=self._is_tracked, track=self._track,
-                accent=self.s.hud_accent)
+                accent=self.s.hud_accent, phi=phi)
             if loot_specs:
                 self.loot_box.show()
                 self.loot_box.fill(loot_specs, isz)
@@ -532,7 +599,7 @@ class EntityRenderMixin:
 
         # --- PLAYER FOOD (placed feasts / cauldrons) ------------------------
         if getattr(self, "_foods", None):
-            xyz = (self.model.player_xyz() if self.model is not None else None) or (0.0, 0.0, 0.0)
+            xyz = xyz or (self.model.player_xyz() if self.model is not None else None) or (0.0, 0.0, 0.0)
             from ...data.items import catalog as _cat
 
             def _fdist(f):
@@ -541,9 +608,12 @@ class EntityRenderMixin:
             food_specs = []
             for f in sorted(self._foods, key=_fdist)[:4]:
                 disp_name, iid = _cat.resolve_food_info(f.name)
+                dz = level_dz(f.z, pz)
                 common = dict(
                     accent="#FB923C", name=disp_name, name_color="#FDBA74",
-                    value=f"{_fdist(f):>6.0f}m",
+                    value=dist_text(_fdist(f),
+                                    side_bearing(phi, px, py, f.x, f.y)),
+                    level_dz=dz,
                     key=("food", getattr(f, "addr", None)))
                 food_specs.append(RowSpec("item", iid, **common))
             if food_specs:
@@ -582,61 +652,53 @@ class EntityRenderMixin:
 
                 area = subzone if subzone and subzone != "Rift" else ""
                 t = rst.formatted_time
-                time_html = f'<font color="{theme.GOOD}">{t}</font>' if t else ""
+                show_time = bool(t) and rst.state != "ACTIVE"
 
-                def _fmt_rift_label(prefix: str) -> str:
-                    if time_html:
-                        return f'<font color="{r_col}">{prefix} · </font>{time_html}'
-                    return f'<font color="{r_col}">{prefix}</font>'
-
-                # Determine labels based on range and state (7 granular states)
-                if rst.state == "ACTIVE":
-                    r_label = f'<font color="{r_col}">{rst.status_label or (f"Rift · {area} (Active)" if area else "Rift Active")}</font>'
-                    r_sub = f"WRONG LOCATION · Head to {area}" if (area and not in_range and at_any_rift) else ""
-                elif in_range:
-                    if rst.state == "CLOSING":
-                        # 3. CLOSING (In Range)
-                        r_label = _fmt_rift_label(f"Rift · {area} Closing In" if area else "Rift Closing In")
-                        r_sub = ""
-                    elif rst.state == "WARNING":
-                        # 2. WARNING (In Range)
-                        r_label = _fmt_rift_label(f"Rift · {area} Starting In" if area else "Rift Starting In")
-                        r_sub = ""
-                    else:
-                        # 1. SCHEDULED (In Range)
-                        r_label = _fmt_rift_label("Next Rift · Starting In")
-                        r_sub = ""
+                # LINE 1 is the rift's NAME alone, LINE 2 its numbers. The
+                # state word ("Starting In" / "Closing In") must never ride in
+                # the name: "Rift · Outer Ruins of Tihocha Starting In" wrapped
+                # over four lines in the HUD and stranded the numbers in the
+                # value column (2026-12-07).
+                prefix = "Rift" if is_active_window else "Next Rift"
+                if area:
+                    r_label = f"{prefix} · {area}"
                 else:
-                    if rst.state == "CLOSING":
-                        # 6. CLOSING (Out of Range)
-                        r_label = _fmt_rift_label(f"Rift · {area} Closing In" if area else "Rift Closing In")
-                        r_sub = f"WRONG LOCATION · Head to {area}" if (area and at_any_rift) else ""
-                    elif rst.state == "WARNING":
-                        # 5. WARNING (Out of Range)
-                        r_label = _fmt_rift_label(f"Rift · {area} Starting In" if area else "Rift Starting In")
-                        r_sub = f"Rift is at {area}" if (area and at_any_rift) else ""
-                    else:
-                        # 4. SCHEDULED (Out of Range)
-                        r_label = _fmt_rift_label(f"Next Rift · {area}" if area else "Next Rift In")
-                        r_sub = ""
+                    r_label = (rst.status_label or "Rift Active") \
+                        if rst.state == "ACTIVE" else prefix
 
+                # The one warning line that survives an out-of-range read.
+                r_sub = ""
+                if area and not in_range and at_any_rift:
+                    if rst.state == "WARNING":
+                        r_sub = f"Rift is at {area}"
+                    elif rst.state in ("ACTIVE", "CLOSING"):
+                        r_sub = f"WRONG LOCATION · Head to {area}"
+
+                pxyz = self.model.player_xyz() if self.model is not None else None
                 r_val = ""
-                if rst.poi_x is not None and self.model is not None and self.model.player_xyz():
-                    px, py, _ = self.model.player_xyz()
-                    d = math.hypot(rst.poi_x - px, rst.poi_y - py)
-                    r_val = f"{d:>5.0f}m"
+                if rst.poi_x is not None and pxyz:
+                    r_val = (f"{math.hypot(rst.poi_x - pxyz[0], rst.poi_y - pxyz[1]):.0f}m")
+                # LINE 2 — the countdown in the tracker's level green, then
+                # the distance in the row's colour, on one line under the name.
+                numbers = "&nbsp;&nbsp;".join(n for n in (
+                    f'<font color="{theme.GOOD}">{t}</font>' if show_time else "",
+                    f'<font color="{r_col}">{r_val}</font>' if r_val else "") if n)
+                r_line = "<br>".join(p for p in (
+                    numbers,
+                    f'<font color="{theme.MUTED}">{r_sub}</font>'
+                    if r_sub else "") if p)
 
-                # Size: Active/Warning/Closing (The "Rift" is active) is 20px, Upcoming is 16px
-                is_active_window = rst.state in ("WARNING", "ACTIVE", "CLOSING")
+                # Size: Active/Warning/Closing (The "Rift" is active) is 16px, Upcoming is 17px
                 r_fs = 16 if is_active_window else 17
 
                 self.rift_box.fill([RowSpec(
                     None, None, "#C084FC" if is_active_window else None,
                     r_label, r_col,
-                    sub=r_sub, value=r_val,
+                    sub=r_line, sub_color=theme.MUTED,
                     bold=is_active_window or r_sel,
                     highlight=is_active_window or r_sel,
                     outlined=True, marker="rift",
+                    elide=True,
                     cb=(lambda k=r_key: self._select(*k)),
                     key=r_key,
                     font_size=r_fs
@@ -647,10 +709,9 @@ class EntityRenderMixin:
             self.rift_box.hide()
 
         # 6.5) render tracked static POIs (Dungeons/Obelisks/Waypoints)
+        specs = []
         if self._static_pois:
-            self.static_box.show()
             self.static_box.header.set_text("WAYPOINT  ◈ TRACKING")
-            specs = []
 
             for p_data, d in self._static_pois:
                 label = p_data[4]
@@ -694,6 +755,7 @@ class EntityRenderMixin:
                     sub_color = self.s.hud_accent if sel else theme.GOLD
 
                 soul_col = theme.KIND_COLOR.get("soulstone", theme.ACCENT)
+                dz = level_dz(p_data[2], pz)
                 if boss_id:
                     acc = self.s.hud_accent if sel else (soul_col if kind == "soulstone" else None)
                     boss_acc = self.s.hud_accent if sel else theme.GOLD
@@ -708,7 +770,11 @@ class EntityRenderMixin:
                                     else theme.GOLD)
                     specs.append(RowSpec(
                         None, None, acc, label or kind.capitalize(), color,
-                        sub=sub, sub_color=sub_color, value=f"{d:>6.0f}m",
+                        sub=sub, sub_color=sub_color,
+                        value=dist_text(d,
+                                        side_bearing(phi, px, py,
+                                                     p_data[0], p_data[1])),
+                        level_dz=dz,
                         bold=False, highlight=sel, outlined=True,
                         cb=(lambda k=key: self._select(*k)),
                         ui_icon=ui_icon, marker=marker_name,
@@ -718,20 +784,84 @@ class EntityRenderMixin:
                 else:
                     acc = self.s.hud_accent if sel else (
                         flow_col if has_mob
-                        else soul_col if kind == "soulstone" else None)
+                        else soul_col if kind == "soulstone"
+                        else theme.GOLD if kind == "chest_orb" else None)
                     color = self.s.hud_accent if sel else theme.TEXT
                     specs.append(RowSpec(
                         "Units" if has_mob else None,
                         mob_uid if has_mob else None,
                         acc, label or kind.capitalize(), color,
-                        sub=sub, sub_color=sub_color, value=f"{d:>6.0f}m",
+                        sub=sub, sub_color=sub_color,
+                        value=dist_text(d,
+                                        side_bearing(phi, px, py,
+                                                     p_data[0], p_data[1])),
+                        level_dz=dz,
                         bold=False, highlight=sel, outlined=True,
                         cb=(lambda k=key: self._select(*k)),
                         marker=marker_name,
                         ui_icon=ui_icon,
                         key=key,
                         size_override=isz + 2 if kind in ("dungeon", "rift") else None))
+        death = self._last_death_spec(xyz, pz, phi, isz) if xyz else None
+        # its OWN group above WAYPOINT: the corpse is not a waypoint, and the
+        # old insert-at-the-top kept renaming WAYPOINT's header (a section
+        # whose title changed with its content, under the tracked POIs). The
+        # group has no header of its own: the row already reads "Last death".
+        if death is not None:
+            self.death_box.show()
+            self.death_box.fill([death], isz)
+        else:
+            self.death_box.hide()
+        if specs:
+            self.static_box.show()
             self.static_box.fill(specs, isz)
         else:
             self.static_box.hide()
             self.static_box.header.set_text("WAYPOINT")
+
+    def _last_death_spec(self, xyz, pz, phi, isz) -> "RowSpec | None":
+        """The last death as its own row (no header), when
+        `entity_last_death` is on.
+
+        `_death_xyz` is the corpse `_track_last_death` followed (same marker
+        and zone as the minimap's skull), so this row and that skull always
+        name the same place. It never joins WAYPOINT: it fills `death_box`,
+        its own group, so the switch off or a right click on the row leaves
+        WAYPOINT exactly as it is. A left click tracks the corpse on the
+        compass needle like any other fixed waypoint (right click dismisses).
+        """
+        if not self.s.entity_last_death:
+            return None
+        spot = self._death_xyz
+        if spot is None:
+            return None
+        # no check here: `_track_last_death` clears `_death_xyz` on the tick
+        # after a right click on EITHER surface, so this row follows the
+        # shared marker without a second model read on every render
+        d = math.hypot(spot[0] - xyz[0], spot[1] - xyz[1])
+        key = ("death", "last")
+        sel = self._sel == key
+        # Only this row can be the tracked death, so the tracker's own kind is
+        # the whole test: no key to compare, and a bare render host (a test)
+        # reads as untracked without a tracker.
+        tracked = self.s.track_kind == "death"
+        dz = level_dz(spot[2], pz)
+        return RowSpec(
+            None, None, theme.DANGER, "Last death", theme.DANGER,
+            value=dist_text(d,
+                            side_bearing(phi, xyz[0], xyz[1],
+                                         spot[0], spot[1])),
+            level_dz=dz,
+            bold=sel or tracked, highlight=sel or tracked, outlined=True,
+            outline_border=2,
+            cb=(lambda k=key: self._select(*k)),
+            # Right click dismisses the row (the corpse no longer matters),
+            # and so does walking within the arrive radius of it (the tick in
+            # `_track_last_death` calls the same dismissal); a NEW death
+            # brings it back.
+            right_cb=self._dismiss_last_death,
+            # the GAME's marker, not the bundled flat-red skull cell: white
+            # skull with red eyes, the same art the minimap's death marker
+            # stands for
+            icon_pixmap=icons.last_death_marker(isz),
+            key=key)

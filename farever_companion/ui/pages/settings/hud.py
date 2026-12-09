@@ -5,6 +5,8 @@ from ._shared so moved method bodies keep their original globals.
 
 from ._shared import *  # noqa: F401,F403
 
+from ....config.model import ROW_MARKER_MODES, normalize_row_markers
+
 
 def _refresh_flow_min(card: QtWidgets.QWidget) -> None:
     """Post-polish floor: a wrapping flow row can lay a card out before its
@@ -129,6 +131,13 @@ onto the DPS tab's bottom row)."""
             ("minimap_texture", "Map Texture", self.s.minimap_texture, self._set_minimap_texture),
             ("minimap_icons", "POI Icons", self.s.minimap_icons,
              lambda on: (self._set("minimap_icons", on), self._touch_minimap())),
+            # Last death skull (2026-09-19): the row used to live only in the
+            # Layers matrix, below the fold — it is a minimap marker like the
+            # POI icons next to it, so it flips here.
+            ("minimap_last_death", "Last Death",
+             getattr(self.s, "minimap_last_death", False),
+             lambda on: (self._set("minimap_last_death", on),
+                         self._touch_minimap())),
             ("minimap_hide_collected", "Hide Collected", self.s.minimap_hide_collected,
              self._set_minimap_hide_collected),
             ("minimap_limit_by_zone", "Limit Range (400m)", self.s.minimap_limit_by_zone,
@@ -140,7 +149,24 @@ onto the DPS tab's bottom row)."""
              getattr(self.s, "minimap_snap_player", True),
              self._set_minimap_snap),
         ]
-        grid_widget = C.SegmentedGrid(items, cols=4)
+        # Your own marker on the radar: ONE button that cycles the shapes,
+        # in the grid's last cell (the card's empty spot) rather than on a
+        # row of its own that pushed the tiles down.
+        marker = QtWidgets.QPushButton()
+        marker.setObjectName("SegmentBtn")
+        marker.setCursor(QtCore.Qt.PointingHandCursor)
+        # A grid cell is narrower than the standalone button this used to be,
+        # and the names run to "Arrow Ring": tighter padding + a smaller
+        # face keep the whole name on it without clipping.
+        marker.setStyleSheet(
+            "QPushButton#SegmentBtn { padding: 6px 4px; font-size: 12px; }")
+        marker.setIconSize(QtCore.QSize(19, 19))
+        marker.setToolTip("Your marker on the radar: click to cycle "
+                          "Pointer, Arrow, Pointer Ring, Arrow Ring.")
+        marker.clicked.connect(self._cycle_minimap_player_marker)
+        self._minimap_player_marker = marker
+        self._sync_minimap_player_marker()
+        grid_widget = C.SegmentedGrid(items, cols=4, extra=marker)
         v.addWidget(grid_widget)
         self._minimap_toggles: list[tuple[str, QtWidgets.QPushButton]] = [
             (k, grid_widget.btn(k)) for k, _, _, _ in items
@@ -521,8 +547,18 @@ onto the DPS tab's bottom row)."""
              lambda on: self._set("entity_show_rift", on)),
             ("show_loot", "Loot", bool(getattr(self.s, "show_loot", True)),
              lambda on: self._set("show_loot", on)),
+            # Last death as a HUD row: the corpse spot the minimap's red
+            # skull marks, off by default on both surfaces.
+            ("entity_last_death", "Last Death",
+             getattr(self.s, "entity_last_death", False),
+             lambda on: self._set("entity_last_death", on)),
         ]
-        grid_widget = C.SegmentedGrid(items, cols=4)
+        # Row markers ride in the grid's last cell: one button that cycles
+        # Distance / Distance + Height (ONE setting for both HUDs), instead
+        # of a tile per mode - or the old on/off switch, which only silenced
+        # the cue and left its slot in the row.
+        grid_widget = C.SegmentedGrid(items, cols=3,
+                                      extra=self._row_marker_button())
         v.addWidget(grid_widget)
         v.addSpacing(4)
 
@@ -648,7 +684,10 @@ onto the DPS tab's bottom row)."""
             ("dungeon_show_orbs", "Secret Orbs", getattr(self.s, "dungeon_show_orbs", True),
              lambda on: self._set("dungeon_show_orbs", on)),
         ]
-        grid_widget = C.SegmentedGrid(items, cols=4)
+        # The same row-marker cycle button (and the same setting) as the
+        # Entity card above, in this grid's last cell.
+        grid_widget = C.SegmentedGrid(items, cols=4,
+                                      extra=self._row_marker_button())
         v.addWidget(grid_widget)
         v.addSpacing(6)
         self._dungeon_toggles: list[tuple[str, QtWidgets.QPushButton]] = [
@@ -814,6 +853,119 @@ onto the DPS tab's bottom row)."""
     def _set_minimap_shape(self, shape: str) -> None:
         self._set("minimap_shape", shape)
         self._touch_minimap()
+
+    # Button labels for the row-marker modes (the setting itself keeps the
+    # full name). "Distance+Height" fits a card's cell where the spaced form
+    # would clip.
+    ROW_MARKER_LABELS = {"Distance": "Distance",
+                         "Distance + Height": "Distance+Height"}
+
+    def _row_marker_button(self) -> QtWidgets.QPushButton:
+        """One button that cycles every row-marker mode, like the radar
+        marker button does for its styles.
+
+        `SegmentedGrid`'s `extra` slot: a checkable tile cannot walk the
+        modes, and a tile per mode crowded the card while saying nothing
+        about what the rows would actually draw.
+        """
+        btn = QtWidgets.QPushButton()
+        btn.setObjectName("SegmentBtn")
+        btn.setCursor(QtCore.Qt.PointingHandCursor)
+        btn.clicked.connect(self._cycle_row_markers)
+        if getattr(self, "_row_marker_btns", None) is None:
+            self._row_marker_btns = []
+        self._row_marker_btns.append(btn)
+        self._sync_row_marker_btns()
+        return btn
+
+    def _sync_row_marker_btns(self) -> None:
+        """Name the mode on every row-marker button (both HUD cards)."""
+        cur = normalize_row_markers(
+            getattr(self.s, "hud_row_markers", None))
+        for btn in getattr(self, "_row_marker_btns", None) or []:
+            if not _is_valid(btn):
+                continue
+            btn.setText(self.ROW_MARKER_LABELS.get(cur, cur))
+
+    def _cycle_row_markers(self) -> None:
+        cur = normalize_row_markers(
+            getattr(self.s, "hud_row_markers", None))
+        i = ROW_MARKER_MODES.index(cur)
+        self._set_row_markers(ROW_MARKER_MODES[(i + 1) % len(ROW_MARKER_MODES)])
+
+    def _set_row_markers(self, mode: str) -> None:
+        """Both HUDs read this on their next render: one setting, and the
+        row hands back the space of any part the mode does not draw."""
+        self._set("hud_row_markers", mode)
+        self._sync_row_marker_btns()
+
+    # The marker styles, in the order the cycle button walks them. Pointer
+    # and Arrow are the shapes ALONE (no circle); "Ring" adds the dark disc
+    # + accent ring. "... Highlight" is still understood on load, so an old
+    # saved name keeps its art instead of falling back.
+    MARKER_STYLES = ("Pointer", "Arrow", "Pointer Ring", "Arrow Ring")
+
+    def _marker_swatch(self, style: str) -> QtGui.QPixmap:
+        """The style as the map really draws it, on a transparent tile.
+
+        Rendered by `minimap_render.draw_player_marker` (with a stand-in
+        canvas), so the button can never show art the radar does not.
+        """
+        import math
+        from types import SimpleNamespace
+
+        from ...overlays import minimap_render
+
+        # a 2x tile with its device ratio set: Qt scales the painting for
+        # us, so the swatch stays crisp instead of a 22px smear
+        dpr = 2
+        pm = QtGui.QPixmap(22 * dpr, 22 * dpr)
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(QtCore.Qt.transparent)
+        p = QtGui.QPainter(pm)
+        cv = SimpleNamespace(s=SimpleNamespace(
+            hud_accent=None, minimap_player_marker=style))
+        # fwd = 90deg is straight up, and 0.70 leaves room for the ring
+        # (`draw_player_marker` adds 1-3px around the sprite)
+        minimap_render.draw_player_marker(
+            cv, p, 11.0, 11.0, math.pi / 2.0, 15.4)
+        p.end()
+        return pm
+
+    def _marker_style_name(self) -> str:
+        """The shipped style the saved value means, for the button's face.
+
+        A retired name (an old "... Highlight", or the removed "Dot") draws
+        the bare shape it points at in the renderer, so the button says that
+        shape's name rather than showing art the label contradicts.
+        """
+        cur = str(getattr(self.s, "minimap_player_marker", "Arrow") or "Arrow")
+        if cur in self.MARKER_STYLES:
+            return cur
+        if "ring" in cur.casefold():
+            return "Arrow Ring" if cur.casefold().startswith("arrow") \
+                else "Pointer Ring"
+        return "Arrow" if cur.casefold().startswith("arrow") else "Pointer"
+
+    def _sync_minimap_player_marker(self) -> None:
+        """Paint the cycle button: the style's own art plus its name."""
+        btn = getattr(self, "_minimap_player_marker", None)
+        if btn is None:
+            return
+        cur = self._marker_style_name()
+        btn.setText(cur)
+        btn.setIcon(QtGui.QIcon(self._marker_swatch(cur)))
+
+    def _cycle_minimap_player_marker(self) -> None:
+        cur = self._marker_style_name()
+        i = self.MARKER_STYLES.index(cur)
+        self._set_minimap_player_marker(
+            self.MARKER_STYLES[(i + 1) % len(self.MARKER_STYLES)])
+
+    def _set_minimap_player_marker(self, style: str) -> None:
+        self._set("minimap_player_marker", style)
+        self._touch_minimap()
+        self._sync_minimap_player_marker()
 
     def _set_minimap_rotate(self, on: bool) -> None:
         self._set("minimap_rotate", on)

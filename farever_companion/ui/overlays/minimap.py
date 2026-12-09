@@ -23,9 +23,11 @@ from .. import theme
 from ..overlay_base import OverlayWindow
 from ... import constants as C
 from ...core import chest_resolver, game_state
+from ...core.scene import is_discovered_beacon
 from ...data import icons, names, units as udata
 from ...geo import nav, orbs as geo_orbs, zones as geo_zones, gatherables as geo_gatherables, pois as geo_pois
 from . import minimap_render as render
+from .last_death import LastDeathMixin
 
 POLL_MS = 300     # POI rescan (heavy)
 FAST_MS = 33      # position/heading repaint (cheap) -> smooth pan + rotation
@@ -33,11 +35,8 @@ FAST_MS = 33      # position/heading repaint (cheap) -> smooth pan + rotation
 # before the map lets go and re-centres on them (world units).
 PAN_RELEASE_DIST = 0.5
 
-# States meaning an event orb (ChestOrb / TimerCollectRun) is NOT available:
-# disabled/inactive, or already done (opened/looted/completed).
-_DONE_ORB_STATES = ("disabled", "disable", "opened", "open", "looted", "completed")
 
-class _Canvas(QtWidgets.QWidget):
+class _Canvas(LastDeathMixin, QtWidgets.QWidget):
     def __init__(self, model, settings):
         super().__init__()
         self.model = model
@@ -56,7 +55,6 @@ class _Canvas(QtWidgets.QWidget):
         self._tracking_pan = False  # True when pan was set by pan_to() (tracker)
         self._coord_str = ""
         self._zone_name = ""
-        self.setMouseTracking(True)     # hover tooltips (e.g. soulstone costs)
 
     def set_model(self, model) -> None:
         self.model = model
@@ -139,6 +137,17 @@ class _Canvas(QtWidgets.QWidget):
         self._cam_yaw = self.model.camera_yaw() if self.model is not None else 0.0
         self._mtx = self.model.view_matrix() if self.model is not None else None
         return True
+
+    def _track_last_death(self, zone_id) -> None:
+        """The corpse the HUD's LAST DEATH row follows (see `LastDeathMixin`).
+
+        The map's own position, so the skull lands where the player stood on
+        this 300 ms poll rather than on the HUD's tick.
+        """
+        super()._track_last_death(zone_id, (self._px, self._py, self._pz))
+
+    def _last_death_hook(self) -> None:
+        self.update()
 
     def refresh_fast(self):
         if self.model is None or not self.window().isVisible():
@@ -310,6 +319,15 @@ class _Canvas(QtWidgets.QWidget):
         # 4. Obelisks / Respawns / Checkpoints
         if s.minimap_obelisks:
             live_obs = list(self.model.obelisks(player_zone=p_zone, max_dist=max_d, use_2d=True))
+            # A beacon the game already reports as "Opened" IS discovered, so
+            # its pin drops the undiscovered ring on this very frame - whether
+            # or not the Entity HUD is open to persist the mark. (That HUD's
+            # auto-mark is what keeps it discovered once the beacon unloads.)
+            opened_beacons = {str(o.elem_id).casefold() for o in live_obs
+                              if o.elem_id and is_discovered_beacon(o)}
+            if not opened_beacons <= done_lower:
+                done_lower = done_lower | opened_beacons
+                self._done_ids = done_lower
             for o in live_obs:
                 eid_l, state_l = (o.elem_id or "").lower(), (o.state or "").lower()
                 if any(x in eid_l for x in ("checkpoint", "start_", "finish_")):
@@ -373,12 +391,18 @@ class _Canvas(QtWidgets.QWidget):
             for pid, orbs in chains.items():
                 live_done = pid.lower() in end_open_live
                 for e in orbs:
-                    if e.state and e.state.lower() in _DONE_ORB_STATES:
+                    if (e.state and e.state.lower()
+                            in chest_resolver.ORB_DONE_STATES):
                         continue
                     if live_done:
                         continue
                     if not hide_c or (str(pid or "").casefold() not in done_lower and str(e.elem_id or "").casefold() not in done_lower):
-                        self._add_poi(pois, e.x, e.y, e.z, "chest_orb", e.elem_id, e.elem_id, max_dist=max_d)
+                        # The pin's label is the event ("Timer Collect Run 14 ·
+                        # Orb 3"), never the raw element id: the tracker shows
+                        # this label on the needle and the HUD WAYPOINT row.
+                        self._add_poi(pois, e.x, e.y, e.z, "chest_orb",
+                                      names.goldorb_label(e.elem_id), e.elem_id,
+                                      max_dist=max_d)
 
         # 6. Dungeons / Rifts (Static only)
         _zid = geo_zones.resolve_zone(self._px, self._py, self._pz)
@@ -437,16 +461,25 @@ class _Canvas(QtWidgets.QWidget):
                     if e.unit_id == tid:
                         h_cls = (getattr(e, "hero_class", None) or udata.resolve_hero_class(e.cls, e.unit_id) or "warrior").lower()
                         self._add_poi(pois, e.x, e.y, e.z, f"hero_{h_cls}", e.unit_id or "?", f"hero{e.addr}")
-            elif tk == "pos" and tid:
+            elif tk in ("pos", "checkpoint", "chest_orb") and tid:
+                # A tracked goldorb keeps its pin (and the ring + compass
+                # line) even when the element is out of scene range or already
+                # taken: the tracked key is the only copy left.
                 tx, ty, tz, lbl, poi_id = render.tracked_pos_poi(tid)
                 if not any(abs(p[0] - tx) < 0.5 and abs(p[1] - ty) < 0.5 for p in pois):
-                    pois.append((tx, ty, tz, "pos", lbl or "Waypoint", poi_id))
+                    pois.append((tx, ty, tz, tk, lbl or ("Goldorb" if tk in ("checkpoint", "chest_orb") else "Waypoint"), poi_id))
             elif tk == "chest" and tid and any(s in tid.lower() for s in ("timercollectrun", "chestorb", "chest_orb")):
-                # ChestOrb / TimerCollectRun event orbs are not chests: only
-                # shown live via the chest_orb section while active, never as
-                # a tracked chest box.  (FightStone is a real chest and IS
-                # trackable as a normal chest.)
-                pass
+                # ChestOrb / TimerCollectRun event orbs are not chests: a
+                # tracked one draws as its own goldorb pin, never as a chest
+                # box, and it keeps that pin after the element unloads or is
+                # taken - the tracked key is then the only copy left.
+                # (FightStone is a real chest and stays a normal chest.)
+                try:
+                    tx, ty, tz, lbl, poi_id = render.tracked_pos_poi(tid)
+                except (ValueError, IndexError):
+                    tx = None
+                if tx is not None and not any(abs(p[0] - tx) < 0.5 and abs(p[1] - ty) < 0.5 for p in pois):
+                    pois.append((tx, ty, tz, "chest_orb", lbl or "Goldorb", poi_id))
             elif tk in ("gather", "chest", "recipe") and tid:
                 try:
                     parts = tid.split("|")
@@ -465,6 +498,13 @@ class _Canvas(QtWidgets.QWidget):
         except Exception:
             pass
 
+        # 8. Last death (the skull the DPS meter's wipe marker marks)
+        self._track_last_death(_zid)
+        if getattr(s, "minimap_last_death", True) and self._death_xyz \
+                and self._death_zone == _zid:
+            _dx, _dy, _dz = self._death_xyz
+            self._add_poi(pois, _dx, _dy, _dz, "death", "Last death", "")
+
         pois.sort(key=lambda p: math.hypot(p[0] - self._px, p[1] - self._py), reverse=True)
         self._pois = pois
         self.update()
@@ -475,8 +515,8 @@ class _Canvas(QtWidgets.QWidget):
     def _phi(self):
         if not self.s.minimap_rotate:
             return 0.0
-        phi = nav.ground_view_phi(self._mtx, self._px, self._py, self._pz) if self._mtx else None
-        return phi if phi is not None else nav.view_phi(self._cam_yaw, self._heading)
+        return nav.live_view_phi(self._mtx, (self._px, self._py, self._pz),
+                                 self._cam_yaw, self._heading)
 
     def _rel(self, wx, wy, scale, phi):
         dx, dy = (wx - self._px) * scale, (self._py - wy) * scale
@@ -542,6 +582,7 @@ class _Canvas(QtWidgets.QWidget):
             p.drawEllipse(QtCore.QPointF(cx, cy), rad_x, rad_y)
 
         track_pos = render.track_pos(self)
+        track_marker = None
         for (wx, wy, _wz, kind, label, poi_id) in self._pois:
             orig_kind, hero_class = kind, None
             if kind.startswith("hero_"): hero_class = kind.split("_", 1)[1]; kind = "hero"
@@ -574,6 +615,13 @@ class _Canvas(QtWidgets.QWidget):
                 continue
 
             sx, sy = cx + dx_c, cy - dy_c
+            # A marker a hundred metres up or down fades, so the map reads
+            # the spots around the player first. The tracked one never fades:
+            # it is the spot the compass line follows.
+            p.setOpacity(1.0 if is_wp else render.poi_fade(self._pz, _wz))
+            if is_wp and track_marker is None:
+                # the tracked target is the one marker the compass line follows
+                track_marker = (sx, sy)
             sz = self.s.minimap_icon_size
             if kind in ("dungeon", "rift"):
                 sz = self.s.minimap_icon_size + 3
@@ -598,7 +646,9 @@ class _Canvas(QtWidgets.QWidget):
 
             if pm and not pm.isNull():
                 p.drawPixmap(int(sx - pm.width() / 2), int(sy - pm.height() / 2), pm)
-                if is_wp and kind in ("chest", "chest_orb"):
+                if is_wp and kind in ("chest", "chest_orb", "checkpoint"):
+                    # A goldorb teleporter wears the same gold ring as a
+                    # tracked chest: this is the spot the compass follows.
                     p.setPen(QtGui.QPen(QtGui.QColor(theme.CHEST), 2))
                     p.setBrush(QtCore.Qt.NoBrush)
                     halo_rad = (pm.width() / 2) + 2
@@ -609,6 +659,12 @@ class _Canvas(QtWidgets.QWidget):
                     p.setBrush(QtCore.Qt.NoBrush)
                     halo_rad = (pm.width() / 2) + 2
                     p.drawEllipse(QtCore.QPointF(sx, sy), halo_rad, halo_rad)
+                elif render.needs_discovered_ring(kind, done):
+                    # Undiscovered respawn point: the marker art is the same
+                    # either way, so this thick red ring is what tells a
+                    # discovered point (marked done from the map) apart.
+                    render.draw_undiscovered_ring(
+                        p, sx, sy, (pm.width() / 2) + 3)
             else:
                 col = QtGui.QColor(theme.HERO.get(hero_class, theme.TEXT)) if kind == "hero" and hero_class else QtGui.QColor(theme.KIND_COLOR.get(kind, theme.TEXT))
                 p.setPen(QtGui.QPen(QtGui.QColor(theme.BG), 1) if kind == "hero" else QtCore.Qt.NoPen)
@@ -625,22 +681,31 @@ class _Canvas(QtWidgets.QWidget):
                         p.setBrush(QtCore.Qt.NoBrush)
                         p.drawEllipse(QtCore.QPointF(sx, sy), rad + 2, rad + 2)
 
+        p.setOpacity(1.0)
+        if track_marker is not None:
+            # The compass lives on the map, not in the row: the dashed line
+            # with its arrowhead and the tick beside it says where the tracked
+            # target is and whether it is above or below.
+            render.draw_track_line(self, p, cx + self._pan_x, cy + self._pan_y,
+                                   track_marker[0], track_marker[1],
+                                   int(self.s.minimap_icon_size))
+
         p.setClipping(False)
         # N/E/S/W direction labels are their OWN toggle (minimap_compass_labels)
         # — deliberately independent of the main compass needle (show_compass),
         # so turning the needle off never hides the map's orientation letters.
         if getattr(self.s, "minimap_compass_labels", True):
             render.draw_compass(self, p, cx, cy, min(w, h) / 2 - 4, phi)
-        accent = QtGui.QColor(self.s.hud_accent)
         fwd = (phi - self._heading) if self._heading is not None else (math.pi / 2)
-        arrow_pm = icons.asset_icon("arrow", int(self.s.minimap_icon_size * 1.3))
-        if arrow_pm and not arrow_pm.isNull():
-            p.save()
-            p.translate(cx + self._pan_x, cy + self._pan_y)
-            p.rotate(90.0 - math.degrees(fwd))
-            p.drawPixmap(int(-arrow_pm.width() / 2), int(-arrow_pm.height() / 2), arrow_pm)
-            p.restore()
-        else:
+        # The player marker is drawn AFTER every POI list, on a disc with an
+        # accent ring: in a packed mob area the bare game arrow was the
+        # hardest marker on the map to find. 1.5x the POI size, as it always
+        # was - every style shares one radius, so the size is the same
+        # whichever shape is picked.
+        if not render.draw_player_marker(
+                self, p, cx + self._pan_x, cy + self._pan_y, fwd,
+                int(self.s.minimap_icon_size * 1.5)):
+            accent = QtGui.QColor(self.s.hud_accent)
             p.setBrush(accent)
             p.setPen(QtCore.Qt.NoPen)
             p.drawEllipse(QtCore.QPointF(cx + self._pan_x, cy + self._pan_y), 4, 4)
@@ -697,11 +762,18 @@ class _Canvas(QtWidgets.QWidget):
             if poi and tr:
                 wx, wy, wz, kind, label, poi_id = poi
 
-                # ChestOrb / TimerCollectRun spawned orbs are informational
-                # markers only — not clickable, never tracked as chests.
-                # Right-click done-marking still works (render.mark_done,
-                # dispatched from the right-click branch further down).
-                if kind == "orb" and poi_id in geo_orbs.by_id():
+                # ChestOrb / TimerCollectRun spawned orbs (goldorbs) are
+                # trackable like any waypoint, but as their own kind: a
+                # "chest" target is refused below (they are not chests) and a
+                # "pos" pin would clear once you stand on it. Right-click
+                # done-marking still works (render.mark_done).
+                if kind == "checkpoint":
+                    # A checkpoint is the goldorb teleporter. It keeps its own
+                    # kind (not "pos"): a position pin clears once you walk
+                    # within 10 m, which is where you were standing when you
+                    # clicked the goldorb, so the pin dropped at once.
+                    tr.toggle("checkpoint", f"{wx:.1f},{wy:.1f},{wz:.1f}|{label or kind}|{poi_id}")
+                elif kind == "orb" and poi_id in geo_orbs.by_id():
                     tr.toggle("orb", poi_id)
                 elif (kind.startswith("hero_") or kind in ("enemy", "companion", "spark_enemy")) and label != "?":
                     addr = None
@@ -785,7 +857,8 @@ class _Canvas(QtWidgets.QWidget):
             self._drag = e.globalPosition().toPoint() - self.window().frameGeometry().topLeft()
 
     def mouseMoveEvent(self, e):
-        render.poi_tooltip(self, e)
+        # No hover tooltips on the pins: moving over the map must not pop
+        # text over the radar. Only a drag moves anything.
         if self._drag and e.buttons() & QtCore.Qt.LeftButton:
             self.window().move(e.globalPosition().toPoint() - self._drag)
         elif self._right_drag_start and e.buttons() & QtCore.Qt.RightButton:
@@ -811,7 +884,14 @@ class _Canvas(QtWidgets.QWidget):
                 self.window().persist_geometry()
         if e.button() == QtCore.Qt.RightButton:
             if not self._right_click_panned:
-                render.mark_done(self, e)
+                # the plain hit test skips the corpse: this click asks for it
+                poi = render.poi_at(self, e.position(), include_death=True)
+                if poi and poi[3] == "death":
+                    # the corpse is not a POI to mark done: the right click
+                    # dismisses it (exactly like the HUD's LAST DEATH row)
+                    self._dismiss_last_death()
+                else:
+                    render.mark_done(self, e)
             self._right_drag_start = None
 
     def mouseDoubleClickEvent(self, e):

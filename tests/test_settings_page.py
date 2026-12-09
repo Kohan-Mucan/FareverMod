@@ -306,7 +306,8 @@ def test_pages_tab_headers_do_not_absorb_the_leftover_height(tmp_path,
 
 def test_matrix_builds_all_toggles_and_links(host):
     toggles = _by_attr(host)
-    # 6 common x 2 + orbs dungeon + 4 map-only + players/loot (hud+dungeon)
+    # 6 common x 2 + orbs dungeon + 4 map-only + players/loot
+    # (the last-death skull is a Minimap Radar tile now, not a matrix row)
     assert len(toggles) == 22
     linkable = [r for r in host._matrix_rows.values() if r["linkable"]]
     assert len(linkable) == 7
@@ -867,6 +868,8 @@ def test_hud_display_config_writes(host):
         "entity_hide_collected", "PlayerNames",
         # per-section switches (2026-09-19): the HUD's titlebar buttons
         "entity_show_rift", "show_loot",
+        # the last-death row (off by default, like the minimap's skull)
+        "entity_last_death",
     }
     # Gather Assist (the harvest loop) starts OFF: it takes the target over.
     assert host.s.gather_assist is False
@@ -893,6 +896,49 @@ def test_hud_display_config_writes(host):
     assert ("gather_assist", True) in host.writes
 
 
+def test_row_marker_button_cycles_every_mode(host):
+    """One cycling button per HUD card (like the radar marker button), not a
+    row of tiles or an on/off switch: each click walks the next mode and BOTH
+    cards name the mode that is now in force."""
+    from farever_companion.config.model import ROW_MARKER_MODES
+
+    assert len(host._row_marker_btns) == 2
+    start = ROW_MARKER_MODES.index(host.s.hud_row_markers)
+    for step in range(1, len(ROW_MARKER_MODES) + 1):
+        host._row_marker_btns[0].click()
+        want = ROW_MARKER_MODES[(start + step) % len(ROW_MARKER_MODES)]
+        assert host.s.hud_row_markers == want
+        assert ("hud_row_markers", want) in host.writes
+        assert {b.text() for b in host._row_marker_btns} == {
+            host.ROW_MARKER_LABELS[want]}
+
+
+def test_the_old_turn_cue_switch_loads_as_a_row_marker_mode(
+        monkeypatch, tmp_path):
+    """A settings file that still holds the retired `hud_turn_cues` boolean
+    loads into the mode it meant (ON: cue + height, OFF: the distance alone),
+    retired modes map to their nearest survivor, and an unknown token clamps
+    to the default instead of reaching a row."""
+    from farever_companion.config.model import Settings
+    from farever_companion.config.store import _settings_path
+
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    p = _settings_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    assert Settings().hud_row_markers == "Distance + Height"
+
+    p.write_text('{"hud_turn_cues": false}', encoding="utf-8")
+    assert Settings.load().hud_row_markers == "Distance"
+    p.write_text('{"hud_turn_cues": true}', encoding="utf-8")
+    assert Settings.load().hud_row_markers == "Distance + Height"
+    p.write_text('{"hud_row_markers": "Compass"}', encoding="utf-8")
+    assert Settings.load().hud_row_markers == "Distance + Height"
+    p.write_text('{"hud_row_markers": "Height"}', encoding="utf-8")
+    assert Settings.load().hud_row_markers == "Distance"
+    p.write_text('{"hud_row_markers": "Nonsense"}', encoding="utf-8")
+    assert Settings.load().hud_row_markers == "Distance + Height"
+
+
 def test_minimap_section_writes(host):
     by_attr = dict(host._minimap_toggles)
     assert set(by_attr) == {
@@ -900,6 +946,8 @@ def test_minimap_section_writes(host):
         "minimap_texture", "minimap_icons",
         "minimap_hide_collected", "minimap_limit_by_zone",
         "minimap_compass_labels", "minimap_snap_player",
+        # the last-death skull lives here, not in the Layers matrix
+        "minimap_last_death",
     }
     # Snap-to-player defaults ON: the radar is meant to follow the player, and
     # a panned view used to stick for the whole session instead.
@@ -927,6 +975,9 @@ def test_minimap_section_writes(host):
     assert host.s.minimap_hide_collected is True
     by_attr["minimap_limit_by_zone"].setChecked(True)    # default False
     assert host.s.minimap_limit_by_zone is True
+    by_attr["minimap_last_death"].setChecked(True)       # default False
+    assert host.s.minimap_last_death is True
+    assert ("minimap_last_death", True) in host.writes
 
     # shape segmented -> writes on click (currentChanged fires on clicks)
     assert host._minimap_shape.currentText() == "Square"  # default
@@ -2091,3 +2142,34 @@ def test_pb_history_is_stack_only_not_sidebar_or_pages_tile(panel):
     assert inner is not None
     assert inner.consume_pane_back() is True
     assert panel._current_page() == "combat"
+
+
+def test_the_marker_button_walks_four_styles_and_names_old_ones(host):
+    """The radar marker button cycles the four shipped styles only (no pale
+    "Highlight" any more), and a retired saved name is labelled as the shape
+    the renderer now draws for it instead of naming art that is gone."""
+    from farever_companion.ui.pages.settings.hud import SettingsHudMixin
+
+    styles = SettingsHudMixin.MARKER_STYLES
+    assert styles == ("Pointer", "Arrow", "Pointer Ring", "Arrow Ring")
+
+    start = host.s.minimap_player_marker
+    seen = [start]
+    for _ in range(len(styles)):
+        host._minimap_player_marker.click()
+        seen.append(host.s.minimap_player_marker)
+    # four clicks walk the whole ring and come back to the start
+    assert seen[0] == seen[-1]
+    assert set(seen) == set(styles)
+
+    for old, shown in (("Arrow Highlight", "Arrow"),
+                       ("Pointer Highlight", "Pointer"),
+                       ("Dot", "Pointer"),
+                       ("a value from an older build", "Pointer")):
+        host.s.minimap_player_marker = old
+        host._sync_minimap_player_marker()
+        assert host._minimap_player_marker.text() == shown
+        # the next click starts from that shape, not from a stale index
+        host._minimap_player_marker.click()
+        assert host.s.minimap_player_marker == styles[
+            (styles.index(shown) + 1) % len(styles)]

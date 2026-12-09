@@ -340,12 +340,44 @@ def test_augment_plan_shape_and_grants_on_real_loadout():
         assert pick["grants"]
         for stat, value in pick["grants"]:
             assert gems[pick["item"]]["stats"][stat] == value
-    # a conversion rides a rating the piece actually rolls
+    # a conversion rides a rating the piece actually rolls, at the
+    # bigger of the two gift families' sizes (Blighted 32 over
+    # Corrupted 20), and it names the family it quoted
+    rare = {(c["source"], c["target"], c["family"]): c["rare"]["value"]
+            for c in idata.enchant_conversions()}
     for conv in plan["conversions"]:
-        assert set(conv) == {"slot", "source", "target", "value"}
-        assert conv["value"] == 20                 # Rare DemonGearConversion
+        assert set(conv) == {"slot", "source", "target", "value",
+                             "family"}
+        assert conv["value"] == rare[(conv["source"], conv["target"],
+                                      conv["family"])]
+        pair = (conv["source"], conv["target"])
+        assert conv["value"] == max(v for (s, t, _), v in rare.items()
+                                     if (s, t) == pair)
         assert conv["source"] in idata.gear_ratings(
             {"W1": w1, **slots}[conv["slot"]])
+
+
+def test_weapon_conversion_hint_states_both_families():
+    """The weapon card's 🔄 line prices a trade once, with the Rare
+    gain of BOTH gift families side by side — the `_2` Blighted twins
+    trade the same twelve conversions at ±32/±64, so a hint listing only
+    the Corrupted ±20/+40 hides what the player may own."""
+    from farever_companion.ui.pages.items.loadout_weapons import (
+        ench_hint_text)
+    convs = idata.enchant_conversions()
+    text = ench_hint_text(convs)
+    assert text.startswith("🔄 "), text
+    assert "+20/+32" in text, text          # Corrupted then Blighted
+    # 12 trades, 3 entries, the rest counted
+    assert "more" in text and text.endswith("more"), text
+    # every trade appears once, never once per family
+    body = text.split(" ", 1)[1].split(" · ")
+    shown = [p.rsplit(" ", 1)[0] for p in body if "→" in p]
+    assert len(shown) == len(set(shown)) == 3, shown
+    assert ench_hint_text([]) == ""
+    assert ench_hint_text(None) == ""
+    assert ench_hint_text(convs, " · 50% on Arsenal").endswith(
+        "more · 50% on Arsenal")
 
 
 def test_augment_plan_totals_include_every_grant():

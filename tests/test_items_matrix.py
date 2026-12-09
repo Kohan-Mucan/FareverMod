@@ -215,13 +215,13 @@ def _expected_base_cols(ladder, label, cols):
 @_SECTION_MARK
 def test_subheaders_on_true_base_and_max_columns():
     grid = _grid("Sword_Craft")
-    # the refreshed stat sheet widened every rarity's climb, so the columns
-    # no longer share: Epic's base clears Rare's max, Legendary's clears
-    # Epic's
+    # the refreshed stat sheet narrowed the climb so the blocks share
+    # columns: Epic's base lands on Rare's max, while Legendary runs past
+    # both (its base shares Epic's max)
     assert _labels(grid, 1) == [
-        (1, "base"), (4, "max"),                   # Rare base + its 3 upgrades
-        (5, "base"), (7, "base"), (9, "max"),      # Epic base, Leg base, Epic max
-        (12, "max"),                               # Legendary max
+        (1, "base"), (3, "base"), (4, "max"),      # Rare base, Epic base, Rare max
+        (5, "base"), (7, "max"),                   # Legendary base, Epic max
+        (10, "max"),                               # Legendary max
     ]
     # ...and a weapon the game hands out at ONE rung shows that one rung:
     # Book_Start is sold Rare by the Guild Merchant and no box rolls it
@@ -412,8 +412,8 @@ def test_bars_span_true_base_to_max_with_nubs():
     bars = _bar_rows(grid)
     assert [(r, c, cs) for (r, c, cs, _) in bars] == [
             (7, 1, 4),     # Rare (base + its 3 upgrades)
-            (8, 5, 5),     # Epic — clears Rare's max with the refreshed stats
-            (9, 7, 6),     # Legendary — clears Epic's max
+            (8, 3, 5),     # Epic — base shares Rare's max, runs 2 past it
+            (9, 5, 6),     # Legendary — base shares Epic's max
         ]
     for (_r, _c, _cs, w) in bars:
         lay = w.layout()
@@ -584,7 +584,7 @@ def test_level_label_above_base_column():
     assert [(r, c, w.text()) for (r, c, _, w) in _rows(plain)
                 if r == 0 and hasattr(w, "text")] == \
             [(0, 0, "STATS"), (0, 1, "RARE"), (0, 5, "EPIC"),
-             (0, 10, "LEGENDARY")]
+             (0, 8, "LEGENDARY")]
     lbl = QtWidgets.QLabel("L25")
     lab = build_upgrades_matrix(ladder, level_label=lbl)
     assert lab.indexOf(lbl) >= 0
@@ -594,7 +594,7 @@ def test_level_label_above_base_column():
     assert [(r, c, w.text()) for (r, c, _, w) in _rows(lab)
             if r == 1 and hasattr(w, "text")] == \
             [(1, 0, "STATS"), (1, 1, "RARE"), (1, 5, "EPIC"),
-             (1, 10, "LEGENDARY")]
+             (1, 8, "LEGENDARY")]
 
 
 # ======================================================================
@@ -735,7 +735,7 @@ def test_unreleased_gear_sits_in_its_own_bar():
     grouped them; the same rule now covers armour and jewelry."""
     p = _page()
     for text, cat, total, n_un, n_shown in (("Armor", "Armor", 762, 208, 48),
-                                           ("Jewelry", "Accessory", 68, 4, 2)):
+                                           ("Jewelry", "Accessory", 69, 5, 2)):
         support.quick_pick(p, text)
         sec = bar_header = bar_cat = None
         bar: list = []
@@ -1200,10 +1200,10 @@ def test_rarity_buttons_hide_tiers_the_tab_never_rolls():
             "Epic": False, "Legendary": False}
     assert not p._items_rarity_toggle_box.isVisible()
 
-    # No gate on the Weapons tab: all 36 weapons show at once, whatever the
+    # No gate on the Weapons tab: all 46 weapons show at once, whatever the
     # stored pick holds.
     all_ids = {li.data(support.ID_ROLE) for li in _weapon_rows(p)}
-    assert len(all_ids) == 36
+    assert len(all_ids) == 46
     assert _visible_weapon_ids(p) == all_ids
     p._items_rarity_filter = {"Epic"}
     p._items_refilter()
@@ -1232,7 +1232,7 @@ def test_weapons_tab_shows_every_weapon_with_no_rarity_row():
     assert not p._items_rarity_toggle_box.isVisible()
 
     every = _visible_weapon_ids(p)
-    assert len(every) == 36                      # the whole catalog, unfiltered
+    assert len(every) == 46                      # the whole catalog, unfiltered
     rare = QtGui.QColor(theme.rarity_color("Rare"))
     assert all(li.foreground().color() == rare
                for li in _weapon_rows(p) if not li.isHidden())
@@ -1899,9 +1899,11 @@ def test_nightling_vendor_gear_is_not_called_a_shared_set():
     # pieces · sold by Mira", which claimed 25 pieces from a source that never
     # said which boxes they come out of — and which box you buy is the whole
     # point, since each rolls its own table at your level.
-    assert "3 boxes" in hdr
-    for box in ("Chaotic Gear Cache", "Chaotic Weapon Cache",
-                "Heroic Chaotic Gear Cache"):
+    assert "6 boxes" in hdr
+    for box in ("Chaotic Gear Cache I", "Chaotic Gear Cache II",
+                "Chaotic Weapon Cache I", "Chaotic Weapon Cache II",
+                "Heroic Chaotic Gear Cache I",
+                "Heroic Chaotic Gear Cache II"):
         assert any(box in t for t in labels), box
     assert not any("drops in:" in t for t in labels), labels
     # no DUNGEONS header: Mira's boss-style row stands over the bare dungeon
@@ -1969,16 +1971,19 @@ def test_items_tab_has_an_unreleased_filter_for_the_unreachable_boxes():
     from farever_companion.ui.pages.items.support import ID_ROLE
     want = {b["cache"] for b in idata.unreleased_caches()}
     assert want, "no unreleased boxes — the chip would not be built"
-    # ONE box: the Epic Demon set. The two Hero caches Shiro James sells were
-    # mislabelled here until his open shop was read directly (2026-09-26) —
-    # the item sheet has no row for either, so absence alone said "unreleased".
-    assert want == {"HM_Demon_Cache_25"}
+    # FOUR boxes: the Epic Demon set at both levels, plus the level-35 Hero
+    # Gear and Hero Weapon boxes. The level-25 Hero caches Shiro James sells
+    # were mislabelled here until his open shop was read directly (2026-09-26)
+    # — the item sheet has no row for either, so absence alone said
+    # "unreleased".
+    assert want == {"HM_Demon_Cache_25", "HM_Demon_Cache_35",
+                    "HM_Gear_Cache_35", "HM_Weapon_Cache_35"}
 
     p = _page()
     box = p._page_all_items_view()          # keep the widget tree alive
     p._box_ref = box
     assert "@unreleased" in p._items_allcat_chips
-    assert "1" in p._items_allcat_chips["@unreleased"].text()
+    assert "4" in p._items_allcat_chips["@unreleased"].text()
 
     lw = p._items_all_list
     p._items_toggle_allcat("@unreleased", True)
@@ -2003,25 +2008,29 @@ def test_nightling_lists_mira_as_her_own_vendor_line_not_a_boss_drop():
     rows carry only what the boss actually drops."""
     from farever_companion.data import items as idata
     boxes = idata.faction_caches("Demon")
-    # three: the two Rare gear boxes Mira sells, plus the unreleased Epic one.
-    # The gift box is NOT here — it is an augment roll, not gear, and the
-    # user does not want it in a drop list. There is no Nightling epic WEAPON
-    # box; HM_Weapon_Cache_25's contents are faction "World", not Demon.
-    assert [b["rarity"] for b in boxes] == ["Rare", "Rare", "Epic"]
+    # six: the Rare gear and weapon boxes Mira sells in both the I and II
+    # tiers, plus the unreleased Epic pair. The gift boxes are NOT here —
+    # they are augment rolls, not gear, and the user does not want them in a
+    # drop list. There is no Nightling epic WEAPON box: both Hero Weapon
+    # caches' contents are faction "World", not Demon.
+    assert [b["rarity"] for b in boxes] == [
+        "Rare", "Rare", "Rare", "Rare", "Epic", "Epic"]
     assert [b["cache"] for b in boxes] == [
-        "Rift_Gear_Cache", "Rift_Weapon_Cache", "HM_Demon_Cache_25"]
+        "Rift_Gear_Cache", "Rift_Gear_Cache_35",
+        "Rift_Weapon_Cache", "Rift_Weapon_Cache_35",
+        "HM_Demon_Cache_25", "HM_Demon_Cache_35"]
     assert "Chaotic Gift Cache" not in [b["name"] for b in boxes]
     assert {b["cache"] for b in boxes if b["unreleased"]} == {
-        "HM_Demon_Cache_25"}
-    # the two sold ones name her; the unreleased one names no vendor at all
+        "HM_Demon_Cache_25", "HM_Demon_Cache_35"}
+    # the four sold ones name her; the unreleased two name no vendor at all
     assert {b["vendor"] for b in boxes if not b["unreleased"]} == {
         "Mira, Demon Huntress"}
-    assert [b["vendor"] for b in boxes if b["cache"] == "HM_Demon_Cache_25"] \
-        == [""]
+    assert [b["vendor"] for b in boxes if b["unreleased"]] == ["", ""]
     # her prices are still recoverable from the loot-table attribution
-    stock = idata.vendor_caches("Mira, Demon Huntress")
-    assert stock[0]["cost"] == (("Nightblood", 10),)
-    assert stock[2]["cost"] == (("Nightblood", 5),)
+    stock = {b["cache"]: b for b in idata.vendor_caches("Mira, Demon Huntress")}
+    assert stock["Rift_Gear_Cache"]["cost"] == (("Nightblood", 10),)
+    assert stock["Rift_Gear_Cache_35"]["cost"] == (("Nightblood", 10),)
+    assert stock["Rift_Gift_Cache"]["cost"] == (("Nightblood", 5),)
     # Shiro James is a different vendor entirely — the Medal of Glory trader
     # in the hubs, recorded from his open shop on 2026-09-26. He sells the two
     # Hero caches at 100 medals each, which is why the Nightling's vendor line
@@ -2043,20 +2052,24 @@ def test_nightling_lists_mira_as_her_own_vendor_line_not_a_boss_drop():
         assert not any("Chaotic" in x for x in row), (boss, row)
         assert "UNRELEASED" not in row, (boss, row)
 
-    # and the vendor is a line of her own, carrying her three
+    # and the vendor is a line of her own, carrying her six boxes
     vrow = _boss_row_labels(dv, "Mira, Demon Huntress")
     assert vrow, "no vendor line for the Nightling"
-    for nm in ("Chaotic Gear Cache", "Chaotic Weapon Cache",
-               "Heroic Chaotic Gear Cache"):
+    for nm in ("Chaotic Gear Cache I", "Chaotic Gear Cache II",
+               "Chaotic Weapon Cache I", "Chaotic Weapon Cache II",
+               "Heroic Chaotic Gear Cache I",
+               "Heroic Chaotic Gear Cache II"):
         assert nm in vrow, (nm, vrow)
     assert "Chaotic Gift Cache" not in vrow, vrow
-    # Every chip on the line names a DIFFERENT box. Two of her three share
-    # the sheet name "Chaotic Gear Cache", which used to render as two chips
-    # reading identically — different tier, different level model, different
-    # contents, same words. The Epic one is listed as the Heroic box, matching
-    # its siblings' "Hero *" prefix, so the line can be read at a glance.
-    chips = [t for t in vrow if t.endswith("Cache")]
-    assert len(chips) == len(set(chips)) == 3, chips
+    # Every chip on the line names a DIFFERENT box. The Rift and Heroic gear
+    # boxes share a sheet name at each tier ("Chaotic Gear Cache I"/"II"),
+    # which would render as two chips reading identically — different tier,
+    # different level model, different contents, same words. The Epic ones are
+    # listed as the Heroic boxes, matching their siblings' "Hero *" prefix, so
+    # the line can be read at a glance.
+    chips = [t for t in vrow if t.endswith("Cache") or
+             t.endswith("Cache I") or t.endswith("Cache II")]
+    assert len(chips) == len(set(chips)) == 6, chips
     # no UNRELEASED tag on the vendor line: a list that is only meant to say
     # "she sells these" does not need one chip carrying that word. The
     # distinction lives in the chip's tooltip and on the box's own pane.
@@ -2100,9 +2113,9 @@ def test_a_box_split_evenly_across_families_is_credited_to_none():
     from farever_companion.data import items as idata
     for fac in ("Bee", "Kobold", "Manfish", "Crimson"):
         assert idata.faction_caches(fac) == (), fac
-    # the Nightling is unaffected — it owns its boxes outright (3, with the
-    # gift box excluded: an augment roll is not gear)
-    assert len(idata.faction_caches("Demon")) == 3
+    # the Nightling is unaffected — it owns its boxes outright (6, with the
+    # gift boxes excluded: an augment roll is not gear)
+    assert len(idata.faction_caches("Demon")) == 6
 
     p = _page()
     support.quick_pick(p, "Dungeons")
@@ -2129,7 +2142,7 @@ def test_clicking_a_cache_opens_its_contents_in_the_pane():
     assert p._dg_pane_state == "box"
     assert p._dg_rendered_box == "Rift_Weapon_Cache"
     labs = _pane_labels(p)
-    assert "Chaotic Weapon Cache" in labs
+    assert "Chaotic Weapon Cache I" in labs
     assert any("4 pieces" in t for t in labs), labs[:6]
     assert any("YOUR level" in t for t in labs), labs[:6]
 
@@ -2500,7 +2513,10 @@ def test_weapon_picker_opens_on_the_classes_weapons():
                   for i in range(dlg._list.count())]
         assert listed, "the class filter left the list empty"
         for iid in listed:
-            assert "Fighter" in (idata.item(iid).get("classes") or []), iid
+            classes = idata.item(iid).get("classes") or []
+            # class-agnostic weapons (classes == []) are offered to every
+            # class; S_Test is one in the refreshed catalog
+            assert not classes or "Fighter" in classes, iid
         filtered = len(listed)
         # the popout offers no second class control to disagree with the page
         assert not dlg.findChildren(C.FilterChip)
@@ -2759,7 +2775,7 @@ def test_the_off_hand_takes_shields_and_nothing_else():
     The auto-fill needed its own data helper, not a narrowed
     `suggest_main_weapon`: that scorer carries the primary-stat gate, which
     keeps out anything that cannot roll the build's scaling stat — and every
-    shield is Armor-only, so the gate rejected all four of them and the
+    shield is Armor-only, so the gate rejected all five of them and the
     off-hand came up EMPTY for a class that can plainly use one.
     `suggest_offhand_shield` scores shields with the gate off (a shield has
     no scaling stat to roll) and the class filter still on.
@@ -2780,7 +2796,7 @@ def test_the_off_hand_takes_shields_and_nothing_else():
                for i in range(dlg._list.count())]
         assert ids, "the off-hand lists nothing"
         assert all(idata.is_shield(i) for i in ids), ids
-        assert len(ids) == 4, ids          # every Shield row in the catalog
+        assert len(ids) == 5, ids          # every Shield row in the catalog
     finally:
         p._active_picker_dlg.deleteLater()
         p._active_picker_dlg = None
@@ -3215,7 +3231,7 @@ def test_the_collection_rarity_chips_mean_different_things_per_slot():
         contains. The catalog has 160 Rare and 127 Epic gear and NO
         Legendary, so Legendary must not be offered there: it could only
         ever open the empty state.
-      WEAPONS slot — a rarity PROJECTION. All 36 weapons are display-Rare,
+      WEAPONS slot — a rarity PROJECTION. All 46 weapons are display-Rare,
         but they carry per-rarity stats (Rare +3 / Epic +4 / Legendary +5),
         so clicking Epic shows every weapon AT Epic, and the tile names the
         tier it is showing.
@@ -3390,7 +3406,7 @@ def test_picker_rows_lead_with_their_rarity():
     The rarity colour was the only signal, and colour is the one thing a
     glance down a list of thirty weapons cannot resolve. Weapons carry the
     gear slots' junk rule too — no Common, no Uncommon, no level-0 rows —
-    which is a no-op on today's catalog (all 36 weapons are display-Rare,
+    which is a no-op on today's catalog (all 46 weapons are display-Rare,
     the town ones being authored Uncommon but sold as Rare) and a guard
     against a Common weapon appearing in a slot the loadout rejects. The
     stats beside the name are the piece's own scaled to 25, the level the

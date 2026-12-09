@@ -15,7 +15,8 @@ from __future__ import annotations
 from .. import theme
 from ...core import game_state
 from ...data import units as udata
-from .entity_rows import RowSpec
+from .entity_rows import (
+    RowSpec, dist_text, hud_view_phi, level_dz, side_bearing)
 
 _AVOID_COLOR = "#ff5252"
 
@@ -102,8 +103,17 @@ class DungeonRenderMixin:
             outlined=True, marker="rift", font_size=15,
         )], isz)
 
+    def _dg_view(self):
+        """The tick's player position and the live view rotation: (px, py,
+        pz, phi). The same source as the Entity HUD and the minimap's needle,
+        so every row's ▲/▼ and «/» cue agrees between the two HUDs."""
+        xyz = getattr(self, "_dg_xyz", None)
+        return ((xyz[0], xyz[1], xyz[2]) if xyz else (None, None, None)) + (
+            hud_view_phi(self, xyz),)
+
     def _render_dg_sections(self, profile):
         isz = round(self.s.icon_size * self._scale)
+        px, py, pz, phi = self._dg_view()
 
         # --- FOOD (top of the HUD; player-placed feasts / cauldrons) --------
         # dungeon_show_food: the FOOD card is toggleable like every other
@@ -196,9 +206,12 @@ class DungeonRenderMixin:
             display = name if count <= 1 else f"{name} (x{count})"
             if is_boss:
                 # Boss value = live HP% (distance is irrelevant).
-                value = hp_txt or "HP --"
+                value, dz = hp_txt or "HP --", None
             else:
-                value = f"{d:>6.0f}m"
+                dz = level_dz(getattr(e, "z", None), pz)
+                value = dist_text(
+                    d,
+                    side_bearing(phi, px, py, e.x, e.y))
             thick = 4 if (is_boss or is_champion or is_avoid
                           or _dg_is_elite(uid)) else 2
             # plain trash gets no second line at all: no HP%, no noise
@@ -213,7 +226,7 @@ class DungeonRenderMixin:
                 "Units", uid, col, display, name_col,
                 sub=row_sub,
                 sub_color=_AVOID_COLOR if is_avoid else None,
-                value=value, bold=is_boss or is_avoid,
+                value=value, level_dz=dz, bold=is_boss or is_avoid,
                 highlight=tracked, outlined=True,
                 outline_border=thick,
                 border_color=border,
@@ -275,10 +288,14 @@ class DungeonRenderMixin:
             # InstanceOrbs aren't registered world orbs — track as a pos waypoint.
             pos_key = f"{o.x:.1f},{o.y:.1f},{o.z:.1f}|{label}"
             tracked = self._is_tracked("pos", pos_key)
+            dz = level_dz(o.z, pz)
             orb_specs.append(RowSpec(
                 None, None, theme.KIND_COLOR["orb"],
                 label, self.s.hud_accent or theme.ACCENT if tracked else theme.KIND_COLOR["orb"],
-                value=f"{d:>6.0f}m", bold=tracked,
+                value=dist_text(d,
+                                side_bearing(phi, px, py, o.x, o.y)),
+                level_dz=dz,
+                bold=tracked,
                 highlight=tracked, outlined=True, outline_border=2,
                 cb=(lambda k=pos_key: self._track("pos", k)),
                 right_cb=(lambda oid=eid: self._dg_mark_orb_done(oid)),
@@ -321,10 +338,13 @@ class DungeonRenderMixin:
         they match the Entity HUD's group section, which always names rows.
         My own hero never passes are_in_same_group(self), so
         hero_display_name would fall back to the class label there; resolve
-        me directly instead (same pattern as the DPS tracker).
+        me directly instead (same pattern as the DPS tracker). Each row's
+        height column carries the Entity HUD's ▲/▼ marker and its metres;
+        the value itself keeps just the distance (and a «/» turn cue).
         """
         deaths = getattr(self, "_dg_death_counts", {})
         pa = getattr(self.model, "player_addr", 0)
+        px, py, pz, phi = self._dg_view()
         specs = []
         for e, d in self._dg_players:
             addr = getattr(e, "addr", None)
@@ -339,9 +359,14 @@ class DungeonRenderMixin:
                 name += f" ☠{n_dead}"
             col = theme.HERO.get(self._dg_hero_class(e).lower(), "#c2c6d0")
             key = ("player", addr)
+            dz = level_dz(getattr(e, "z", None), pz)
             specs.append(RowSpec(
                 None, None, col, name, col,
-                value=f"{d:>6.0f}m",
+                value=dist_text(d,
+                                side_bearing(phi, px, py,
+                                             getattr(e, "x", None),
+                                             getattr(e, "y", None))),
+                level_dz=dz,
                 ui_icon="player",
                 cb=(lambda k=key, u=getattr(e, "unit_id", None), a=addr:
                     self._dg_select(k, u, a)) if addr is not None else None,
@@ -357,9 +382,12 @@ class DungeonRenderMixin:
         """Rift PLAYERS: grouped by class (the pre-2026-09-18 rendering).
 
         Rifts host rival parties too — dozens of heroes — so per-name rows
-        would spill past the HUD; class grouping stays informative.
+        would spill past the HUD; class grouping stays informative. Each row
+        shows its nearest member's distance, so its ▲/▼ level marker follows
+        that same member.
         """
         deaths = getattr(self, "_dg_death_counts", {})
+        px, py, pz, phi = self._dg_view()
         classes: dict[str, list] = {}
         for e, d in self._dg_players:
             classes.setdefault(self._dg_hero_class(e), []).append((e, d))
@@ -368,6 +396,7 @@ class DungeonRenderMixin:
                                    key=lambda kv: min(dd for _e, dd in kv[1])):
             count = len(members)
             d = min(dd for _e, dd in members)
+            near = min(members, key=lambda m: m[1])
             n_dead = sum(deaths.get(getattr(e, "addr", None), 0)
                          for e, _dd in members)
             # deaths ride inline ("Priest (x2 · ☠3)")
@@ -375,9 +404,14 @@ class DungeonRenderMixin:
             if n_dead:
                 display += f" · ☠{n_dead}" if count > 1 else f" ☠{n_dead}"
             col = theme.HERO.get(cls.lower(), "#c2c6d0")
+            dz = level_dz(getattr(near[0], "z", None), pz)
             specs.append(RowSpec(
                 None, None, col, display, col,
-                value=f"{d:>6.0f}m",
+                value=dist_text(d,
+                                side_bearing(phi, px, py,
+                                             getattr(near[0], "x", None),
+                                             getattr(near[0], "y", None))),
+                level_dz=dz,
                 ui_icon="player",
                 key=("player", cls)))
         self.dg_player_box.show()

@@ -715,6 +715,89 @@ def marker(name: str, size: int, accent: str | None = None, border: int = 2,
     return out
 
 
+@lru_cache(maxsize=16)
+def last_death_marker(size: int, sheet: str = "minimap"):
+    """The game's OWN last-death skull: a WHITE skull with RED eyes.
+
+    The bundled `skull` cell is a flat RED skull; the game marks the corpse
+    with a white one whose eye sockets are red. The art's alpha IS the
+    silhouette, so only the colours are rebuilt: body white, eye sockets red
+    (the two largest holes the silhouette encloses), the nose and tooth gaps
+    transparent as in the art. Checked against it: the cell encloses exactly
+    three holes, the eyes (mirrored, equal area) and a much smaller nose, so
+    "the two largest" is measured, not a guess. Cached per (size, sheet).
+
+    The white skull is drawn on a BLACK keyline: white art has no edge of its
+    own, so over a bright zone (and the HUD's translucent panel) the shape
+    dissolved into whatever was behind it.
+    """
+    QtGui, QtCore = _qt()
+    big = max(size * 2, 48)                # analyse at 2x, then shrink
+    art = asset_icon("skull", big, sheet)
+    if art is None or art.isNull():
+        return None
+    src = QtGui.QImage(big, big, QtGui.QImage.Format_ARGB32)
+    src.fill(QtGui.QColor(0, 0, 0, 0))
+    p = QtGui.QPainter(src)
+    p.drawPixmap((big - art.width()) // 2, (big - art.height()) // 2, art)
+    p.end()
+    a8 = src.convertToFormat(QtGui.QImage.Format_Alpha8)
+    raw, stride = bytes(a8.constBits()), a8.bytesPerLine()
+    grid = bytearray(big * big)            # 0 clear, 1 body, 2 eye socket
+    for y in range(big):
+        base, row = y * big, raw[y * stride:y * stride + big]
+        for x in range(big):
+            if row[x] >= 128:
+                grid[base + x] = 1
+    seen = bytearray(big * big)
+    holes = []
+    for i0 in range(big * big):
+        if grid[i0] or seen[i0]:
+            continue
+        stack, cells, edge = [i0], [], False
+        seen[i0] = 1
+        while stack:
+            i = stack.pop()
+            cells.append(i)
+            x, y = i % big, i // big
+            if x in (0, big - 1) or y in (0, big - 1):
+                edge = True
+            for j in (i - 1, i + 1, i - big, i + big):
+                if 0 <= j < big * big and not grid[j] and not seen[j]:
+                    seen[j] = 1
+                    stack.append(j)
+        if not edge:                       # not touching the border: enclosed
+            holes.append(cells)
+    holes.sort(key=len, reverse=True)
+    for cells in holes[:2]:                # the two eye sockets
+        for i in cells:
+            grid[i] = 2
+    body, eye = b"\xf2\xf2\xf2\xff", b"\xd6\x1f\x2c\xff"
+    out = bytearray(big * big * 4)
+    for i, cell in enumerate(grid):
+        if cell:
+            out[i * 4:i * 4 + 4] = body if cell == 1 else eye
+    img = QtGui.QImage(bytes(out), big, big, QtGui.QImage.Format_RGBA8888).copy()
+    # Black keyline: the art is inset a pixel and drawn again as a near-black
+    # silhouette in the eight directions around it, so the outline hugs the
+    # skull instead of boxing it. "#0b0e14" is the project's one keyline colour
+    # (`_silhouette`'s, what `marker`/`outlined` put behind their sprites).
+    pad = 1
+    art = QtGui.QPixmap.fromImage(img.scaled(
+        max(2, size - 2 * pad), max(2, size - 2 * pad),
+        QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.SmoothTransformation))
+    pm = QtGui.QPixmap(size, size)
+    pm.fill(QtGui.QColor(0, 0, 0, 0))
+    qp = QtGui.QPainter(pm)
+    qp.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
+    keyline = _silhouette(art, "#0b0e14")
+    for dx, dy in _disk_offsets(pad):
+        qp.drawPixmap(pad + dx, pad + dy, keyline)
+    qp.drawPixmap(pad, pad, art)
+    qp.end()
+    return pm
+
+
 def marker_qicon(name: str, size: int = 20, accent: str | None = None, border: int = 2):
     """`marker` wrapped as a QIcon (for QPushButton.setIcon)."""
     QtGui, _ = _qt()

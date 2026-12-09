@@ -153,6 +153,28 @@ def test_new_section_settings_exist_on_config():
 
 # --- 2. render-side gates (the actual hiding) -----------------------------
 
+def test_food_rows_build_from_a_real_food_station():
+    """The REAL `food_specs` (the `_Host` above stubs it) over a real
+    FoodStation: the FOOD row carries the distance, its height column and
+    its key. A FoodStation has `z` like every other world object, and
+    that read is what the dev harness's `_FakeFood` omitted — the real
+    builder then crashed on `f.z` while this file's stub hid the path."""
+    from farever_companion.core.scene import FoodStation
+
+    class _FoodHost:
+        s = _S()
+        model = None
+        _dg_xyz = (0.0, 0.0, 0.0)
+        _dg_food = [FoodStation(addr=0x900, name="Plainswalker Feast",
+                                x=3.0, y=4.0, z=6.0)]
+
+    rows = DungeonOverlay.food_specs(_FoodHost(), 20)
+    assert rows and len(rows) == 1
+    assert rows[0].value == "5m"          # 3/4/0 from the player, alive
+    assert rows[0].level_dz == 6.0          # 6m above the player
+    assert rows[0].key == ("food", 0x900)
+
+
 def test_food_toggle_hides_food_section():
     host = _Host()
     host._render_dg_sections(None)

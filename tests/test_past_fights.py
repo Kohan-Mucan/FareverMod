@@ -1780,3 +1780,58 @@ def test_a_fight_row_without_a_party_keeps_the_count_it_always_had(
     labels = _row_labels(_visible_fight_rows(host)[0])
     assert any("1 players" in t for t in labels), labels
     assert not any("present" in t for t in labels), labels
+
+
+def test_the_failure_mark_uses_a_glyph_the_row_font_has():
+    """Every character of the Past Fights summary must exist in the row font.
+
+    `has_failure` marked the row with U+2620, which no installed font carries
+    (measured False for Roboto Condensed, Segoe UI Symbol and Segoe UI), so the
+    row painted a missing-glyph box. The row font has `×`, and this pins that
+    EVERY character the summary can emit has a glyph.
+    """
+    from PySide6 import QtGui, QtWidgets
+
+    from farever_companion.ui import theme
+    from farever_companion.ui.combat import summary_line
+
+    QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    theme.load_fonts()
+    fm = QtGui.QFontMetrics(QtGui.QFont(theme.MONO_FONT))
+    line = summary_line({"fights": 3, "best_damage": 12345.0,
+                         "best_duration": 95.0, "has_failure": True})
+    assert line, "a populated summary must say something"
+    assert "\u00d7" in line, "the failed fight still needs its mark"
+    missing = sorted({ch for ch in line if not fm.inFontUcs4(ord(ch))})
+    assert not missing, (line, missing)
+
+def test_a_rift_log_draws_no_difficulty_chip(tmp_path, monkeypatch):
+    """A rift ships ONE version, so its log is neither NORMAL nor UNKNOWN.
+
+    Live 2026-12-09: a rift's saved fight was badged UNKNOWN. Nothing is
+    missing there - a rift cannot have a Normal/Veteran/Heroic read - so the
+    row draws no difficulty chip, while a real unread dungeon log still says
+    UNKNOWN.
+    """
+    from PySide6 import QtWidgets
+
+    QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    day = tmp_path / "2026-12"
+    _write_log(day, "Nightking Maat Demon_Kartik_Warrior_a1b2.json",
+               [_fight(name="Boss Fight", target="👑 Nightking Maat Demon",
+                       boss_label="Nightking Maat Demon")])
+    _write_log(day, "King Ratsar_Kartik_Warrior_a1b2.json",
+               [_fight(name="Boss Fight", target="👑 King Ratsar",
+                           boss_label="King Ratsar")])
+
+    host = _fights_host(tmp_path, monkeypatch)
+    host._render_past_fights()
+
+    def labels(row):
+        return [w.text() for w in row.findChildren(QtWidgets.QLabel)]
+
+    rows = [(labels(w), w) for w in _visible_log_rows(host)]
+    rift = next(txt for txt in (r[0] for r in rows) if any("Maat" in t for t in txt))
+    other = next(txt for txt in (r[0] for r in rows) if any("Ratsar" in t for t in txt))
+    assert "UNKNOWN" not in rift
+    assert "UNKNOWN" in other

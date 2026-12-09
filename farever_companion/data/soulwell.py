@@ -1,8 +1,9 @@
 """Soulwell offering tunables — the "Sacrifice Corrupted Gift" station.
 
-The Soulwell is the offering station: sacrificing one of the 24
-AugmentDemon gift items grants one of five luck buffs (which one is
-chosen server-side, so the app can only list the possibilities).
+The Soulwell is the offering station: sacrificing one of the 48
+AugmentDemon gift items — 24 'Corrupted Gift' and 24 'Blighted Gift' —
+grants one of five luck buffs (which one is chosen server-side, so the
+app can only list the possibilities).
 Every tunable a buff timer needs is game-authored, in two sheets:
 
 * constant.json's `Soulwell` row — a group of named values: the buff
@@ -14,8 +15,9 @@ Every tunable a buff timer needs is game-authored, in two sheets:
   up: base chance, per-stack increment, cap, and the item type (and
   minimum rarity) the counter ticks on.
 
-The offering POOL is the item catalog: the 24 'Corrupted Gift' items of
-type `AugmentDemon`, the only type the station accepts (see `_GIFT_TYPE`).
+The offering POOL is the item catalog: the 48 gift items of type
+`AugmentDemon` — the 'Corrupted Gift' family and its 'Blighted Gift' `_2`
+variants — the only type the station accepts (see `_GIFT_TYPE`).
 NOTHING here derives that list any more. The tab is a mock-up that names the rule
 rather than listing the gifts, the Items pages work off the `DemonGearUpgrade*`
 ids themselves, and the join that turned a held gift id into a name and a rarity
@@ -206,7 +208,7 @@ def luck_chance(counter_id: str, stacks: int = 0) -> float | None:
 # five buffs a valid offering grants is not a client rule at all — the offer RPC
 # carries exactly `(station, player)` and the server picks off
 # `Soulwell_Statuses` — which is why the tab lists the possibilities instead of
-# predicting one, and why the 24 gifts' individual stat conversions are not
+# predicting one, and why the 48 gifts' individual stat conversions are not
 # shown: the type is what is checked, not which conversion you picked.
 # HAND-FACT: _GIFT_TYPE
 #: The one item type the station accepts (see the rules above).

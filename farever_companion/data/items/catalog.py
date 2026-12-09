@@ -306,6 +306,35 @@ def item_effect_duration(item_id: str) -> int | None:
     return _item_effect_durations().get(item_id)
 
 
+@lru_cache(maxsize=1)
+def _item_descs() -> dict[str, str]:
+    """item id -> the sheet's own effect prose (`texts.desc`).
+
+    The compiler bakes the desc onto the compiled row (see
+    `_compile_standard_sheets`), so the frozen build reads it from the shim;
+    the SOURCE sheet is the fallback for a checkout compiled before that.
+    Only 79 rows carry one — the twelve status potions, the demon sigils, a
+    few bags and currencies — so the map stays small.
+    """
+    out: dict[str, str] = {}
+    for source, key in ((_raw_item_lines(), "desc"),
+                        (_raw_item_sheet_lines(), "texts")):
+        for r in source:
+            iid = r.get("id")
+            if not iid or iid in out:
+                continue
+            text = (r.get("desc") if key == "desc"
+                    else (r.get("texts") or {}).get("desc"))
+            if text:
+                out[iid] = text
+    return out
+
+
+def item_desc(item_id: str) -> str:
+    """The sheet's own effect text for an item ('' when it has none)."""
+    return _item_descs().get(item_id, "")
+
+
 @lru_cache(maxsize=1024)
 def _weapon_skill_ids(item_id: str) -> list[str]:
     it = _data().get("items", {}).get(item_id) or {}

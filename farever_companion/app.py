@@ -407,6 +407,14 @@ def main() -> int:
     win.setWindowIcon(_app_icon())
     win.show()
     _probe("window shown")
+    # Hang watchdog: a frozen UI leaves no traceback of its own, so a daemon
+    # thread dumps every thread's stack into run.log once the GUI thread stops
+    # beating (2026-12-09: reopen in a dungeon, then a silent freeze).
+    try:
+        from .runtime import hangwatch
+        hangwatch.install(win)
+    except Exception as e:  # never let the watchdog break startup
+        print(f"[hangwatch] not installed: {e}", file=sys.stderr, flush=True)
     # dev-only idle-memory probe (ai/workspace/, never shipped): samples RSS +
     # tracemalloc growth into mem_probe_log.txt while the app runs.
     if os.environ.get("FAREVER_MEM_PROBE", "").strip():

@@ -330,7 +330,7 @@ _DEAD_CONSTANT_BASELINE = {
     "OFF_DR_BASESKILL", "OFF_DR_TARGET", "OFF_DR_AMOUNT", "OFF_DR_KILL",
     "OFF_DR_CRITICAL",
     "OFF_BASESKILL_OWNER_PL", "OFF_BASESKILL_KIND",
-    "OFF_HITDATA_BASESKILL", "OFF_UA_HEALTH",
+    "OFF_HITDATA_BASESKILL",
     "OFF_STRING_BYTES", "OFF_STRING_LENGTH",
     # core/ - read tables and tunables whose reader has gone
     "MAX_ANCHORS", "COUNT_WINDOW_S", "DERIVE_SILENCE_S", "CO_COMBAT_WINDOW_S",
@@ -1740,6 +1740,10 @@ _SHARED_HUD_SURFACES = {
     "_CaptureBadge",       # the title-bar capture badge, on the meter and the dummy HUD
     "_scroll_body",        # the scrolled body every HUD hangs its sections on
     "build_loot_specs",    # the loot rows, shared by the dungeon and entity HUDs
+    "dist_text",           # the distance value those shared loot rows spell
+    "side_bearing",         # that value's «/» turn cue, from the same needle frame
+    "level_dz",              # the row height column's z pair, same value's helper
+    "hud_view_phi",         # that cue's model-reading half (nav.live_view_phi)
     "insert_into_titlebar",  # title-bar slotting, used by every badge
     # The meter and the dummy board open the same way, and must keep opening
     # the same way: overlays/dps/widgets.py is the library both are assembled
@@ -3210,8 +3214,17 @@ HAND_GAME_FACTS: tuple[dict, ...] = (
         "where": "farever_companion/data/items/sources.py",
         "guard": "tests/test_item_drops.py"
                  "::test_chaotic_gear_cache_name_is_shared_by_two_different_boxes",
-        "detail": "the disambiguating list name for the two boxes the game "
-                  "both calls \"Chaotic Gear Cache\"",
+        "detail": "the disambiguating list names for the Rift/Heroic gear "
+                  "boxes the game both calls \"Chaotic Gear Cache I/II\"",
+    },
+    {
+        "label": "_REWARD_ROOT_LABELS",
+        "where": "farever_companion/data/items/sources.py",
+        "guard": "tests/test_item_drops.py"
+                 "::test_level_35_reward_items_show_their_recorded_root_tables",
+        "detail": "the player-facing names for the game's direct reward root "
+                  "tables; membership, tables and probabilities come from "
+                  "items.json via the compiled direct_roots",
     },
     {
         "label": "_CURRENCY_LABEL",

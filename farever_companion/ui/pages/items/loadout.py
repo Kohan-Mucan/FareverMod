@@ -1006,7 +1006,8 @@ class LoadoutMixin(LoadoutCollectionMixin, LoadoutWeaponsMixin,
             grants = " · ".join(f"+{v:g} {n}" for n, v in pick["grants"])
             lines.append(f"{lbl}: {pick['name']} ({pick['item']}) — {grants}")
         for c in plan.get("conversions") or []:
-            lines.append(f"{c['slot']}: convert {c['source']}→{c['target']} +{c['value']}")
+            fam = f" ({c['family'].title()})" if c.get("family") else ""
+            lines.append(f"{c['slot']}: convert {c['source']}→{c['target']} +{c['value']}{fam}")
         if len(lines) == 1:
             lines.append("(no scoring augment found for this loadout)")
         lines.append("With plan: " + " · ".join(

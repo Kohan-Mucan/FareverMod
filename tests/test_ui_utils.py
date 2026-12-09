@@ -54,6 +54,101 @@ def _qapp():
     return QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
 
+def test_the_turn_cues_paint_as_mirrored_chevrons(_qapp):
+    """The row cues must paint real chevrons, not a missing-glyph box.
+
+    The bundled row font (Roboto Condensed) carries no U+25xx glyph, and a
+    typed stroke fell through to whichever system symbol font Qt picked.
+    The cue is now PAINTED (`_CueMarker`) as two round-capped strokes, so
+    this pins that « and » are mirrored (left never paints like right) and
+    that a row with no cue paints nothing. The height column's ▲/▼ is
+    pinned by the height-column test above (the needle still types its
+    arrow from `theme.SYMBOL_FONT`, so the fallback stays in the QSS).
+    """
+    from PySide6 import QtGui, QtWidgets
+
+    from farever_companion.ui import theme
+
+    theme.load_fonts()
+    assert theme.SYMBOL_FONT in theme.QSS
+    if theme.SYMBOL_FONT not in QtGui.QFontDatabase.families():
+        # an offscreen Qt font DB holds no system fonts; a Windows app does
+        import os
+        windir = os.environ.get("WINDIR", r"C:\Windows")
+        loaded = QtGui.QFontDatabase.addApplicationFont(
+            os.path.join(windir, "Fonts", "seguisym.ttf"))
+        if loaded < 0:
+            import pytest
+            pytest.skip(f"{theme.SYMBOL_FONT} is not installed on this machine")
+    sym_fm = QtGui.QFontMetrics(QtGui.QFont(theme.SYMBOL_FONT))
+    for code in (0x25B2, 0x25BC, 0x25C0, 0x25B6):
+        assert sym_fm.inFontUcs4(code)
+
+    app = QtWidgets.QApplication.instance()
+    app.setStyleSheet(theme._build_qss())
+
+    def cue_ink(value):
+        """(mask bytes, ink width, ink height) of the row's painted cue."""
+        from farever_companion.ui.overlays.entity_rows import (
+            RowSpec, _EntityRow)
+        row = _EntityRow(24)
+        row.apply(RowSpec(None, None, "#ffffff", "Target", "#ffffff",
+                          value=value), 24)
+        row.ensurePolished()
+        img = row.cue.grab().toImage().convertToFormat(
+            QtGui.QImage.Format_ARGB32)
+        out = bytearray()
+        xs, ys = [], []
+        for y in range(img.height()):
+            b = memoryview(img.constScanLine(y)).cast("B")
+            for x in range(img.width()):
+                on = b[x * 4 + 3] > 80
+                out.append(1 if on else 0)
+                if on:
+                    xs.append(x)
+                    ys.append(y)
+        w = max(xs) - min(xs) + 1 if xs else 0
+        h = max(ys) - min(ys) + 1 if ys else 0
+        return bytes(out), w, h
+
+    from farever_companion.ui.overlays.entity_rows import dist_text
+    left = cue_ink(dist_text(80.0, -1.5707963267948966))
+    right = cue_ink(dist_text(80.0, 1.5707963267948966))
+    assert left[0] and any(left[0]), "a cue painted nothing"
+    assert right[0] and any(right[0]), "a cue painted nothing"
+    # « and » are the same strokes mirrored, so one never paints like the
+    # other; a row with no cue paints nothing at all
+    assert left[0] != right[0]
+    assert not any(cue_ink(dist_text(80.0))[0])
+
+
+def test_the_marker_gets_its_own_fixed_spot(_qapp):
+    """The cue sits in its own fixed-width label RIGHT of the number, kept
+    even when empty (empty, not hidden — a hidden widget leaves the layout),
+    so a cue appearing cannot push the right-aligned digits."""
+    from PySide6 import QtCore
+
+    from farever_companion.ui.overlays.entity_rows import (
+        CUE_WIDTH, RowSpec, _EntityRow, dist_text)
+
+    def make(value):
+        row = _EntityRow(24)
+        row.apply(RowSpec(None, None, "#ffffff", "Target", "#ffffff",
+                          value=value), 24)
+        return row
+
+    level = make(dist_text(80.0))
+    turn = make(dist_text(80.0, 1.5707963267948966))
+    assert level.value.text() == turn.value.text()
+    assert level.value.text() == "80m"
+    assert level.cue.width() == turn.cue.width() == CUE_WIDTH
+    assert turn.cue.text() == "\u00bb" and level.cue.text() == ""
+    # rich text, not auto-detect: the value carries the cue's `<font>` tag,
+    # and auto-detect would drop that tag
+    assert level.value.textFormat() == QtCore.Qt.RichText
+    assert turn.value.textFormat() == QtCore.Qt.RichText
+
+
 # --- loc shim: unknown locations resolve from the compiled shim -----------
 @_NEEDS_DROPS_DATA
 def test_loc_shim_carries_mob_locs_and_poi_locs():
@@ -387,13 +482,21 @@ def _raw_bytes(pm) -> bytes:
 
 
 @_NEEDS_ATLAS
-def test_small_boss_sprite_fills_more_after_trim():
-    """SpongeBlob's sprite occupies a tiny corner of its 64x64 atlas cell; the
-    trimmed version must fill a substantially larger share of the frame."""
-    plain = icons.pixmap("Units", "SpongeBlob", 64)
-    cropped = icons.pixmap_cropped("Units", "SpongeBlob", 64)
-    assert _opaque_area(plain) > 0
-    assert _opaque_area(cropped) > _opaque_area(plain) * 2
+def test_cropped_sprite_never_loses_content():
+    """Trimming may only enlarge a sprite, never shrink it.
+
+    This used to assert SpongeBlob grew to twice its area, which held only
+    while that atlas cell shipped with wide transparent margins. The current
+    atlas packs the sprite to the cell edge (bbox 63x64 of 64), so
+    `pixmap_cropped` takes its "already fills the cell" path and the two
+    renders are equal. The contract that still matters is that no sprite
+    loses visible pixels, whichever packing the atlas has.
+    """
+    for name in ("SpongeBlob", "Gatsbee", "Nepsilon"):
+        plain = icons.pixmap("Units", name, 64)
+        cropped = icons.pixmap_cropped("Units", name, 64)
+        assert _opaque_area(plain) > 0, name
+        assert _opaque_area(cropped) >= _opaque_area(plain), name
 
 
 @_NEEDS_ATLAS
@@ -430,17 +533,24 @@ def test_trim_stays_within_frame():
 
 
 @_NEEDS_ATLAS
-def test_tile_trim_flag():
-    """tile(trim=True) actually changes the render for the small sprite
-    (SpongeBlob) and leaves a full-fill sprite (Nepsilon) byte-identical —
-    the flag only touches sprites that float in empty space."""
-    small_plain = icons.tile("Units", "SpongeBlob", 24, "#fbbf24", trim=False)
-    small_trim = icons.tile("Units", "SpongeBlob", 24, "#fbbf24", trim=True)
-    assert _raw_bytes(small_trim) != _raw_bytes(small_plain)
+def test_tile_trim_flag_only_changes_a_sprite_that_floats():
+    """tile(trim=True) differs from tile(trim=False) exactly when the sprite
+    has margins to remove, and stays byte-identical when it fills its cell.
 
-    full_plain = icons.tile("Units", "Nepsilon", 24, "#fbbf24", trim=False)
-    full_trim = icons.tile("Units", "Nepsilon", 24, "#fbbf24", trim=True)
-    assert _raw_bytes(full_trim) == _raw_bytes(full_plain)
+    The expectation is read from the sprite's own content bbox, so a repacked
+    atlas picks the right branch instead of failing on a name whose packing
+    changed (SpongeBlob used to float; it now fills the cell).
+    """
+    for name in ("SpongeBlob", "Gatsbee", "Nepsilon"):
+        raw = icons.pixmap("Units", name, 64)
+        bb = icons._content_bbox("Units", name)
+        floats = bool(bb) and (bb[2] < raw.width() * 0.97
+                               or bb[3] < raw.height() * 0.97)
+        plain = icons.tile("Units", name, 24, "#fbbf24", trim=False)
+        trim = icons.tile("Units", name, 24, "#fbbf24", trim=True)
+        same = _raw_bytes(trim) == _raw_bytes(plain)
+        # A floating sprite must change, a full-fill sprite must not.
+        assert same != floats, (name, bb, floats)
 
 
 # --- the mount/glider id families resolve to a sheet that HAS the art ------
@@ -1022,6 +1132,9 @@ _SMALL_SINGLE_CONSUMER_OK = {
     "farever_companion/ui/shutdown.py":
         "the ordered teardown (save the fight, then stop the workers) split "
         "from control_panel.py at the 840-line budget",
+    "farever_companion/ui/pages/items/enchants_conv_gifts.py":
+        "the Trades card's gift list - a column of its own beside the "
+        "twelve-pair matrix, split from enchants_rows.py at the budget",
 }
 
 
@@ -1837,6 +1950,603 @@ def test_minimap_pan_snaps_back_to_the_player_by_default(moddata):
         canvas.deleteLater()
 
 
+def test_entity_hud_tracks_the_last_death_like_the_minimap():
+    """The HUD's LAST DEATH row follows the same wipe marker as the skull:
+    the pre-overlay death is a baseline, a newer marker is a new corpse, the
+    zone lock drops a corpse left behind, and the switch (off by default)
+    gates tracking entirely."""
+    import types
+
+    from farever_companion.config import Settings
+    from farever_companion.ui.overlays.entity_gather import EntityGatherMixin
+    from farever_companion.ui.overlays.entity_render import EntityRenderMixin
+
+    class _Host(EntityGatherMixin, EntityRenderMixin):
+        pass
+
+    s = Settings()
+    assert s.entity_last_death is False      # off by default
+    host = _Host()
+    host.s = s
+    host.model = types.SimpleNamespace(
+        dps=types.SimpleNamespace(last_local_death_m=0.0))
+    host._death_m = host._death_xyz = host._death_zone = None
+    host._sel = None
+    # the overlay's own group, which a dismissal hides. The real overlay owns
+    # it (`entity_overlay.EntityOverlay.death_box`); this host only needs the
+    # one method the mixin calls.
+    host.death_box = types.SimpleNamespace(hide=lambda: None)
+
+    host._track_last_death("Z1", (1.0, 2.0, 3.0))
+    assert host._death_xyz is None           # switch off: nothing tracked
+    s.entity_last_death = True
+    host._track_last_death("Z1", (1.0, 2.0, 3.0))
+    assert host._death_xyz is None           # opened mid-session: baseline
+    host.model.dps.last_local_death_m = 5.0
+    host._track_last_death("Z1", (4.0, 5.0, 6.0))
+    assert host._death_xyz == (4.0, 5.0, 6.0)
+    assert host._death_zone == "Z1"
+    # standing on the corpse is a plain 0m row: there is no distance rule
+    spec = host._last_death_spec((10.0, 0.0, 0.0), 0.0, 0.0, 24)
+    assert spec is not None and spec.icon_pixmap is not None
+    # the GAME's marker, not the bundled flat-red cell: white skull, red eyes
+    img = spec.icon_pixmap.toImage()
+    white = red = 0
+    for y in range(img.height()):
+        for x in range(img.width()):
+            c = img.pixelColor(x, y)
+            if c.alpha() < 150:
+                continue
+            white += c.red() > 200 and c.green() > 200 and c.blue() > 200
+            red += c.red() > 120 and c.green() < 90 and c.blue() < 100
+    assert white > 40 and red > 4
+    # the mask is built ONCE per size: the row asks on every HUD refresh and
+    # the build is an alpha scan plus a flood fill
+    from farever_companion.data import icons as icon_data
+
+    icon_data.last_death_marker.cache_clear()
+    first = icon_data.last_death_marker(24)
+    assert icon_data.last_death_marker(24) is first
+    assert icon_data.last_death_marker.cache_info().misses == 1
+    # RIGHT CLICK dismisses it: this corpse is done, so the row stays gone
+    assert spec.right_cb is not None
+    spec.right_cb()
+    assert host._death_xyz is None
+    # one dismissal for both surfaces: the minimap reads the same marker
+    assert s.last_death_dismissed(5.0) is True
+    assert s.last_death_dismissed(5.5) is False   # a NEW death is not it
+    host._track_last_death("Z1", (4.0, 5.0, 6.0))
+    assert host._last_death_spec((200.0, 0.0, 0.0), 0.0, 0.0, 24) is None
+    # ... but the NEXT death is a new row
+    host.model.dps.last_local_death_m = 6.0
+    host._track_last_death("Z1", (7.0, 8.0, 9.0))
+    assert host._last_death_spec((200.0, 0.0, 0.0), 0.0, 0.0, 24) is not None
+    # the corpse stays behind: leaving its zone drops the row
+    host._track_last_death("Z2", (9.0, 9.0, 9.0))
+    assert host._death_xyz is None
+    assert host._last_death_spec((0.0, 0.0, 0.0), 0.0, 0.0, 24) is None
+    # walking up to the corpse clears it, exactly as a right click does - but
+    # only on an APPROACH: the corpse is where the player stood at death, so
+    # the read at the moment of dying is 0m from it
+    host.model.dps.last_local_death_m = 7.0
+    host._track_last_death("Z1", (7.0, 8.0, 9.0))
+    assert host._death_xyz == (7.0, 8.0, 9.0)    # 0m from it: not an approach
+    host._track_last_death("Z1", (7.0, 108.0, 9.0))      # seen from 100m out
+    assert host._death_xyz is not None
+    host._track_last_death("Z1", (7.0, 9.0, 40.0))       # 1m out, 31m above
+    assert host._death_xyz is not None                   # that is another floor
+    host._track_last_death("Z1", (7.0, 57.0, 9.0))       # 49m, same level
+    assert host._death_xyz is None
+    assert s.last_death_dismissed(7.0) is True
+
+
+def test_minimap_marks_the_last_death_at_the_corpse(moddata):
+    """The radar's skull follows the DPS tracker's own wipe marker (never an
+    HP re-read), takes a pre-overlay death as the baseline, keeps the zone so
+    a corpse left behind in another zone is not drawn, and is dismissed on a
+    right click by the SAME shared marker the HUD's LAST DEATH row sets."""
+    import types
+    from farever_companion.config import Settings
+    from farever_companion.ui.overlays.minimap import _Canvas
+
+    model = types.SimpleNamespace(
+        player_xyz=lambda: (0.0, 0.0, 0.0),
+        player_heading=lambda: 0.0,
+        camera_yaw=lambda: 0.0,
+        view_matrix=lambda: None,
+        dps=types.SimpleNamespace(last_local_death_m=0.0),
+    )
+    canvas = _Canvas(model, Settings())
+    try:
+        canvas._px, canvas._py, canvas._pz = 1.0, 2.0, 3.0
+        canvas._track_last_death("Z1")
+        # opened mid-session: the old marker is the baseline, no skull yet
+        assert canvas._death_xyz is None
+        model.dps.last_local_death_m = 5.0
+        canvas._track_last_death("Z1")
+        assert canvas._death_xyz == (1.0, 2.0, 3.0)
+        assert canvas._death_zone == "Z1"
+        # the same marker again is not a second death
+        canvas._px, canvas._py, canvas._pz = 9.0, 9.0, 9.0
+        canvas._track_last_death("Z1")
+        assert canvas._death_xyz == (1.0, 2.0, 3.0)
+        # a newer marker is a new corpse: the skull moves to it
+        model.dps.last_local_death_m = 9.0
+        canvas._px, canvas._py, canvas._pz = 40.0, 50.0, 60.0
+        canvas._track_last_death("Z2")
+        assert canvas._death_xyz == (40.0, 50.0, 60.0)
+        assert canvas._death_zone == "Z2"
+        # the right click drops it, and the SAME corpse stays dropped
+        canvas._dismiss_last_death()
+        assert canvas._death_xyz is None
+        canvas._track_last_death("Z2")
+        assert canvas._death_xyz is None
+        # a HUD row dismissal is the same rule: one shared marker, so the
+        # map drops the corpse the row dropped (here marker 9.0)
+        canvas.s.dismiss_last_death(9.0)
+        model.dps.last_local_death_m = 10.0
+        canvas._track_last_death("Z1")
+        assert canvas._death_xyz is not None      # a NEWER death draws it
+        canvas.s.dismiss_last_death(10.0)
+        canvas._track_last_death("Z1")
+        assert canvas._death_xyz is None
+    finally:
+        canvas.deleteLater()
+
+
+def test_the_tracked_target_gets_a_thick_line_and_no_tick(_qapp):
+    """The compass lives on the map, not in the row: the tracked target is the
+    ONE marker with a dashed accent line and an arrowhead.
+
+    The line has to read over a bright zone map (a thin accent dash vanished
+    there), so it is drawn thick and over its own dark halo - and nothing
+    rides the END of it any more: the up/down tick that lived beside the
+    arrowhead only cluttered the pointer, and the height is in the rows' own
+    height column anyway.
+    """
+    import types
+
+    from PySide6 import QtGui
+
+    from farever_companion.config import Settings
+    from farever_companion.ui import theme
+    from farever_companion.ui.overlays import minimap_render as render
+
+    def near(c, want, tol=60):
+        return (abs(c.red() - want.red()) < tol
+                and abs(c.green() - want.green()) < tol
+                and abs(c.blue() - want.blue()) < tol)
+
+    def painted(bg=theme.BG):
+        s = Settings()
+        s.hud_accent = "#4ade80"
+        cv = types.SimpleNamespace(s=s)
+        img = QtGui.QImage(120, 120, QtGui.QImage.Format_ARGB32)
+        img.fill(QtGui.QColor(bg))
+        p = QtGui.QPainter(img)
+        assert render.draw_track_line(cv, p, 20.0, 60.0, 100.0, 60.0, 24) is True
+        p.end()
+        return img
+
+    accent = QtGui.QColor("#4ade80")
+    up = painted()
+    # the dashed line + arrowhead, in the accent colour
+    assert sum(1 for x in range(120) for y in range(120)
+               if up.pixelColor(x, y).alpha() > 150
+               and near(up.pixelColor(x, y), accent)) > 90
+    # THICK: at least 3px across, between the player and the arrowhead
+    stroke = max(sum(1 for y in range(40, 81)
+                     if up.pixelColor(x, y).alpha() > 150
+                     and near(up.pixelColor(x, y), accent))
+                 for x in range(40, 70))
+    assert stroke >= 3
+
+    # ...and the dashes sit on a dark halo, which is what keeps them readable
+    # when the map underneath is bright (drawn here on white)
+    bright = painted(bg="#ffffff")
+    assert any(min(bright.pixelColor(x, y).getRgb()[:3]) < 120
+               for x in range(40, 70) for y in range(40, 81))
+
+    # NO TICK on the end: neither the danger red nor the cold blue appears
+    for want in (QtGui.QColor(theme.DANGER), QtGui.QColor(theme.BLUE)):
+        assert not any(up.pixelColor(x, y).alpha() > 200
+                       and near(up.pixelColor(x, y), want, 30)
+                       for x in range(120) for y in range(120))
+    # the level dot is the accent colour here, so its SPOT is what tells it
+    # apart: nothing accent-coloured below the line's own axis
+    level = painted()
+    assert not any(level.pixelColor(x, y).alpha() > 150
+                   and near(level.pixelColor(x, y), accent)
+                   for x in range(120) for y in range(69, 120))
+
+    # a target under the player has no direction: no line, no head
+    s = Settings()
+    cv = types.SimpleNamespace(s=s)
+    assert render.draw_track_line(cv, QtGui.QPainter(level), 20.0, 60.0,
+                                  20.0, 60.0, 24) is False
+
+
+def test_only_the_tracked_target_gets_the_compass_line(moddata):
+    """The canvas wiring: `is_waypoint` picks the tracked marker alone, so a
+    map with three chests and one tracked draws exactly one line."""
+    from PySide6 import QtGui
+
+    from farever_companion.ui import theme
+
+    canvas, _pos = _pan_canvas()
+    try:
+        canvas.resize(240, 240)
+        canvas.s.minimap_texture = False
+        canvas.s.minimap_compass_labels = False
+        canvas.s.minimap_icons = True
+        canvas.s.hud_accent = "#4ade80"
+        canvas.s.track_kind = "chest"
+        canvas.s.track_id = "40.0,0.0,12.0|Chest|tracked"
+        # (the canvas treats px == 0 as "no player yet", so stand off-centre)
+        canvas._px, canvas._py, canvas._pz = 100.0, 100.0, 0.0
+        canvas.s.track_id = "200.0,100.0,12.0|Chest|tracked"
+        canvas._pois = [(200.0, 100.0, 12.0, "chest", "Chest", "tracked"),
+                        (100.0, 140.0, 0.0, "chest", "Chest", "other1"),
+                        (100.0, 60.0, 0.0, "chest", "Chest", "other2")]
+
+        def render_map():
+            img = QtGui.QImage(240, 240, QtGui.QImage.Format_ARGB32)
+            img.fill(QtGui.QColor(theme.BG))
+            canvas.render(img)
+            return img
+
+        def accent_pixels(img):
+            want = QtGui.QColor("#4ade80")
+            return sum(1 for x in range(240) for y in range(240)
+                       if (c := img.pixelColor(x, y)).alpha() > 150
+                       and abs(c.red() - want.red()) < 40
+                       and abs(c.green() - want.green()) < 40)
+
+        tracked = accent_pixels(render_map())
+        canvas.s.track_kind, canvas.s.track_id = "", ""
+        plain = accent_pixels(render_map())
+        # the tracked map carries the line + head + tick; the plain one only
+        # the player marker's own accent ring (a few hundred pixels at most)
+        assert tracked > plain + 40
+    finally:
+        canvas.deleteLater()
+
+
+def test_the_height_column_reads_above_and_below_only(_qapp):
+    """The reserved height column: `14m ▲` in the cold blue above, `9m ▼`
+    in red below. Level paints NOTHING, and so does a row whose z could not
+    be read — the green dot that used to mark level read as a mess of dots
+    down the column and is gone. The metres are part of the reading, so an
+    empty column can only mean "nothing above or below" or "unread"."""
+    from PySide6 import QtGui
+
+    from farever_companion.ui import theme
+    from farever_companion.ui.overlays import entity_rows as er
+
+    def painted(dz):
+        col = er._HeightColumn()
+        col.resize(er.height_width(), 24)
+        col.set_level(dz)
+        img = QtGui.QImage(er.height_width(), 24, QtGui.QImage.Format_ARGB32)
+        img.fill(QtGui.QColor(theme.BG))
+        col.render(img)
+        return img
+
+    def count(img, want, tol=30):
+        return sum(1 for x in range(img.width()) for y in range(img.height())
+                   if (c := img.pixelColor(x, y)).alpha() > 150
+                   and abs(c.red() - want.red()) < tol
+                   and abs(c.green() - want.green()) < tol
+                   and abs(c.blue() - want.blue()) < tol)
+
+    up = painted(14.0)
+    # ▲ plus "14m": the triangle alone is under half of this
+    blue = count(up, QtGui.QColor(theme.BLUE))
+    assert blue > 45
+    down = painted(-9.0)
+    assert count(down, QtGui.QColor(theme.DANGER)) > 45
+    # level paints NOTHING — the green dot is gone, and a reading under a
+    # metre is still level
+    for dz in (0.0, 0.4):
+        level = painted(dz)
+        assert count(level, QtGui.QColor(theme.GOOD)) == 0
+        assert count(level, QtGui.QColor(theme.DANGER)) == 0
+        assert count(level, QtGui.QColor(theme.BLUE)) == 0
+    # an unread height paints nothing either: no arrow, no metres
+    unread = painted(None)
+    assert count(unread, QtGui.QColor(theme.DANGER)) == 0
+    assert count(unread, QtGui.QColor(theme.BLUE)) == 0
+    # the worst reading the column is sized for fits: `999m` never clips
+    worst = painted(999.0)
+    blue_999 = count(worst, QtGui.QColor(theme.BLUE))
+    assert blue_999 > blue
+    # and nothing prints taller than the cap: 4321 m reads as 999m
+    assert count(painted(4321.0), QtGui.QColor(theme.BLUE)) == blue_999
+    assert er.level_dz(12.0, -2.0) == 14.0
+    assert er.level_dz(None, 0.0) is None
+
+
+def test_every_row_reserves_the_height_column(_qapp):
+    """The row carries the column, exactly the four glyphs `999m` + the arrow
+    wide, so the distance digits never move and no capped height clips."""
+    from PySide6 import QtGui
+
+    from farever_companion.ui.overlays import entity_rows as er
+
+    row = er._EntityRow(24)
+    row.apply(er.RowSpec(None, None, "#c9a227", "Treasure Chest", "#f4ecd0",
+                         value=er.dist_text(35.0, bearing=0.9),
+                         level_dz=14.0), 24)
+    # the column is measured for the row's own text size, not a fixed one
+    px = QtGui.QFontInfo(row.value.font()).pixelSize()
+    assert row.height_col.width() == er.height_width(px)
+    # the cap is the worst reading the column can show, and it fits
+    fm = QtGui.QFontMetrics(er.height_font(px))
+    assert er.height_width(px) >= fm.horizontalAdvance("999m") + er.ARROW_WIDTH
+    # a shorter reading sits inside the same column
+    assert fm.horizontalAdvance("99m") < er.height_width(px) - er.ARROW_WIDTH
+    assert row.height_col.isVisibleTo(row)
+    assert row.height_col._dz == 14.0
+    row.apply(er.RowSpec(None, None, "#c9a227", "Treasure Chest", "#f4ecd0",
+                         value=er.dist_text(35.0, bearing=0.9),
+                         level_dz=0.0), 24)
+    assert row.height_col._dz == 0.0
+
+
+def test_the_height_reads_with_a_space_before_its_arrow(_qapp):
+    """`14m`, a SPACE, then ▲. Without the gap the metres ran straight into
+    the triangle and the reading looked like `14m▲`."""
+    from PySide6 import QtGui
+
+    from farever_companion.ui import theme
+    from farever_companion.ui.overlays import entity_rows as er
+
+    # the widest reading the column can print still fits beside the arrow
+    fm = QtGui.QFontMetrics(er.height_font())
+    assert er.height_width() >= (fm.horizontalAdvance("999m")
+                                 + er.ARROW_GAP + er.ARROW_WIDTH)
+    assert er.ARROW_GAP >= 3
+
+    col = er._HeightColumn()
+    col.resize(er.height_width(), 22)
+    col.set_level(14.0)
+    img = col.grab().toImage().convertToFormat(QtGui.QImage.Format_ARGB32)
+    width = img.width()
+    # the reading's own colour: a bare widget's grab() paints the window
+    # background too, so the ink is found by colour, never by alpha
+    want = QtGui.QColor(theme.BLUE)      # a rise reads in the cold blue
+
+    def ink(x, y) -> bool:
+        c = img.pixelColor(x, y)
+        return (abs(c.red() - want.red()) < 40
+                and abs(c.green() - want.green()) < 40
+                and abs(c.blue() - want.blue()) < 40)
+
+    arrow_left = width - er.ARROW_INSET - er.ARROW_WIDTH / 2
+    text_right = max(x for x in range(width) if x < arrow_left
+                     for y in range(img.height()) if ink(x, y))
+    assert arrow_left - text_right >= er.ARROW_GAP - 1
+
+
+def test_the_row_marker_mode_owns_its_parts_and_gives_the_space_back(_qapp):
+    """Each mode draws its own parts, and a part that is off is GONE, not an
+    empty slot: the old on/off switch only emptied the cue's 12px, so the row
+    still carried the blank it was supposed to drop."""
+    from farever_companion.ui.overlays import entity_rows as er
+
+    def row_for(mode):
+        row = er._EntityRow(24)
+        row.apply(er.RowSpec(None, None, "#c9a227", "Treasure Chest",
+                             "#f4ecd0", value=er.dist_text(35.0, 0.9),
+                             level_dz=14.0), 24, mode)
+        row.layout().activate()
+        return row
+
+    full = row_for("Distance + Height")
+    assert full.cue.isVisibleTo(full) and full.height_col.isVisibleTo(full)
+
+    plain = row_for("Distance")
+    assert not plain.cue.isVisibleTo(plain)
+    assert not plain.height_col.isVisibleTo(plain)
+    # both slots' width really came back to the row
+    assert plain.minimumSizeHint().width() < full.minimumSizeHint().width()
+
+
+def test_a_simple_marker_mode_narrows_the_window_not_the_distance(_qapp):
+    """The parts a mode drops come out of the HUD's width, not the digits.
+
+    Hiding the cue and height slots leaves them out of the row layout, and the
+    right-aligned distance then slid into the height column's old spot (seen
+    live: the metres column showed the distance) while the window kept its
+    width. `hud_width_for_markers` subtracts exactly those slots and their
+    gaps, so the distance column sits at the same place in every mode.
+    """
+    from farever_companion.config.model import ROW_MARKER_MODES
+    from farever_companion.ui.overlays import entity_rows as er
+
+    def value_right(mode, width):
+        row = er._EntityRow(24)
+        row.resize(width, 24)
+        row.apply(er.RowSpec(None, None, "#c9a227", "Treasure Chest",
+                             "#f4ecd0", value=er.dist_text(35.0, 0.9),
+                             level_dz=14.0), 24, mode)
+        row.layout().activate()
+        return row.value.geometry().right()
+
+    width = 500
+    assert er.hud_width_for_markers(width, "Distance + Height") == width
+    wide = er.marker_columns_width("Distance + Height")
+    assert wide == 2 * er.ROW_SPACING + er.CUE_WIDTH + er.height_width()
+    # Distance draws neither slot, so the window gives both back
+    assert er.marker_columns_width("Distance") == 0
+    assert er.hud_width_for_markers(width, "Distance") < width
+
+    want = value_right("Distance + Height", width)
+    for mode in ROW_MARKER_MODES:
+        got = value_right(mode, er.hud_width_for_markers(width, mode))
+        assert got == want, f"{mode} moved the distance to x={got}"
+
+
+def test_a_sections_rows_follow_its_huds_row_marker_mode(_qapp):
+    """The setting is the overlay's, and a section sits inside that overlay:
+    the walk up the widget tree finds it, so both HUDs' rows follow the one
+    shared switch without a per-call argument at every `fill()`."""
+    import types
+
+    from farever_companion.ui.overlays import entity_rows as er
+
+    host = QtWidgets.QWidget()
+    host.s = types.SimpleNamespace(hud_row_markers="Distance")
+    lay = QtWidgets.QVBoxLayout(host)
+    lay.setContentsMargins(0, 0, 0, 0)
+    box = er._Section("CHESTS", "#c9a227")
+    lay.addWidget(box)
+    spec = er.RowSpec(None, None, "#c9a227", "Chest", "#f4ecd0",
+                      value=er.dist_text(12.0, 0.3), level_dz=8.0)
+    box.fill([spec], 24)
+    row = box._pool[0]
+    assert not row.cue.isVisibleTo(row)
+    assert not row.height_col.isVisibleTo(row)
+    host.s.hud_row_markers = "Distance + Height"
+    box.fill([spec], 24)
+    assert row.cue.isVisibleTo(row)
+    assert row.height_col.isVisibleTo(row)
+
+
+def test_the_height_column_reads_at_the_distance_size(_qapp):
+    """The metres are the distance's neighbours on the same line, so they are
+    painted at the row's own text size — a fixed smaller font made the height
+    look like fine print, and `999m` has to fit the column that size."""
+    from PySide6 import QtGui
+
+    from farever_companion.ui import theme
+    from farever_companion.ui.overlays import entity_rows as er
+
+    app = QtWidgets.QApplication.instance()
+    theme.load_fonts()
+    app.setStyleSheet(theme._build_qss())
+    row = er._EntityRow(24)
+    row.apply(er.RowSpec(None, None, "#c9a227", "Chest", "#f4ecd0",
+                         value=er.dist_text(35.0, 0.9),
+                         level_dz=14.0), 24, "Distance + Height")
+
+    px = QtGui.QFontInfo(row.value.font()).pixelSize()
+    assert row.height_col._px == px
+    assert (QtGui.QFontInfo(er.height_font(row.height_col._px)).pixelSize()
+            == px)
+    assert row.height_col.width() == er.height_width(px)
+
+
+def test_the_value_then_the_cue_then_the_height_column_last(_qapp):
+    """The row reads icon · name · distance · «/» cue · ▲/▼ column, and
+    the order matters. The column used to sit BEFORE the distance behind
+    a 70px number block, so the blank between them came out wider than
+    the column itself. A future reorder (or a re-added reserve on the
+    number) must fail here instead of quietly bringing that gap back."""
+    from farever_companion.ui.overlays import entity_rows as er
+
+    row = er._EntityRow(24)
+    row.apply(er.RowSpec(None, None, "#c9a227", "Iron Node", "#f4ecd0",
+                         value=er.dist_text(22.0, 0.9),
+                         level_dz=14.0), 24)
+    order = []
+    for i in range(row.layout().count()):
+        w = row.layout().itemAt(i).widget()
+        order.append("name" if w is None else
+                     "height" if w is row.height_col else
+                     "value" if w is row.value else
+                     "cue" if w is row.cue else
+                     "icon" if w is row.icon_box else "other")
+    assert order == ["icon", "name", "value", "cue", "height"]
+    # the other half of that gap: the distance must not reserve a block,
+    # so its digits hug the text instead of a wide empty field
+    assert row.value.text() == "22m"
+    assert row.value.minimumWidth() == 0
+
+
+def test_a_wrapped_name_grows_instead_of_overlapping_its_sub(_qapp):
+    """A long name in a narrow row wraps; it must take the height of the
+    wrapped text, so its second line cannot paint over the sub below.
+    Without that height the label kept ONE line while its text wrapped —
+    a long boss name ran into its "★ REAL BOSS" sub in a narrow HUD —
+    and a long value must still fit beside it, not be clipped."""
+    from PySide6 import QtCore, QtWidgets
+
+    from farever_companion.ui import theme
+    from farever_companion.ui.overlays import entity_rows as er
+
+    # the app's own fonts (the row's Mono value, the row's name font):
+    # with Qt's defaults the value is twice as wide and nothing fits
+    app = QtWidgets.QApplication.instance()
+    theme.load_fonts()
+    app.setStyleSheet(theme._build_qss())
+
+    row = er._EntityRow(26)
+    row.apply(er.RowSpec("Units", "Shaarlize", "#c9a227",
+                         "Shaarlize the Corrupted", "#f4ecd0",
+                         sub="★ REAL BOSS  ·  ◈ TRACKING",
+                         value="HP 12,345 (67%)"), 26)
+    holder = QtWidgets.QWidget()
+    # 300px (the HUD's minimum) — at 340 the tighter 12px cue left the
+    # name column wide enough for the boss name to sit on one line
+    holder.setFixedWidth(300)
+    lay = QtWidgets.QVBoxLayout(holder)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.addWidget(row)
+    holder.show()
+    QtWidgets.QApplication.processEvents()
+    fm = row.name.fontMetrics()
+    wrapped = fm.boundingRect(QtCore.QRect(0, 0, row.name.width(), 10_000),
+                              QtCore.Qt.TextWordWrap, row.name.text())
+    assert wrapped.height() > fm.height()          # it really wraps here
+    assert row.name.minimumHeight() >= wrapped.height()
+    holder.adjustSize()
+    QtWidgets.QApplication.processEvents()
+    assert row.name.height() >= wrapped.height()
+    assert row.sub.y() >= row.name.y() + row.name.height()
+    # the long value stays whole beside it
+    assert row.value.width() >= row.value.fontMetrics().horizontalAdvance(
+        row.value.text())
+    holder.deleteLater()
+
+
+def test_a_markup_label_measures_as_text_not_as_its_tags(_qapp):
+    """The rift card's label is markup (`<font color=…>`), and measuring it
+    with `fontMetrics` counted the tags as words: the row came out about
+    twice its real height and the card spread the name over a huge empty
+    box. Markup must measure as the words it renders."""
+    from PySide6 import QtCore, QtWidgets
+
+    from farever_companion.ui import theme
+    from farever_companion.ui.overlays import entity_rows as er
+
+    app = QtWidgets.QApplication.instance()
+    theme.load_fonts()
+    app.setStyleSheet(theme._build_qss())
+
+    words = "Rift · Outer Ruins of Tiocha Starting In"
+    row = er._EntityRow(26)
+    row.apply(er.RowSpec(None, None, "#C084FC",
+                         f'<font color="#C084FC">{words}</font>', "#C084FC",
+                         value="14m 31s", marker="rift", outlined=True,
+                         font_size=16), 26)
+    holder = QtWidgets.QWidget()
+    holder.setFixedWidth(300)
+    lay = QtWidgets.QVBoxLayout(holder)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.addWidget(row)
+    holder.show()
+    QtWidgets.QApplication.processEvents()
+
+    fm = row.name.fontMetrics()
+    plain = fm.boundingRect(QtCore.QRect(0, 0, row.name.width(), 10_000),
+                            QtCore.Qt.TextWordWrap, words).height()
+    # the tags cost nothing: the label needs the height of its own words
+    assert row.name.minimumHeight() == pytest.approx(plain, abs=4)
+    assert row.name.minimumHeight() < plain + fm.height()
+    holder.deleteLater()
+
+
 def test_on_closed_lifecycle_close_never_persists_off(moddata):
     """A close the user never asked for (detach teardown tracked in
     _pending_opens) must not persist OFF — even past the 500 ms _detaching
@@ -1977,6 +2687,38 @@ def test_craft_back_walks_its_tabs_before_leaving_the_page():
     c._nav_history.record("craft:Recipes", "craft:Jobs")
     assert c._on_craft_pane_back() is True
     assert picked == ["craft:Recipes"]
+
+
+def test_mouse_back_leaves_craft_for_the_tab_a_recipe_jump_came_from():
+    """Clicking a food / enchant row on the Enchants tab jumps to its Craft
+    recipe; mouse BACK must return to that tab. The craft page's own tab hop
+    and recipe card are part of that one jump, so recording them made BACK
+    undo a hop the user never made — it looked dead on Craft."""
+    from PySide6 import QtCore, QtGui
+    from farever_companion.config import Settings
+    from farever_companion.ui.control_panel import ControlPanel
+
+    cp = ControlPanel(Settings())
+    # browse Craft first and leave it on another tab, with another card
+    # open, so both of its stacks hold an entry for the jump to trip over
+    cp._select_nav("craft")
+    cp._craft_tabs.setCurrentText("Jobs")
+    cp._craft_tab_changed("Jobs")
+    cp._craft_jump_to_recipe("ElixirOfMinorDexterity")
+    cp._select_nav("gear:Enchants")
+    cp._items_open_in_craft("Cook_Demon_0")
+    assert cp._current_page() == "craft:Recipes"
+
+    ev = QtGui.QMouseEvent(
+        QtCore.QEvent.MouseButtonPress,
+        QtCore.QPointF(10, 10),
+        QtCore.Qt.MouseButton.XButton1,
+        QtCore.Qt.MouseButton.XButton1,
+        QtCore.Qt.KeyboardModifier.NoModifier,
+    )
+    assert cp.eventFilter(cp.stack.currentWidget(), ev) is True
+    assert cp._current_page() == "gear:Enchants"
+    destroy_panel(cp)
 
 
 def test_settings_subtab_history_back():
@@ -2454,3 +3196,297 @@ def test_closing_the_app_writes_no_activity_log_to_disk(moddata):
 
     assert not (Path(config_dir()) / "activity_log.txt").exists(), \
         "a clean exit created moddata/activity_log.txt"
+
+
+def test_a_hidden_companion_never_returns_to_the_hud_list():
+    """Hiding a companion through its collection entry must remove it from the
+    HUD's COMPANIONS list. The tracked and selected re-adds run past the
+    gather's own hide filter, so the final list is filtered again - the row a
+    user hidden can never come back by staying selected."""
+    import types
+
+    from farever_companion.config import Settings
+    from farever_companion.ui.overlays.entity_gather import EntityGatherMixin
+
+    class _Empty:
+        def __iter__(self):
+            return iter([])
+
+        def __call__(self, *a, **k):
+            return []
+
+    ent = types.SimpleNamespace(
+        addr=4321, unit_id="Crab_Ice02", is_foe=True, is_hero=False,
+        x=0.0, y=0.0, z=0.0, dist2d=lambda x, y: 5.0)
+
+    class _Model:
+        player_addr = 0
+        dps = types.SimpleNamespace(last_local_death_m=0.0)
+
+        def __getattr__(self, name):
+            return _Empty()
+
+        def units(self):
+            return [ent]
+
+        def nearest_companions(self, *a, **k):
+            return [(ent, 5.0)]
+
+    class _Host(EntityGatherMixin):
+        def _ranked_orbs(self, *a, **k):
+            return []
+
+        def _targets(self):
+            return []
+
+    s = Settings.load()
+    host = _Host()
+    host.s, host.model, host._sel, host._tracker = s, _Model(), None, None
+    s.toggle_companion_hidden("Crab_Ice02", False)
+
+    def refresh() -> list:
+        host._gather_data((0.0, 0.0, 0.0), "prof", [], 400.0, 400.0, False, False)
+        host._force_selection_targets((0.0, 0.0, 0.0), "prof", [], 400.0)
+        return [(e, d) for e, d in host._comps]
+
+    assert [e.unit_id for e, _ in refresh()] == ["Crab_Ice02"]
+
+    # Selected (the row the user clicked) - and now hidden through the entry.
+    host._sel = ("comp", "4321")
+    s.toggle_companion_hidden("Crab_Ice02", True)
+    assert refresh() == []
+    assert host._comps == []
+
+
+def test_undiscovered_beacons_wear_a_thick_red_ring(_qapp):
+    """A respawn point or an obelisk only works after it is discovered, but the
+    marker art is the same either way - so an undiscovered one wears a thick
+    red ring and a discovered one (marked done from the map) stays plain."""
+    from PySide6 import QtGui
+
+    from farever_companion.ui import theme
+    from farever_companion.ui.overlays import minimap_render as render
+
+    assert render.needs_discovered_ring("respawn", False) is True
+    assert render.needs_discovered_ring("respawn", True) is False
+    assert render.needs_discovered_ring("obelisk", False) is True
+    assert render.needs_discovered_ring("obelisk", True) is False
+    assert render.needs_discovered_ring("dungeon", False) is False
+
+    img = QtGui.QImage(44, 44, QtGui.QImage.Format_ARGB32)
+    img.fill(QtGui.QColor(0, 0, 0, 0))
+    p = QtGui.QPainter(img)
+    render.draw_undiscovered_ring(p, 22.0, 22.0, 15.0)
+    p.end()
+
+    red = QtGui.QColor(theme.DANGER)
+    on_ring, inside = 0, img.pixelColor(22, 22).alpha()
+    for x in range(44):
+        for y in range(44):
+            c = img.pixelColor(x, y)
+            if c.alpha() > 200 and abs(c.red() - red.red()) < 40 \
+                    and abs(c.green() - red.green()) < 40 \
+                    and abs(c.blue() - red.blue()) < 40:
+                on_ring += 1
+    assert on_ring > 80          # a real, thick ring (2px around 15px radius)
+    assert inside == 0           # outline only - never a filled disc
+
+
+def test_the_ring_style_reads_over_a_pack_of_mobs(_qapp):
+    """The RING style over a crowd: the game's own blue/yellow/red art is
+    small and transparent at the edges, so that style adds a translucent
+    dark disc for contrast and the accent ring, and stays the brightest
+    marker on the map (it is drawn after every POI list)."""
+    import types
+
+    from PySide6 import QtGui
+
+    from farever_companion.config import Settings
+    from farever_companion.ui import theme
+    from farever_companion.ui.overlays import minimap_render as render
+
+    s = Settings()
+    s.hud_accent = "#4ade80"
+    s.minimap_player_marker = "Arrow Ring"
+    cv = types.SimpleNamespace(s=s)
+
+    mob = QtGui.QColor(theme.DANGER)
+    img = QtGui.QImage(64, 64, QtGui.QImage.Format_ARGB32)
+    img.fill(mob)                      # a mob-red map: the worst backdrop
+    p = QtGui.QPainter(img)
+    assert render.draw_player_marker(cv, p, 32.0, 32.0, 0.0, 24) is True
+    p.end()
+
+    accent = QtGui.QColor("#4ade80")
+    ring = sum(1 for x in range(64) for y in range(64)
+               if (c := img.pixelColor(x, y)).alpha() > 200
+               and abs(c.red() - accent.red()) < 40
+               and abs(c.green() - accent.green()) < 40
+               and abs(c.blue() - accent.blue()) < 40)
+    assert ring > 60                  # the accent ring is actually painted
+    # the disc separates the arrow from the mob colour behind it: the centre
+    # is opaque and no longer the flat mob red (the arrow art covers it)
+    assert img.pixelColor(32, 32).alpha() == 255
+    assert img.pixelColor(32, 32) != mob
+    assert img.pixelColor(1, 1) == mob  # nothing painted outside the marker
+
+
+def test_the_player_marker_offers_plain_and_ring_styles(_qapp):
+    """The shapes are drawn WITHOUT a circle ("Pointer", "Arrow"); "... Ring"
+    adds the dark disc + accent ring for a busy map. The pale-disc
+    "Highlight" styles AND the plain dot are gone: an older build's "Dot", a
+    retired "... Highlight" name, or any unknown value draws the bare shape
+    its name points at, instead of nothing."""
+    import types
+
+    from PySide6 import QtGui
+
+    from farever_companion.config import Settings
+    from farever_companion.ui import theme
+    from farever_companion.ui.overlays import minimap_render as render
+
+    def render_style(style: str, size: int = 27):
+        s = Settings()
+        s.hud_accent = "#4ade80"
+        s.minimap_player_marker = style
+        cv = types.SimpleNamespace(s=s)
+        img = QtGui.QImage(64, 64, QtGui.QImage.Format_ARGB32)
+        img.fill(QtGui.QColor(theme.DANGER))       # a pack of mob markers
+        p = QtGui.QPainter(img)
+        assert render.draw_player_marker(cv, p, 32.0, 32.0, 1.5707963, size) is True
+        p.end()
+        return img
+
+    def count(img, want, tol=40):
+        return sum(1 for x in range(64) for y in range(64)
+                   if (c := img.pixelColor(x, y)).alpha() > 200
+                   and abs(c.red() - want.red()) < tol
+                   and abs(c.green() - want.green()) < tol
+                   and abs(c.blue() - want.blue()) < tol)
+
+    # the shapes are the styles, so the sprite stays the default
+    assert Settings().minimap_player_marker == "Arrow"
+    # every shipped style is one the renderer knows (the cycle button walks
+    # them by name)
+    from farever_companion.ui.pages.settings.hud import SettingsHudMixin
+    assert SettingsHudMixin.MARKER_STYLES == (
+        "Pointer", "Arrow", "Pointer Ring", "Arrow Ring")
+
+    accent = QtGui.QColor("#4ade80")
+    mob = QtGui.QColor(theme.DANGER)
+
+    def disc_below(img):
+        """How light the disc is just under the shape (bare disc, no ink).
+
+        The mob-red backdrop is itself pale, so a count of light pixels says
+        nothing; this one spot is disc in every ringed style.
+        """
+        return min(img.pixelColor(32, 42).getRgb()[:3])
+
+    # BARE: the shape alone. No disc, no ring - the mob backdrop survives
+    # right beside it, which is the whole point of these styles.
+    for style in ("Pointer", "Arrow", "Dot", "a value from an older build"):
+        img = render_style(style)
+        assert img.pixelColor(1, 1) == mob          # no circle painted
+        assert img.pixelColor(32, 50) == mob        # nor under the shape
+        assert img.pixelColor(32, 32) != mob        # but the marker IS there
+    pointer = render_style("Pointer")
+    assert count(pointer, accent) > 80              # the chevron is filled ink
+    # it is drawn a size up (no ring to separate it from a busy map): its
+    # tip reaches higher than the ringed chevron's does
+    assert pointer.pixelColor(32, 20).alpha() == 255
+    arrow = render_style("Arrow")
+    # the arrow is the sprite itself, not the chevron
+    assert arrow.pixelColor(32, 32) != pointer.pixelColor(32, 32)
+
+    # RING: the same art on the dark disc with the accent ring
+    for style in ("Pointer Ring", "Arrow Ring"):
+        img = render_style(style)
+        assert count(img, accent) > 60              # the ring is painted
+        assert disc_below(img) < 130                # a DARK disc
+        assert img.pixelColor(1, 1) == mob         # nothing outside the ring
+    assert count(render_style("Pointer Ring"), accent) > 200
+
+    # The pale-disc "Highlight" styles are GONE: an old saved name of one
+    # draws the bare shape it names, never a pale disc.
+    for style in ("Pointer Highlight", "Arrow Highlight"):
+        img = render_style(style)
+        assert img.pixelColor(1, 1) == mob
+        assert img.pixelColor(32, 50) == mob
+    assert render_style("Arrow Highlight").pixelColor(32, 32) == \
+        render_style("Arrow").pixelColor(32, 32)
+
+def test_an_opened_beacon_counts_as_discovered(_qapp):
+    """The live element state is the discovery rule, not a hand-marked id.
+
+    "Opened" is what an activated respawn point or obelisk reads, "Closed" an
+    untouched one; the map's thick red ring is its only "not discovered yet"
+    cue, so it has to follow the same answer.
+    """
+    from farever_companion.core.scene import (is_beacon_point,
+                                              is_discovered_beacon)
+    from farever_companion.ui.overlays import minimap_render as render
+
+    class E:
+        def __init__(self, eid, state, cls="ent.interactible.RespawnPoint"):
+            self.elem_id, self.state, self.cls = eid, state, cls
+
+    beacon = E("Z1_World_Greenlands_RespawnPoint_14", "Opened")
+    assert is_discovered_beacon(beacon)
+    assert not is_discovered_beacon(E(beacon.elem_id, "Closed"))
+    assert not is_discovered_beacon(E(beacon.elem_id, None))
+    assert render.needs_discovered_ring(
+        "respawn", is_discovered_beacon(beacon)) is False
+    assert render.needs_discovered_ring(
+        "respawn", is_discovered_beacon(E(beacon.elem_id, "Closed"))) is True
+
+    # An obelisk (fast travel) is the same kind of beacon: one activation, so
+    # one discovery rule and one ring.
+    obel = E("W1_Siagarta_Obelisk_4", "Opened", "ent.interactible.Obelisk")
+    assert is_discovered_beacon(obel)
+    assert not is_discovered_beacon(E(obel.elem_id, "Closed",
+                                      "ent.interactible.Obelisk"))
+
+    # a Refresher has no state and is no beacon at all
+    refresher = E("Refresher_Generic", "Opened", "ent.interactible.Refresher")
+    assert not is_beacon_point(refresher)
+    assert not is_discovered_beacon(refresher)
+
+    # Ascension points are RespawnPoint instances too and keep their own rules
+    for eid in ("Z9_Ascension_Checkpoint_2", "Z9_Ascension_Finish_1",
+                "Z9_Ascension_Start_1"):
+        assert not is_beacon_point(E(eid, "Opened"))
+        assert not is_discovered_beacon(E(eid, "Opened"))
+
+def test_the_bare_arrow_keeps_the_size_the_map_always_drew_it(_qapp):
+    """`size` is the 1.5x-POI footprint - the diameter of the disc styles.
+
+    The BARE arrow keeps the 1.3x size the map always drew it at. It has no
+    disc around it, so at the full 1.5x (plus the dark silhouette that makes
+    it readable) the custom arrow read oversized next to every other marker.
+    """
+    import math
+    import types
+
+    from PySide6 import QtGui
+
+    from farever_companion.config import Settings
+    from farever_companion.ui import theme
+    from farever_companion.ui.overlays import minimap_render as render
+
+    icon = 24
+    size = int(icon * 1.5)                  # what minimap.py hands the renderer
+    s = Settings()
+    s.hud_accent = "#4ade80"
+    s.minimap_player_marker = "Arrow"
+    img = QtGui.QImage(96, 96, QtGui.QImage.Format_ARGB32)
+    img.fill(QtGui.QColor(theme.DANGER))     # a mob backdrop, so ink shows
+    p = QtGui.QPainter(img)
+    assert render.draw_player_marker(types.SimpleNamespace(s=s), p, 48.0, 48.0,
+                                     math.pi / 2, size) is True
+    p.end()
+    mob = QtGui.QColor(theme.DANGER)
+    ys = [y for y in range(96) for x in range(96) if img.pixelColor(x, y) != mob]
+    ink = max(ys) - min(ys) + 1
+    # 1.3x the icon, plus the silhouette's 1px on each side (and rounding)
+    assert ink <= round(icon * 1.3) + 3, ink

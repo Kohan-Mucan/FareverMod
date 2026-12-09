@@ -132,10 +132,13 @@ def test_the_multiplier_does_not_invent_a_level_curve():
     # level 12 is below every Rare reading, so Epic +2 answers from the
     # reading taken THERE, and the rarity's own row is not consulted
     assert istats.upgrade_step_cost("Epic", 2, 12)[1] == istats.MEASURED
-    # and the grown row keeps every material — not a lone sheet crystal
+    # and the grown row keeps every material — not a lone sheet crystal.
+    # Level 30 is past the base Spark rows' maxLvl, so the same three
+    # materials are billed as the 26-35 tier's Frozen Spark set.
     mats = [c["material"]
             for c in istats.upgrade_step_cost("Legendary", 4, 30)[0]]
-    assert mats == ["Spark Dust", "Spark Shard", "Spark Crystal"]
+    assert mats == ["Frozen Spark Dust", "Frozen Spark Shard",
+                    "Frozen Spark Crystal"]
 
 
 def test_nothing_is_derived_below_the_evidence_floor():
@@ -199,7 +202,10 @@ def test_the_own_row_fallback_does_not_double_count_the_rarity_premium():
     prev = None
     for lv in range(20, 31):
         costs, source = istats.upgrade_step_cost("Legendary", 4, lv)
-        dust = {c["material"]: c["count"] for c in costs}["Spark Dust"]
+        # the DUST line whatever tier bills it (Spark up to 25, Frozen Spark
+        # for the 26-35 tier) — the counts are what this test is about
+        dust = next(c["count"] for c in costs
+                    if c["material"].endswith("Spark Dust"))
         if lv == 25:
             assert source == istats.MEASURED
         else:
@@ -328,8 +334,10 @@ def test_the_sheet_fallback_is_the_old_formula():
     _, source = istats.upgrade_step_cost("Epic", 5, 30)
     assert source == istats.UNVERIFIED
     costs, _ = istats.upgrade_step_cost("Epic", 5, 30)
-    # UpgradeEpic base = (0,0,0,3,15), exp 0 — so +5 is a flat 15
-    assert costs[0]["material"] == "Spark Crystal"
+    # UpgradeEpic base = (0,0,0,3,15), exp 0 — so +5 is a flat 15. Level 30
+    # is past maxLvl 25, so it is billed in the tier's Frozen Spark Crystal
+    # (only the name changes: the crystal's count is level-independent).
+    assert costs[0]["material"] == "Frozen Spark Crystal"
     assert costs[0]["count"] == 15
 
 
@@ -396,30 +404,50 @@ def test_crystal_costs_are_unchanged_by_the_override():
 
 # --- the levels the tab offers ---------------------------------------------
 
-def test_the_offered_levels_are_the_anchor_rarity_s_measurements():
-    """`upgrade_cost_levels` is what the Upgrades tab's LV chips read, so the
-    chips are the levels something was actually READ at rather than a
-    `max_level + 5` schedule: the anchor rarity's own measured levels, capped
-    at the game's max. Measuring Rare at a new level adds a chip with no UI
-    change; the highest one is the default."""
+def test_the_offered_levels_are_the_cap_and_the_anchor_reading():
+    """`upgrade_cost_levels` is what the Upgrades tab's LV chips read: the
+    game's cap (35 — the level endgame gear is worn at and the one the 26-35
+    tier's Frozen Spark upgrades) and the anchor rarity's HIGHEST measured
+    level (the exact reading the level curve is fitted on, and the last level
+    regular Spark still upgrades). The lower measured reading (20) is not
+    offered: between two measured anchor levels nothing changes but scale."""
     cap = istats.gear_scaling().get("max_level") or 25
     lvls = istats.upgrade_cost_levels()
-    assert lvls == sorted(lvls) and lvls
-    assert max(lvls) == min(cap, max(istats.measured_levels_for("Rare", 1)))
-    for lv in lvls:
-        assert lv <= cap
-        assert lv in istats.MEASURED_UPGRADE_LEVELS
+    assert lvls == sorted(set(lvls)) and lvls
+    assert lvls == [max(istats.measured_levels_for("Rare", 1)), cap]
+    assert 20 not in lvls
+    assert all(lv <= cap for lv in lvls)
 
 
 def test_no_offered_level_shows_a_guess():
-    """The reason the offered levels are filtered to the anchor's: at any of
-    them EVERY live cell is on real data - measured, interpolated between two
-    measurements, or Rare's measured row scaled by the validated multiplier.
-    A level past the measurements would put extrapolation and the 3-5x-off
-    sheet formula on screen, which is what the chips refuse to do."""
+    """At every offered level EVERY live cell is on the measured curve -
+    measured, interpolated between two measurements, the measured curve
+    extended past its highest reading, or Rare's measured row scaled by the
+    validated multiplier. What the chips still refuse to offer is a cell off
+    the sheet's 3-5x-off formula (UNVERIFIED), which is why the cap is the
+    only level above the readings that is offered."""
     for lv in istats.upgrade_cost_levels():
         for rar in RARITIES:
             for step in range(1, istats.upgrade_cap(rar) + 1):
                 _, source = istats.upgrade_step_cost(rar, step, lv)
                 assert source in (istats.MEASURED, istats.INTERPOLATED,
-                                  istats.DERIVED), (rar, step, lv, source)
+                                  istats.EXTRAPOLATED, istats.DERIVED), (
+                                      rar, step, lv, source)
+
+
+def test_materials_follow_the_level_tier():
+    """The sheet's rows are per TIER: Spark up to `maxLvl` 25, then the
+    Obral Summit patch's Frozen Spark (`*_2`, `maxLvl` 35). The COUNTS at the
+    cap are the measured curve extended, so only the material a step is
+    billed in changes — and the crystal, whose `levelExponent` is 0, keeps
+    its exact count at every level."""
+    costs, _ = istats.upgrade_step_cost("Rare", 1, 25)
+    assert costs == [{"material": "Spark Dust", "count": 53}]
+    costs, _ = istats.upgrade_step_cost("Rare", 1, 35)
+    assert costs[0]["material"] == "Frozen Spark Dust"
+    assert istats.upgrade_material("Rare", 25) == "Spark Shard"
+    assert istats.upgrade_material("Rare", 35) == "Frozen Spark Shard"
+    assert istats.upgrade_material("Epic", 35) == "Frozen Spark Crystal"
+    costs, _ = istats.upgrade_step_cost("Legendary", 5, 35)
+    crystal = [c for c in costs if "Crystal" in c["material"]]
+    assert crystal == [{"material": "Frozen Spark Crystal", "count": 15}]

@@ -18,6 +18,11 @@ log = logging.getLogger(__name__)
 # importing geo directly.
 ACTIVITY_BASE_MATCH_DIST = chestdb.ACTIVITY_BASE_MATCH_DIST
 
+# States meaning an event orb (ChestOrb / TimerCollectRun) is NOT available:
+# disabled/inactive, or already done (opened/looted/completed). One shared
+# tuple: the minimap's show/hide rule and the tracker's chain walk must agree.
+ORB_DONE_STATES = ("disabled", "disable", "opened", "open", "looted", "completed")
+
 
 def is_event_orb_id(chest_id: str | None) -> bool:
     """True for the *orbs an activity spawns* (ChestOrb / TimerCollectRun

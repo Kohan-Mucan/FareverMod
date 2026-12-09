@@ -267,7 +267,7 @@ class ItemDetailMixin:
             chips = QtWidgets.QHBoxLayout()
             chips.setSpacing(6)
             for s in own:
-                c = QtWidgets.QLabel(f"{'−' if s['v'] < 0 else '+'}{abs(s['v'])} {s['n']}")
+                c = QtWidgets.QLabel(idata.own_stat_text(s))
                 pos = s["v"] >= 0
                 cc = "#3fae6a" if pos else "#d95a5a"
                 c.setStyleSheet(
@@ -603,9 +603,14 @@ class ItemDetailMixin:
     def _items_open_in_craft(self, item_id: str) -> None:
         """Jump to this item's recipe on the Craft page (Recipes mode,
         recipe selected + scrolled into view). The craft page builds
-        lazily, so _select_nav both builds it and switches to it."""
+        lazily, so _select_nav both builds it and switches to it. The
+        recipe stack that page keeps for browsing done ON it is dropped
+        here: this whole move is the page change already recorded, so a
+        leftover card or tab from an earlier visit made the first
+        mouse-BACK undo that instead of returning to this tab."""
         self._select_nav("craft")
-        self._craft_jump_to_recipe(item_id)
+        self._craft_recipe_history = []
+        self._craft_jump_to_recipe(item_id, record_history=False)
 
     def _items_toggle_recipe_drawer(self, item_id: str, chevron, body,
                                     row_idx: int) -> None:

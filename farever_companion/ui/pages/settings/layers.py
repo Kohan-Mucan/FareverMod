@@ -87,8 +87,21 @@ class _MultiSegmentedControl(QtWidgets.QFrame):
         for c in range(max(cols, self._cols)):
             grid.setColumnStretch(c, 1 if c < cols else 0)
         self._cols = cols
+        # A short last row must fill the rest of the row, not leave a hole: the
+        # chips of that row share the leftover columns between them (9 chips in
+        # 5 columns -> 2,1,1,1). An empty trailing cell reads as a layout bug
+        # and fails test_settings_tile_grids_leave_no_empty_cells.
+        rows, rem = divmod(n, cols)
+        base, extra = divmod(cols, rem) if rem else (1, 0)
+        col = 0
         for i, b in enumerate(buttons):
-            grid.addWidget(b, i // cols, i % cols)
+            if rem and i >= rows * cols:
+                j = i - rows * cols
+                span = base + (1 if j < extra else 0)
+                grid.addWidget(b, rows, col, 1, span)
+                col += span
+            else:
+                grid.addWidget(b, i // cols, i % cols)
 
     def resizeEvent(self, ev) -> None:
         super().resizeEvent(ev)

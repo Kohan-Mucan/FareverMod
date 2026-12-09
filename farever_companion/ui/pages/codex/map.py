@@ -51,6 +51,13 @@ class CodexZoneMapCanvas(QtWidgets.QWidget):
         self.map_pixmap = None
         self.fog_pixmap = None
         self.pins = []
+        # Where each drawn pin landed, in widget pixels: a click asks this
+        # list which pin it hit (the drawing is the only thing that knows).
+        self._pin_hits = []
+        # Set by the Codex page: `fn(pin)` on a left click that hits a pin
+        # (track it), and on a right click that hits it (stop tracking it).
+        self.on_pin_clicked = None
+        self.on_pin_right_clicked = None
         self._load_map_texture()
         self.setMouseTracking(True)
 
@@ -121,6 +128,7 @@ class CodexZoneMapCanvas(QtWidgets.QWidget):
             self.pins.append({
                 "x": c.get("x", 0),
                 "y": c.get("y", 0),
+                "z": c.get("z", 0),
                 "color": QtGui.QColor(theme.GOLD) if pin_chest else m_col,
                 "name": pin_name,
                 "show_label": bool(c.get("name")),
@@ -152,18 +160,40 @@ class CodexZoneMapCanvas(QtWidgets.QWidget):
         map_w = self.map_pixmap.width()
         map_h = self.map_pixmap.height()
 
-        # Preserve aspect ratio & center map texture inside widget bounds
+        # Fill the canvas instead of letterboxing it. The texture is square
+        # (2816x2816) while the pane is not, so a pure "fit" left a wide fog
+        # band on the short axis and the map read as small inside its own
+        # panel. Scale by the LARGER ratio and let the overflow crop, capped so
+        # the playable MAP_BOUNDS rectangle — the area every pin is plotted
+        # inside — is never cut off. Only the sea margin around the world can
+        # be cropped, and the map grows to cover the pane in both directions.
         scale_fit = min(w / map_w, h / map_h)
-        target_w = map_w * scale_fit
-        target_h = map_h * scale_fit
+        scale = max(w / map_w, h / map_h)
+        map_bounds = getattr(APP_C, "MAP_BOUNDS", None)
+        if map_bounds:
+            try:
+                x1, y1, x2, y2 = map_bounds
+                world_w = abs(x2 - x1) * getattr(APP_C, "MAP_SCALE", 0.444780)
+                world_h = abs(y2 - y1) * getattr(APP_C, "MAP_SCALE", 0.444780)
+                if world_w > 0 and world_h > 0:
+                    scale = min(scale, w / world_w, h / world_h)
+            except (TypeError, ValueError):
+                pass
+        scale = max(scale, scale_fit)
+        target_w = map_w * scale
+        target_h = map_h * scale
         ox = (w - target_w) / 2.0
         oy = (h - target_h) / 2.0
 
         target_rect = QtCore.QRectF(ox, oy, target_w, target_h)
 
-        # 1. Draw Aspect-Ratio Preserved Map Texture
-        scaled = self.map_pixmap.scaled(int(target_w), int(target_h), QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
-        p.drawPixmap(int(ox), int(oy), scaled)
+        # 1. Draw the map texture into that rect (aspect preserved; anything
+        # past the widget edge is clipped). Drawn straight from the source
+        # pixmap with the smooth transform rather than pre-scaling a 2816px
+        # copy of it on every paint.
+        p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
+        p.drawPixmap(target_rect, self.map_pixmap,
+                     QtCore.QRectF(self.map_pixmap.rect()))
 
         # 2. Draw Fog Overlay matching minimap.py for empty margins and void bounds
         fog_pm = getattr(self, "fog_pixmap", None)
@@ -237,6 +267,7 @@ class CodexZoneMapCanvas(QtWidgets.QWidget):
         except Exception:
             chest_pm = None
 
+        self._pin_hits = []
         for pin in self.pins:
             wx, wy = pin.get("x", 0), pin.get("y", 0)
             main_col = pin.get("color", QtGui.QColor(theme.DANGER))
@@ -253,6 +284,7 @@ class CodexZoneMapCanvas(QtWidgets.QWidget):
             # Convert full map pixel coordinate to static widget space
             px = ox + (ix / map_w) * target_w
             py = oy + (iy / map_h) * target_h
+            self._pin_hits.append((px, py, pin))
 
             if is_rift and rift_pm and not rift_pm.isNull():
                 p.drawPixmap(int(px - rift_pm.width() / 2), int(py - rift_pm.height() / 2), rift_pm)
@@ -296,3 +328,30 @@ class CodexZoneMapCanvas(QtWidgets.QWidget):
                     p.setPen(QtGui.QPen(QtGui.QColor(main_col)))
                     p.drawText(QtCore.QRectF(bx, by, tw + 6, bh),
                                QtCore.Qt.AlignCenter, lbl)
+
+    def pin_at(self, pos, radius: float = 10.0):
+        """The pin drawn nearest `pos`, or None when the click missed them all."""
+        best, best_d = None, radius
+        for px, py, pin in getattr(self, "_pin_hits", ()):
+            d = ((px - pos.x()) ** 2 + (py - pos.y()) ** 2) ** 0.5
+            if d <= best_d:
+                best, best_d = pin, d
+        return best
+
+    def mousePressEvent(self, e):
+        """Left click tracks a pin; right click stops tracking it.
+
+        The left click never clears a track: clicking the spot the needle
+        already points at, just to look at it, used to drop the track.
+        """
+        if e.button() in (QtCore.Qt.LeftButton, QtCore.Qt.RightButton):
+            pin = self.pin_at(e.position())
+            if pin is not None:
+                name = ("on_pin_clicked" if e.button() == QtCore.Qt.LeftButton
+                        else "on_pin_right_clicked")
+                cb = getattr(self, name, None)
+                if cb is not None:
+                    cb(pin)
+                    e.accept()
+                    return
+        super().mousePressEvent(e)

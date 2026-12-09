@@ -18,11 +18,12 @@ class _Hero:
     """Just what the PLAYERS renderers touch on an Entity."""
 
     def __init__(self, addr, cls="ent.Hero", unit_id="Hero_Warrior",
-                 hero_class=None):
+                 hero_class=None, z=None):
         self.addr = addr
         self.cls = cls
         self.unit_id = unit_id
         self.hero_class = hero_class
+        self.z = z
 
 
 class _Header:
@@ -107,6 +108,42 @@ def test_dungeon_players_show_real_names(qapp):
     # one row per player, class-colored, distance on the right
     assert all(sp.value.strip().endswith("m") for sp in box.specs)
     assert all(sp.ui_icon == "player" for sp in box.specs)
+
+
+def test_dungeon_players_rows_carry_the_entity_height_marker(qapp):
+    """The Dungeon HUD's PLAYERS rows carry the Entity HUD's height column
+    — red ▲ above, blue ▼ below — instead of repeating it in the value."""
+    from farever_companion.ui.overlays.entity_rows import dist_text
+
+    model = _Model({0x111: "Kohan", 0x222: "Mira", 0x333: "Tyrna"})
+    host = _Host(
+        [(_Hero(0x111, z=0.0), 0.0), (_Hero(0x222, z=30.0), 12.0),
+         (_Hero(0x333, z=-30.0), 30.0)], model)
+    host._dg_xyz = (10.0, 20.0, 0.0)
+    host._render_dg_players(isz=16)
+    values = [sp.value for sp in host.dg_player_box.specs]
+    assert values == [dist_text(0.0), dist_text(12.0), dist_text(30.0)]
+    # the height lives in the column, never twice in the value
+    assert [sp.level_dz for sp in host.dg_player_box.specs] == \
+        [0.0, 30.0, -30.0]
+    assert all("▲" not in v and "▼" not in v for v in values)
+
+
+def test_rift_class_rows_carry_their_nearest_members_height(qapp):
+    """A rift class row has several members: its height column follows the
+    nearest one, the same member whose distance the row shows."""
+
+    model = _Model({0x111: "Kohan", 0x222: "Mira", 0x333: "Tyrna"}, rift=True)
+    host = _Host(
+        [(_Hero(0x222, hero_class="Priest", z=40.0), 12.0),
+         (_Hero(0x333, hero_class="Priest", z=-40.0), 20.0),
+         (_Hero(0x111, hero_class="Warrior", z=0.0), 0.0)], model)
+    host._dg_xyz = (0.0, 0.0, 0.0)
+    host._render_dg_players(isz=16)
+    rows = {sp.name: sp for sp in host.dg_player_box.specs}
+    assert rows["Priest (x2)"].level_dz == 40.0
+    assert "▲" not in rows["Warrior"].value
+    assert "▼" not in rows["Warrior"].value
 
 
 def test_dungeon_players_death_marker(qapp):

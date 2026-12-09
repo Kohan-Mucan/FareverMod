@@ -154,6 +154,20 @@ class LiveModel:
     def player_addr(self) -> int | None:
         return self.locator.live_address()
 
+    def live_elements(self) -> list:
+        """Every live scene element: the cached walk the minimap
+        markers, the gatherable layers and the chest orbs all read.
+
+        The `st.Activity` marker id comes from the zone's entity list, and an
+        activity that is loaded around the player is only findable in
+        this walk - the scene spells such an activity by its parts
+        (`..._TimerCollectRun_12_Orb_1`).
+        """
+        try:
+            return self.scene.elements(self.player_addr)
+        except ProcError:
+            return []
+
     def player_xyz(self) -> XYZ | None:
         try:
             return self.locator.read_xyz()

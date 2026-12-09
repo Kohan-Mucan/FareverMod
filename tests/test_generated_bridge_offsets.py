@@ -120,19 +120,36 @@ def test_the_two_constants_copies_stay_identical():
             "'backup companion constants.py' action.")
 
 
-def test_the_key_offsets_are_the_live_verified_values():
-    """Pin the numbers live reflection proved, not just their plumbing.
+# Last live-verified values, read from the running game. This second copy is on
+# purpose: it is the only check that a bad calibrator run cannot move both
+# sides at once. When a game patch moves a field, get the live value and update
+# this table and constants.py in the same change.
+LIVE_VERIFIED_OFFSETS = {
+    "OFF_PLAYER_ISME": 0x170,      # 344 (Oct) -> 360 (Dec 3) -> 368 (Dec 9)
+    "OFF_HERO_OWNERPLAYER": 0x10,  # 0x498 was a wrong answer, not 0x10
+    "OFF_HERO_PLAYER": 0x4e0,
+    "OFF_FOE_SUMMON_OWNER": 0x4f0,  # 1256 read foeState
+    "OFF_UNITID": 0x258,           # moved with isMe on the Dec-2026 patch
+    "OFF_DR_AFFINITY": 0x38,
+}
 
-    These were the corrections that mattered: isMe at 0x158 is what stops a
-    whole rift's damage landing on the local player, and 0x4f0 is a real field
-    where the old 1256 read `foeState`.
+
+def test_the_key_offsets_are_the_live_verified_values():
+    """The header and constants.py both carry the last live-verified values.
+
+    isMe is what stops a whole rift's damage landing on the local player, so a
+    wrong value here is a bad release. The fix is not a guess: run the live
+    reflection and put the value it prints here and in constants.py.
     """
+    import farever_companion.constants as const
     values = _defines(_GENERATED)
-    assert values["OFF_PLAYER_ISME"] == 0x158
-    assert values["OFF_HERO_OWNERPLAYER"] == 0x10, (
-        "0x10 is the live ownerPlayer. 0x498 was here for weeks on the belief "
-        "that the scan's 0x10 was a wrong answer - it was the right one")
-    assert values["OFF_HERO_PLAYER"] == 0x4e0
-    assert values["OFF_FOE_SUMMON_OWNER"] == 0x4f0
-    assert values["OFF_UNITID"] == 0x280
-    assert values["OFF_DR_AFFINITY"] == 0x38
+    for name, expected in LIVE_VERIFIED_OFFSETS.items():
+        assert values[name] == expected, (
+            f"bridge_offsets.h has {name}={values[name]:#x}, but {expected:#x} "
+            "is the last live-verified value. If a game patch moved the field, "
+            "get the live value and update LIVE_VERIFIED_OFFSETS and "
+            "constants.py together.")
+        assert getattr(const, name) == expected, (
+            f"constants.py has {name}={getattr(const, name):#x}, but "
+            f"{expected:#x} is the last live-verified value - re-run "
+            "gen_bridge_offsets.py or fix the calibrator output.")

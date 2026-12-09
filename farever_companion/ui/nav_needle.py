@@ -173,7 +173,7 @@ class NeedleOverlay(QtWidgets.QWidget):
         here = not searching and self._dist <= ARRIVE
         p.setPen(QtGui.QColor(theme.TEXT))
         f = p.font()
-        f.setFamily(theme.MONO_FONT)
+        f.setFamilies([theme.MONO_FONT, theme.SYMBOL_FONT])
         f.setPointSize(11)
         f.setBold(True)
         p.setFont(f)

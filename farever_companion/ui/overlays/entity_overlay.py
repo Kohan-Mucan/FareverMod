@@ -23,7 +23,8 @@ from ...data import names
 from ...geo import orbs as geo_orbs
 from .entity_gather import EntityGatherMixin
 from .entity_render import EntityRenderMixin
-from .entity_rows import _Section, _scroll_body
+from .entity_rows import (_Section, _scroll_body,
+                          hud_width_for_markers)
 
 POLL_MS = 350
 
@@ -59,19 +60,13 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
         self.titlebar.soulstone_btn.setVisible(True)
         self.model = model
         self.s = settings
-        self._enemies: list = []          # [(entity, dist)]
-        self._spark_mobs: list = []       # [(entity, dist)]
-        self._group_members: list = []    # [(entity, dist)]
-        self._group_away: list = []       # [(name, class, zone)] off-scene members
-        self._comps: list = []            # [(entity, dist)] wild companions
-        self._gatherables: list = []      # [((x,y,z,kind,label,id), dist)]
-        self._orbs: list = []             # [(Orb, dist)] uncollected secret orbs
-        self._chests: list = []           # [ChestRow]
-        self._static_pois: list = []      # [((x,y,z,kind,label,id), dist)] tracked dungeons/obelisks
         self._owned: set | None = None    # account collection (None = signed out)
-        self._sel = None                  # ("enemy", addr) | ("chest", chest_id)
         self._tracker = None              # shared compass-needle TrackController
         self._last_was_in_dungeon = False  # track zone transitions to clear tracker
+        # Every per-zone cache is `reset_state()`'s, so it stays ONE place:
+        # a field added there (`_death_m`, `_loots`, `_foods`) used to go
+        # missing here, and the first tick raised AttributeError on it.
+        self.reset_state()
         self.setFocusPolicy(QtCore.Qt.StrongFocus)
 
         scroll, self._body = _scroll_body()
@@ -92,7 +87,11 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
         for b in (self.enemy_box, self.loot_box, self.food_box):
             b.header.hide()
         self.static_box = _Section("WAYPOINT", theme.ACCENT)
-        for b in (self.rift_box, self.food_box, self.static_box, self.enemy_box, self.spark_box, self.comp_box, self.group_box, self.gather_box, self.orb_box, self.chest_box, self.loot_box):
+        # the corpse is its own group, above the waypoints it used to sit in,
+        # but it builds no header: the row itself says "Last death", so a
+        # "LAST DEATH" sub heading would only repeat it
+        self.death_box = _Section("", theme.DANGER, header=False)
+        for b in (self.rift_box, self.food_box, self.death_box, self.static_box, self.enemy_box, self.spark_box, self.comp_box, self.group_box, self.gather_box, self.orb_box, self.chest_box, self.loot_box):
             self._body.addWidget(b)
 
         # Add a fixed spacer at the bottom for clean padding / line break.
@@ -120,8 +119,10 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
         self._sync_section_btns()
 
         self.enable_resize_grip()
-        self._base_w, self._base_h = self.s.entity_width, 440
-        self.setMinimumWidth(300)
+        mode = getattr(self.s, "hud_row_markers", None)
+        self._base_w, self._base_h = hud_width_for_markers(
+            self.s.entity_width, mode), 440
+        self.setMinimumWidth(hud_width_for_markers(300, mode))
         self.setMaximumWidth(800)
         self.apply_scale(self.s.entity_font_size / 14.0)     # scaled QSS + resize to base*scale
         self._last_h_config = None
@@ -133,9 +134,13 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
         """Completely reset all HUD selection, entity caches, and sub-windows on relog/logout."""
         self._sel = None
         self._enemies = []
+        self._spark_mobs = []
         self._group_members = []
         self._group_away = []
         self._player_deaths = {}
+        # the corpse spot the minimap's skull marks (see LastDeathMixin)
+        self._death_m = None
+        self._forget_last_death()
         self._player_prev_alive = {}
         self._comps = []
         self._gatherables = []
@@ -201,6 +206,9 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
 
         t += [("orb", o.orb_id) for o, _ in self._orbs]
         t += [("recipe" if ("recipe" in c.chest_id.lower() or (c.loot_table and "recipe" in (c.loot_table or "").lower())) else "chest", c.chest_id) for c in self._chests]
+        # the corpse row sits above WAYPOINT in the HUD, so it cycles first
+        if self.s.entity_last_death and self._death_xyz is not None:
+            t.append(("death", "last"))
         t += [("static", p[5]) for p, _ in self._static_pois]
         rift_mode = self._get_rift_mode()
 
@@ -247,6 +255,9 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
             p_data = next((p[0] for p in self._static_pois if p[0][5] == key), None)
             if p_data:
                 self._track(p_data[3], f"{p_data[0]:.1f},{p_data[1]:.1f},{p_data[2]:.1f}|{p_data[4]}|{key}", force=True)
+        elif kind == "death":
+            if self._death_xyz:
+                self._track("death", self._last_death_key(), force=True)
         elif kind == "gather":
             # key is the display name (e.g. "Madrigold")
             self._track("gather", key, force=True)
@@ -264,7 +275,7 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
     def _do_scroll(self):
         if self._sel is None:
             return
-        for box in (self.static_box, self.enemy_box, self.spark_box, self.comp_box, self.group_box, self.gather_box, self.orb_box, self.chest_box):
+        for box in (self.death_box, self.static_box, self.enemy_box, self.spark_box, self.comp_box, self.group_box, self.gather_box, self.orb_box, self.chest_box):
             for row in box._pool:
                 if row.isVisible() and getattr(row, "_key", None) == self._sel:
                     self._scroll.ensureWidgetVisible(row)
@@ -283,6 +294,9 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
         elif kind == "comp":
             e = next((e for e, _ in self._comps if getattr(e, "addr", None) == key), None)
             tk, tkey = "unit", e.unit_id if e else key
+        elif kind == "death":
+            # the corpse is a fixed world spot, never a live unit
+            tk, tkey = "death", self._last_death_key()
         else:
             tk = "unit" if kind in ("enemy", "spark") else kind
             tkey = key
@@ -336,6 +350,9 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
                         pass
                 if px is not None and py is not None:
                     self._tracker.track("rift", f"{px:.1f},{py:.1f},{pz or 0.0:.1f}|{label}|{key}")
+            elif kind == "death":
+                if tkey:
+                    self._tracker.track("death", tkey)
             elif kind == "gather":
                 # key is now a display name for type-tracking (e.g. "Madrigold")
                 self._tracker.track("gather", key)
@@ -397,6 +414,9 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
                     wx, wy = float(parts[0]), float(parts[1])
                 except Exception:
                     pass
+        elif kind == "death":
+            if self._death_xyz:
+                wx, wy = self._death_xyz[0], self._death_xyz[1]
         elif kind == "gather":
             from ...geo import gatherables as geo_gatherables
             # key is type name, find nearest instance currently in self._gatherables
@@ -575,6 +595,7 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
         rift_vis = self.rift_box.isVisible()
         wp_fingerprint = tuple((p[4], p[8]) for p, _ in self._static_pois)
 
+        mode = getattr(self.s, "hud_row_markers", None)
         curr = (
             grouped_enemy_count, grouped_spark_count, len(self._comps), len(self._group_members),
             len(self._gatherables), len(self._orbs), len(self._chests),
@@ -582,7 +603,8 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
             len(self._foods) if hasattr(self, "_foods") else 0,
             len(self._static_pois), wp_fingerprint, has_undo_u, has_undo_c, rift_vis,
             self._sel,
-            self.s.icon_size, self.s.entity_font_size, self.s.entity_width
+            self.s.icon_size, self.s.entity_font_size, self.s.entity_width,
+            mode,
         )
 
         if curr != self._last_h_config:
@@ -590,17 +612,35 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
             # Apply live font-size change — rebuilds the per-overlay QSS
             new_scale = self.s.entity_font_size / 14.0
             if abs(new_scale - self._scale) > 0.005:
-                self._base_w = max(300, min(800, self.s.entity_width))
+                self._base_w = hud_width_for_markers(self.s.entity_width, mode)
                 self.apply_scale(new_scale)
 
-            # Apply live width change (independent of font scale)
-            desired_w = max(300, min(800, self.s.entity_width))
-            if desired_w != self.width():
-                self._base_w = desired_w
-                self.resize(desired_w, self.height())
+            # Apply the live width; a row-marker mode that draws fewer parts
+            # takes their width back out of the window (see `_apply_hud_width`).
+            self._apply_hud_width()
 
             # Use a singleShot to let the layout settle before measuring height
             QtCore.QTimer.singleShot(0, self._do_auto_height)
+
+    def _apply_hud_width(self) -> None:
+        """Size the window for the row-marker mode it is showing.
+
+        The Width setting is the HUD's width in the default mode. A mode that
+        draws fewer parts hides them, and Qt then hands their width (and the
+        gaps before them) to the right-aligned distance — which slid the
+        digits into the height column's old spot. The window narrows by
+        exactly that much instead, so the distance column never moves. The
+        minimum follows, so a simple mode may take the window below the
+        Width setting while the row's content stays exactly as wide as the
+        setting's own minimum allows.
+        """
+        mode = getattr(self.s, "hud_row_markers", None)
+        base_w = hud_width_for_markers(self.s.entity_width, mode)
+        self.setMinimumWidth(hud_width_for_markers(300, mode))
+        self._base_w = base_w
+        desired_w = max(self.minimumWidth(), round(base_w * self._scale))
+        if desired_w != self.width():
+            self.resize(desired_w, self.height())
 
     def _ingame_height(self) -> int:
         """Body + titlebar chrome, capped to the screen (CHROME is the title

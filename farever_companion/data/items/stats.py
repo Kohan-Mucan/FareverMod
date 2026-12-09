@@ -16,7 +16,7 @@ from ...rules import (RARITY_RANK_DESC, RARITY_RANK_LOWER,
                       UPGRADABLE_RARITIES)
 from .. import cdb
 from .catalog import _data, item, items
-from .craft import is_craftable
+from .craft import is_craftable, recipe
 from .labels import category, is_gear, is_two_handed, own_stats
 
 # The game's level cap: 35 since the 2026-11 Obral Summit patch (it was 25
@@ -27,17 +27,20 @@ from .labels import category, is_gear, is_two_handed, own_stats
 # ui/pages/items/detail.py, which takes it from here).
 GEAR_LEVEL = 35
 
-# rarity -> which GearUpgrades material row. Legendary reuses the Epic crystal
-# (there is no UpgradeLegendary item in the sheets) — this mapping is game
-# logic, so it lives here rather than in the constant sheet. Uncommon uses
-# the UpgradeAll (Spark Dust) row: the sheet lists it, but the LIVE game
-# cannot upgrade Uncommon gear (see _LIVE_UPGRADE_CAPS), so the row only
-# names the material the piece would take.
-_UPGRADE_MATERIAL_ROW = {
-    "Uncommon": "UpgradeAll",
-    "Rare": "UpgradeRare",
-    "Epic": "UpgradeEpic",
-    "Legendary": "UpgradeEpic",
+# rarity -> its GearUpgrades material FAMILY, low tier first. The sheet ships
+# one row per tier: Spark Dust / Shard / Crystal with `maxLvl` 25, and the
+# Obral Summit patch's Frozen Spark Dust / Shard / Crystal (`*_2`, `maxLvl`
+# 35) for the 26-35 tier. Legendary reuses the Epic crystal (there is no
+# UpgradeLegendary item in the sheets) — that pairing is game logic, so it
+# lives here rather than in the constant sheet. Uncommon uses the Spark Dust
+# family: the sheet lists it, but the LIVE game cannot upgrade Uncommon gear
+# (see _NO_UPGRADE_RARITIES), so the row only names the material a piece
+# would take.
+_UPGRADE_MATERIAL_FAMILY = {
+    "Uncommon": ("UpgradeAll", "UpgradeAll_2"),
+    "Rare": ("UpgradeRare", "UpgradeRare_2"),
+    "Epic": ("UpgradeEpic", "UpgradeEpic_2"),
+    "Legendary": ("UpgradeEpic", "UpgradeEpic_2"),
 }
 
 # The ONE live-verified deviation from the rarity sheet's own numbers: the
@@ -262,7 +265,9 @@ def _gear_upgrades() -> dict[str, dict]:
     """Gear-upgrade material rows from the bundled constant sheet.
 
     constant.json `GearUpgrades.Materials` lists per-material
-    `{item, levelExponent, base: [{v}, ...]}` — the per-rank counts are
+    `{item, levelExponent, base: [{v}, ...], maxLvl}` — `maxLvl` is that
+    row's own tier cap (the base Spark rows stop at 25, the Frozen `*_2`
+    rows at 35). The per-rank counts are
     `cost = base[rank] x level ^ levelExponent`, rounded to 2dp (matches the
     reference gear_scaling.py). Returns {} if the sheet isn't bundled.
     """
@@ -277,6 +282,7 @@ def _gear_upgrades() -> dict[str, dict]:
                 rows[row["item"]] = {
                     "exp": row.get("levelExponent", 0.0),
                     "base": tuple(x.get("v", 0) for x in row.get("base", [])),
+                    "max_lvl": row.get("maxLvl"),
                 }
     return rows
 
@@ -285,6 +291,65 @@ def _gear_upgrades() -> dict[str, dict]:
 def _upgrade_material_names() -> dict[str, str]:
     """Upgrade material item id -> display name, from the bundled items sheet."""
     return {r.get("id"): r.get("name") for r in cdb.lines("items") if r.get("id")}
+
+
+def _upgrade_row_id(rarity: str, level: int | None = None) -> str | None:
+    """The GearUpgrades row this rarity is charged from at `level`.
+
+    The sheet's rows are per TIER, not per rarity: the base Spark family
+    carries `maxLvl` 25 and the Frozen family replaces it for the 26-35
+    tier (the Obral Summit patch's `*_2` rows), which is why a level-35
+    upgrade is paid in Frozen Spark Dust, not Spark Dust. The first row
+    whose `maxLvl` covers the level answers; past every cap the last row
+    does, so a level the game grows past still names a material.
+    """
+    rows = _gear_upgrades()
+    family = [rid for rid in
+              _UPGRADE_MATERIAL_FAMILY.get((rarity or "").title(), ())
+              if rid in rows]
+    if not family:
+        return None
+    lv = int(level if level is not None
+             else (gear_scaling().get("max_level") or 25))
+    for rid in family:
+        cap = rows[rid].get("max_lvl")
+        if cap is None or lv <= cap:
+            return rid
+    return family[-1]
+
+
+def _level_fixed_materials() -> frozenset[str]:
+    """Materials the sheet charges a LEVEL-INDEPENDENT count of — their
+    `levelExponent` is 0, and the live readings confirm it (the Epic
+    crystal is 3 at every step and level measured). The level curve must
+    not grow them: Legendary +5 at 35 read 22 crystals against the game's
+    15."""
+    names = _upgrade_material_names()
+    return frozenset(names.get(rid) or rid
+                     for rid, row in _gear_upgrades().items()
+                     if not row.get("exp"))
+
+
+def _tier_material_alias(level: int) -> dict[str, str]:
+    """Base-tier material name -> the tier's own name at this level.
+
+    The measurements are COUNTS, not names: Rare's level-25 rows say 'Spark
+    Dust' because that is what the live panel charged then. Past the base
+    row's `maxLvl` the same count is paid in the next tier's material
+    ('Frozen Spark Dust'), so the counts carry over and only the name a
+    step is billed in changes."""
+    rows = _gear_upgrades()
+    names = _upgrade_material_names()
+    out: dict[str, str] = {}
+    for family in _UPGRADE_MATERIAL_FAMILY.values():
+        for low, high in zip(family, family[1:]):
+            lo, hi = rows.get(low), rows.get(high)
+            if not lo or not hi:
+                continue
+            cap = lo.get("max_lvl")
+            if cap is not None and level > cap:
+                out[names.get(low) or low] = names.get(high) or high
+    return out
 
 
 def gear_scaling() -> dict:
@@ -468,31 +533,36 @@ def upgrade_cap(rarity: str) -> int:
     return _rarity_upgrade_caps().get((rarity or "").title(), 0)
 
 
-def upgrade_material(rarity: str) -> str | None:
-    """The gear-upgrade material item for a rarity (Spark Dust / Shard /
-    Crystal), or None for rarities with no upgrades."""
-    row_id = _UPGRADE_MATERIAL_ROW.get(rarity or "", "")
-    if row_id not in _gear_upgrades():
+def upgrade_material(rarity: str, level: int | None = None) -> str | None:
+    """The gear-upgrade material this rarity is charged in at `level`
+    (default: the game's cap) — Spark Shard up to 25, Frozen Spark Shard
+    for the 26-35 tier — or None for rarities with no upgrades."""
+    row_id = _upgrade_row_id(rarity, level)
+    if row_id is None:
         return None
     return _upgrade_material_names().get(row_id)
 
 
-def upgrade_materials() -> list[dict]:
+def upgrade_materials(level: int | None = None) -> list[dict]:
     """The Enchants > Upgrades matrix rows: one per UPGRADABLE rarity, in
     progression order, each {rarity, item (the GearUpgrades material row
     id), name (its display name), cap (the live +N), base (the per-rank
     sheet counts) and exp (the sheet's level exponent, for the cost
-    matrix: count = base[rank] x level ** exp)}. Uncommon is skipped — its
-    material row exists (Spark Dust) but the live cap is 0, so it never
-    appears as an upgrade column. Legendary reuses the Epic crystal row, so
-    it carries the same base and exponent."""
+    matrix: count = base[rank] x level ** exp)}.
+
+    The row is the TIER's: `level` (default the game's cap) picks Frozen
+    Spark past 25, so a level-35 table names the materials the game
+    actually charges there. Uncommon is skipped — its material row exists
+    (Spark Dust) but the live cap is 0, so it never appears as an upgrade
+    column. Legendary reuses the Epic crystal row, so it carries the same
+    base and exponent."""
     out: list[dict] = []
     for rar in ("Uncommon", "Rare", "Epic", "Legendary"):
         cap = upgrade_cap(rar)
         if cap <= 0:
             continue
-        row_id = _UPGRADE_MATERIAL_ROW.get(rar, "")
-        row = _gear_upgrades().get(row_id)
+        row_id = _upgrade_row_id(rar, level)
+        row = _gear_upgrades().get(row_id or "")
         if not row:
             continue
         out.append({"rarity": rar, "item": row_id,
@@ -569,9 +639,6 @@ _MEASURED_UPGRADES: dict[tuple[str, int, int], tuple[tuple[str, int], ...]] = {
                            ("Spark Crystal", 15)),
 }
 
-#: the item levels any cost was measured at, ascending.
-MEASURED_UPGRADE_LEVELS = tuple(sorted({k[2] for k in _MEASURED_UPGRADES}))
-
 # provenance of an answer from upgrade_step_cost / measured_upgrade_cost
 MEASURED = "measured"        # read off the live game at exactly this level
 INTERPOLATED = "interpolated"  # between two measured levels
@@ -598,24 +665,28 @@ _COST_ANCHOR_RARITY = "Rare"
 
 
 def upgrade_cost_levels() -> list[int]:
-    """The item levels the cost table may be PRICED at, ascending - the level
-    chips the Enchants > Upgrades tab offers.
+    """The item levels the cost table is PRICED at, ascending — the LV chips
+    the Enchants > Upgrades tab offers.
 
-    Only levels the ANCHOR rarity (`_COST_ANCHOR_RARITY`, Rare) was measured
-    at, and only up to the game's own `max_level`. That is the honest bar: at
-    a level with no Rare reading the whole table would be extrapolation (rare
-    +4/+5) or a scaling of the rarity's own row, so offering the level would
-    mean offering a level nothing in the table was actually read at. Rare is
-    measured at 20 and 25, so those are the two chips today; measure Rare at a
-    new level and the chip appears by itself, with no UI change.
+    Two of them. The game's own `max_level` (35) is the cap, and it is the
+    level endgame gear is worn at; it sits past the base Spark tier's
+    `maxLvl` 25, so its table is billed in the Frozen materials. The other is
+    the anchor rarity's HIGHEST measured level (25 today) — the exact
+    reading the level curve is fitted on, and the last level regular Spark
+    still upgrades gear. The two chips therefore straddle the material
+    switch: the same ladder read in Spark vs Frozen Spark.
+
+    The lower measured readings are not offered (20): nothing about the table
+    changes between two measured anchor levels but scale, and once the cap
+    moved past 25 the level players actually price at is the top one.
 
     Falls back to [max_level] if the table is ever empty, so the tab always
     has something to price.
     """
     cap = int(gear_scaling().get("max_level") or 25)
-    lv = sorted({k[2] for k in _MEASURED_UPGRADES
-                 if k[0] == _COST_ANCHOR_RARITY and k[2] <= cap})
-    return lv or [cap]
+    anchor = [k[2] for k in _MEASURED_UPGRADES
+              if k[0] == _COST_ANCHOR_RARITY and k[2] <= cap]
+    return sorted({cap, max(anchor)}) if anchor else [cap]
 
 
 def measured_levels_for(rarity: str, step: int) -> list[int]:
@@ -765,8 +836,11 @@ def _derived_from_anchor(rarity: str, step: int, level: int
         return None
     row = _MEASURED_UPGRADES[(r, int(step), base_lv)]
     # the level factor ONLY: `row` is this rarity's own measured cost, so it
-    # already includes the premium `mult` stands for (see the docstring).
-    return ([{"material": m, "count": round(c * factor)}
+    # already includes the premium `mult` stands for (see the docstring) —
+    # and only the materials the sheet scales by level (the crystal's own
+    # `levelExponent` is 0, so its count does not grow)
+    fixed = _level_fixed_materials()
+    return ([{"material": m, "count": c if m in fixed else round(c * factor)}
              for m, c in row], DERIVED)
 
 
@@ -841,16 +915,20 @@ def upgrade_step_cost(rarity: str, step: int, level: int,
     returns no cost at all, and the caller says nothing rather than lying.
     """
     got = measured_upgrade_cost(rarity, step, level)
+    if got is None:
+        got = _derived_from_anchor(rarity, step, level)
     if got is not None:
-        return got
-    got = _derived_from_anchor(rarity, step, level)
-    if got is not None:
-        return got
+        costs, src = got
+        alias = _tier_material_alias(int(level))
+        if alias:
+            costs = [{"material": alias.get(c["material"], c["material"]),
+                      "count": c["count"]} for c in costs]
+        return costs, src
     if measured_levels_for(rarity, step):
         return [], UNVERIFIED     # measured elsewhere, not here: no answer
-    key = _UPGRADE_MATERIAL_ROW.get((rarity or "").title(), "")
-    row = _gear_upgrades().get(key or "")
-    material = _upgrade_material_names().get(key) or fallback_material
+    row_id = _upgrade_row_id(rarity, level)
+    row = _gear_upgrades().get(row_id or "")
+    material = _upgrade_material_names().get(row_id or "") or fallback_material
     if not row:
         return [], UNVERIFIED
     bc, exp = row["base"], row["exp"]
@@ -883,10 +961,6 @@ def upgrade_costs(item_row: dict, level: int | None = None) -> list[dict] | None
     if not is_gear(item_row):
         return None
     rar = item_row.get("rarity") or ""
-    key = _UPGRADE_MATERIAL_ROW.get(rar)
-    row = _gear_upgrades().get(key or "")
-    if not row:
-        return None
     lvl = _table_level(item_row, level)
     if lvl is None:
         # no fixed craft level and no source max (an item id nothing knows):
@@ -894,8 +968,11 @@ def upgrade_costs(item_row: dict, level: int | None = None) -> list[dict] | None
         # (the derivation interpolates on log(level)). No rows is the honest
         # answer — the same one a step with no reading gets.
         return []
+    row_id = _upgrade_row_id(rar, lvl)
+    if not _gear_upgrades().get(row_id or ""):
+        return None
     cap = upgrade_cap(rar)
-    material = _upgrade_material_names().get(key)
+    material = _upgrade_material_names().get(row_id or "")
     out = []
     for i in range(1, cap + 1):
         costs, source = upgrade_step_cost(rar, i, lvl, material)
@@ -1281,9 +1358,9 @@ def upgrade_ladder(item_row: dict, level: int | None = None) -> list[dict] | Non
         # level). Guild Merchant gear is NOT authored: the vendor sells it
         # scaled to each town, so it takes the curve path below
         cap = upgrade_cap(own)
-        row_id = _UPGRADE_MATERIAL_ROW.get(own, "")
-        row = _gear_upgrades().get(row_id)
-        material = _upgrade_material_names().get(row_id)
+        row_id = _upgrade_row_id(own, lvl)
+        row = _gear_upgrades().get(row_id or "")
+        material = _upgrade_material_names().get(row_id or "")
         steps = []
         if row:
             bc, exp = row["base"], row["exp"]
@@ -1352,8 +1429,8 @@ def upgrade_ladder(item_row: dict, level: int | None = None) -> list[dict] | Non
             gains.sort(key=lambda x: -x["value"])
             steps.append({"upgrade": i, "gains": gains})
             prev = cur
-        row_id = _UPGRADE_MATERIAL_ROW.get(rar, "")
-        material = _upgrade_material_names().get(row_id)
+        row_id = _upgrade_row_id(rar, lvl)
+        material = _upgrade_material_names().get(row_id or "")
         for s in steps:
             costs, source = upgrade_step_cost(rar, s["upgrade"], lvl,
                                               material)
@@ -1379,141 +1456,134 @@ def upgrade_ladder(item_row: dict, level: int | None = None) -> list[dict] | Non
 
 
 @lru_cache(maxsize=1)
-def enchant_conversions() -> list[dict]:
+def enchant_conversions(family: str | None = None) -> list[dict]:
     """The demon-gear augment enchants (DemonGearUpgrade* items): every stat
     conversion, each with its Rare and Epic versions.
 
-    Each augment carries two authored stats — the stat it ADDS (+20 Rare /
-    +40 Epic, `target`) and the one it replaces (−20 / −40, `source`), so
-    the item page can list, per stat on a piece, the conversions that trade
-    it for another rating. Returns [{target, source, rare: {value, item},
-    epic: {value, item}}] sorted by target then source. `value` is the +N
-    (always 20 for Rare, 40 for Epic in the current scan)."""
-    out: dict[tuple[str, str], dict] = {}
+    Each augment carries two authored stats — the stat it ADDS
+    (`target`) and the one it replaces (`source`), so the item page can
+    list, per stat on a piece, the conversions that trade it for another
+    rating. Returns [{target, source, family, rare: {value, item},
+    epic: {value, item}}] sorted by target, source then family.
+
+    `family` narrows to one gift family. The original 'Corrupted Gift'
+    ids trade ±20 Rare / ±40 Epic; the December scan's `_2` 'Blighted
+    Gift' twins are the same twelve trades at ±32 / ±64. Keying by family
+    keeps both magnitudes — keyed by pair alone, the later-iterated
+    Corrupted rows silently overwrote the Blighted ones."""
+    out: dict[tuple[str, str, str], dict] = {}
     for it in items():
         iid = it.get("id") or ""
         if not iid.startswith("DemonGearUpgrade"):
+            continue
+        fam = "blighted" if iid.endswith("_2") else "corrupted"
+        own = own_stats(it) or []
+        pos = next((s for s in own if s["v"] > 0), None)
+        neg = next((s for s in own if s["v"] < 0), None)
+        if not pos or not neg:
+            continue
+        row = out.setdefault((pos["n"], neg["n"], fam),
+                             {"target": pos["n"], "source": neg["n"],
+                              "family": fam})
+        row["epic" if it.get("rarity") == "Epic" else "rare"] = {
+            "value": pos["v"], "item": iid}
+    rows = sorted(out.values(),
+                  key=lambda r: (r["target"], r["source"], r["family"]))
+    if family:
+        rows = [r for r in rows if r["family"] == family]
+    return rows
+
+
+@lru_cache(maxsize=1)
+def enchant_scrolls() -> tuple[dict, ...]:
+    """Every plain enchant scroll, lowest tier first: each {item, stat,
+    value} parsed from the scroll's own authored stats.
+
+    The game ships TWO tiers per stat — Scroll Of Dexterity I (+2, Enchanter
+    LV 1) and ... II (+7, LV 7; Vitality II is +8) — so one stat can appear
+    twice. A dict keyed by stat kept only the last tier read, which hid the
+    tier-I rows from the Enchants card. The corrupted scrolls trade +4 for a
+    Vitality drain and live in corrupted_scrolls()."""
+    out: list[dict] = []
+    for it in items():
+        iid = it.get("id") or ""
+        if (not iid.startswith("ScrollOf")
+                or iid.startswith("ScrollOfCorrupted")):
+            continue
+        own = own_stats(it) or []
+        pos = next((s for s in own if s["v"] > 0), None)
+        if pos:
+            out.append({"item": iid, "stat": pos["n"], "value": pos["v"]})
+    return tuple(out)
+
+
+def corrupted_scrolls() -> tuple[dict, ...]:
+    """The corrupted enchant scrolls (ScrollOfCorrupted*), read from the
+    compiled item sheet: each {item, stat, value, penalty, penalty_value}.
+
+    The sheet authors them like any other scroll — a positive affix and a
+    negative one (Dexterity +7, Vitality −4) — and the compiler's grant-stats
+    pass stamps both onto the item row, so a rebalance moves these rows by
+    itself. Nothing here is hand-recorded or comes from a third-party table.
+    `value` is the + grant, `penalty_value` the size of the drain (the sheet's
+    negative affix, as a positive number). A row with no positive or no
+    negative affix is skipped — there is no trade to show.
+
+    The plain scrolls, both tiers, live in enchant_scrolls()."""
+    out: list[dict] = []
+    for it in items():
+        iid = it.get("id") or ""
+        if not iid.startswith("ScrollOfCorrupted"):
             continue
         own = own_stats(it) or []
         pos = next((s for s in own if s["v"] > 0), None)
         neg = next((s for s in own if s["v"] < 0), None)
         if not pos or not neg:
             continue
-        row = out.setdefault((pos["n"], neg["n"]),
-                             {"target": pos["n"], "source": neg["n"]})
-        row["epic" if it.get("rarity") == "Epic" else "rare"] = {
-            "value": pos["v"], "item": iid}
-    return sorted(out.values(), key=lambda r: (r["target"], r["source"]))
+        out.append({"item": iid, "stat": pos["n"], "value": pos["v"],
+                    "penalty": neg["n"],
+                    "penalty_value": abs(neg["v"])})
+    return tuple(out)
+
+
+# The gem table's tier labels, keyed by the Jeweller level the tier's recipes
+# are crafted at — the app's short names for the stone families (Z1
+# Beryl/Amber, Z2 Ruby/Agate, Z4 Sugilite/Obsidian). Presentation only: the
+# level is the game's, and so are the values below it.
+_GEM_ZONE_BY_LEVEL = {2: "Z1", 4: "Z2", 8: "Z4"}
 
 
 @lru_cache(maxsize=1)
-def enchant_scrolls() -> dict[str, int]:
-    """The +2 enchant scrolls: stat -> the flat value it adds (ScrollOf*
-    items, parsed from their authored stats). Returns {'Dexterity': 2,
-    'Faith': 2, 'Intellect': 2, 'Strength': 2, 'Vitality': 2}. The
-    corrupted scrolls grant +4 with a Vitality penalty and live in
-    corrupted_scrolls()."""
-    out: dict[str, int] = {}
-    for it in items():
-        iid = it.get("id") or ""
-        if not iid.startswith("ScrollOf"):
-            continue
-        own = own_stats(it) or []
-        pos = next((s for s in own if s["v"] > 0), None)
-        if pos:
-            out[pos["n"]] = pos["v"]
-    return out
-
-
-# The corrupted enchant scrolls (ScrollOfCorrupted*): like the gems, the
-# bundled item scan records them with no stats, so their values come from
-# the fareverdb item pages (e.g. fareverdb.com/items/ScrollOfCorruptedDexterity):
-# each enchants with +4 to one stat but drains 4 Vitality (Enchanter, Lv 6).
-# All four trade the same penalty — the shape is the + stat and its price.
-_CORRUPTED_SCROLLS = (
-    {"item": "ScrollOfCorruptedDexterity", "stat": "Dexterity",
-     "value": 4, "penalty": "Vitality"},
-    {"item": "ScrollOfCorruptedFaith", "stat": "Faith",
-     "value": 4, "penalty": "Vitality"},
-    {"item": "ScrollOfCorruptedIntellect", "stat": "Intellect",
-     "value": 4, "penalty": "Vitality"},
-    {"item": "ScrollOfCorruptedStrength", "stat": "Strength",
-     "value": 4, "penalty": "Vitality"},
-)
-
-
-def corrupted_scrolls() -> tuple[dict, ...]:
-    """The corrupted enchant scrolls (ScrollOfCorrupted*): each
-    {item, stat, value, penalty} — enchants with +value of `stat` while
-    draining `value` Vitality. The plain +2 scrolls live in
-    enchant_scrolls()."""
-    return _CORRUPTED_SCROLLS
-
-
-# Gem augment values (Jeweller-crafted): the bundled item scan records the
-# Cut Beryl/Ruby/Agate/Amber tiers as items with NO stats, so their values
-# come from MetaForge's Farever augment database
-# (metaforge.app/farever/database/augments) — the same reference the gear
-# math below is validated against. Z1 stones (Beryl/Amber, Jeweller lv 2)
-# grant +4 stat pairs (+2 Vitality for Strong); Z2 stones (Ruby/Agate,
-# lv 4) grant +7 pairs (+4 Vitality). Runed Cut Beryl/Ruby exist as items
-# but have no documented values yet, so they are omitted.
-_GEM_AUGMENTS = (
-    {"item": "AttunedCutBeryl", "level": 2, "zone": "Z1",
-     "stats": {"Magic Penetration": 4, "Fervor": 4}},
-    {"item": "GildedCutBeryl", "level": 2, "zone": "Z1",
-     "stats": {"Armor Penetration": 4, "Magic Penetration": 4}},
-    {"item": "TemperedCutBeryl", "level": 2, "zone": "Z1",
-     "stats": {"Armor Penetration": 4, "Fervor": 4}},
-    {"item": "SurgingCutAmber", "level": 2, "zone": "Z1",
-     "stats": {"Critical": 4, "Magic Penetration": 4}},
-    {"item": "ResonantCutAmber", "level": 2, "zone": "Z1",
-     "stats": {"Critical": 4, "Fervor": 4}},
-    {"item": "SunderedCutAmber", "level": 2, "zone": "Z1",
-     "stats": {"Critical": 4, "Armor Penetration": 4}},
-    {"item": "StrongCutAmber", "level": 2, "zone": "Z1",
-     "stats": {"Vitality": 2}},
-    {"item": "AttunedCutRuby", "level": 4, "zone": "Z2",
-     "stats": {"Magic Penetration": 7, "Fervor": 7}},
-    {"item": "GildedCutRuby", "level": 4, "zone": "Z2",
-     "stats": {"Armor Penetration": 7, "Magic Penetration": 7}},
-    {"item": "TemperedCutRuby", "level": 4, "zone": "Z2",
-     "stats": {"Armor Penetration": 7, "Fervor": 7}},
-    {"item": "SurgingCutAgate", "level": 4, "zone": "Z2",
-     "stats": {"Critical": 7, "Magic Penetration": 7}},
-    {"item": "ResonantCutAgate", "level": 4, "zone": "Z2",
-     "stats": {"Critical": 7, "Fervor": 7}},
-    {"item": "SunderedCutAgate", "level": 4, "zone": "Z2",
-     "stats": {"Critical": 7, "Armor Penetration": 7}},
-    {"item": "StrongCutAgate", "level": 4, "zone": "Z2",
-     "stats": {"Vitality": 4}},
-    # the Cursed Eyes (Jeweller Lv 6): three +9 ratings and one −9 penalty
-    # each, values from the fareverdb item pages. They're not zoned like
-    # the Z1/Z2 stones, so their group header reads "Cursed · Jeweller Lv 6".
-    {"item": "BrutalityCursedCutEye", "level": 6, "zone": "Cursed",
-     "stats": {"Critical": 9, "Fervor": 9, "Armor Penetration": 9,
-                "Magic Penetration": -9}},
-    {"item": "DominationCursedCutEye", "level": 6, "zone": "Cursed",
-     "stats": {"Critical": 9, "Armor Penetration": 9,
-                "Magic Penetration": 9, "Fervor": -9}},
-    {"item": "FanatismCursedCutEye", "level": 6, "zone": "Cursed",
-     "stats": {"Fervor": 9, "Armor Penetration": 9,
-                "Magic Penetration": 9, "Critical": -9}},
-    {"item": "ViceCursedCutEye", "level": 6, "zone": "Cursed",
-     "stats": {"Critical": 9, "Fervor": 9, "Magic Penetration": 9,
-                "Armor Penetration": -9}},
-)
-
-
 def gem_augments() -> tuple[dict, ...]:
-    """The Jeweller gem augments (Cut Beryl / Ruby / Agate / Amber tiers
-    plus the Cursed Eyes): each {item, level (Jeweller station), zone
-    (Z1/Z2/Cursed), stats: {stat: value}}. Z2 grants the highest plain
-    values (+7 vs +4); the Lv 6 Cursed Eyes grant three +9 ratings and one
-    −9 penalty each, so negative values mean a drained stat. Values are
-    from MetaForge's augment database and fareverdb — the bundled scan
-    records these gems without any stats."""
-    return _GEM_AUGMENTS
+    """The Jeweller gem augments, read from the compiled item sheet: each
+    {item, level (the gem's own recipe level), zone, stats: {stat: value}}.
+
+    The values ARE the sheet's `affixes`, stamped onto the item rows by the
+    compiler's grant-stats pass (`AugmentJeweller` there) — so a rebalance
+    moves this table by itself. Nothing here is hand-recorded and nothing
+    comes from a third-party database. A negative value is a real drain: the
+    Cursed Eyes grant three +5 ratings and one −5.
+
+    The tier arrives with the RECIPE, not the item: gem rows carry no level,
+    while the Jeweller recipe does (2 / 4 / 8, the Cursed Eyes 6), so the
+    level here is the station the gem is actually cut at. The Cursed Eyes are
+    their own family (named by id) rather than a stone tier. A gem with no
+    affixes or no recipe is skipped — there is nothing true to show."""
+    out: list[dict] = []
+    for it in items():
+        if (it.get("type") or "") != "AugmentJeweller":
+            continue
+        iid = it.get("id") or ""
+        stats = {s["n"]: s["v"] for s in (own_stats(it) or [])}
+        lvl = (recipe(iid) or {}).get("level")
+        if not stats or lvl is None:
+            continue
+        cursed = iid.endswith("CursedCutEye")
+        out.append({"item": iid, "level": lvl,
+                    "zone": ("Cursed" if cursed
+                             else _GEM_ZONE_BY_LEVEL.get(lvl, "")),
+                    "stats": stats})
+    return tuple(sorted(out, key=lambda g: (g["level"], g["item"])))
 
 
 def item_level(level: int, rarity: str = "", upgrades: int = 0) -> int:
@@ -2676,7 +2746,7 @@ def suggest_augment_plan(weapon1_id: str | None = None,
     raises the build score the most, and proposes a DemonGear conversion on
     the first rating the piece actually rolls. Returns
     {slots: {label: {name, item, grants: [(stat, value)]}},
-     conversions: [{slot, source, target, value}],
+     conversions: [{slot, source, target, value, family}],
      totals_with_plan: {stat: total}} — the arsenal's grants weigh 50%.
     """
     upg = upgrades or {}
@@ -2693,6 +2763,11 @@ def suggest_augment_plan(weapon1_id: str | None = None,
         if iid:
             pieces.append((label, iid, 1.0))
 
+    # both gift families carry the same twelve trades, so the plan picks
+    # the bigger size per rating — the December `_2` Blighted twins
+    # (±32/±64) over the Corrupted (±20/±40) — and names the family it
+    # quoted. Priced from one family only, the plan understated every
+    # conversion it proposed
     conv_by_source: dict[str, list[dict]] = {}
     for c in enchant_conversions():
         conv_by_source.setdefault(c["source"], []).append(c)
@@ -2725,11 +2800,15 @@ def suggest_augment_plan(weapon1_id: str | None = None,
             convs = conv_by_source.get(src) or []
             if not convs:
                 continue
-            pick = convs[0]
+            # ties keep the sheet's order (target, then family), so a
+            # rating with two targets stays deterministic
+            pick = max(convs, key=lambda c: (c.get("rare") or {})
+                       .get("value") or 0)
             conversions.append({
                 "slot": label, "source": pick["source"],
                 "target": pick["target"],
-                "value": (pick.get("rare") or {}).get("value", 20)})
+                "value": (pick.get("rare") or {}).get("value", 20),
+                "family": pick["family"]})
             break
     return {"slots": slots, "conversions": conversions,
             "totals_with_plan": with_plan}

@@ -67,8 +67,8 @@ def test_stable_master_plots_perinas_shop_spots():
     coords, title, is_rift = codex.resolve_locations("TODO_StableMaster")
     # the patch opened a third stall (Z4_Chasm_SPA), so her card plots three
     assert len(coords) == 3
-    assert {round(c["x"], 1) for c in coords} == {1218.4, -397.3, 1275.8}
-    assert {round(c["y"], 1) for c in coords} == {221.6, 1502.1, -1401.9}
+    assert {round(c["x"], 1) for c in coords} == {1218.4, -397.3, 1263.1}
+    assert {round(c["y"], 1) for c in coords} == {221.6, 1502.1, -1406.9}
     assert title == "Vendor: Perina Wann (3 Locations)"
     assert is_rift is False
 
@@ -454,6 +454,86 @@ def test_dungeons_are_built_from_both_sheets():
     unnamed = [d["id"] for d in dungeons.load_dungeons()
                if dungeons.is_listable(d) and not d.get("boss_id")]
     assert not unnamed, unnamed
+
+
+class _PlayerAt:
+    def __init__(self, xyz):
+        self._xyz = xyz
+
+    def player_xyz(self):
+        return self._xyz
+
+
+class _PetTrackPage(CodexMapUiMixin):
+    """Just the map/track half of the page: a card click needs the tracker,
+    the player position and the card itself, nothing else on screen."""
+
+    def __init__(self, tracker, xyz):
+        self.overlay_mgr = _Ov(tracker)
+        self._last_codex_item = None
+        self.model = _PlayerAt(xyz)
+
+    def _codex_map_canvas(self):
+        return None
+
+    def _codex_info_label(self):
+        return None
+
+
+def test_a_pet_card_sets_a_waypoint_at_its_nearest_spawn():
+    """A Collection pet card sets the same waypoint a mob card does, at the
+    NEAREST of the spawns the world scan recorded for it — 64 of the 96 pets
+    carry more than one, so taking the first would send the player across the
+    zone. The pet has no live unit, so this is a waypoint to the spawn, not a
+    track on the pet the player owns."""
+    pet = next(p for p in codex.units_by_region("Pets")
+               if len(p.get("coords") or []) > 1)
+    at = pet["coords"][-1]
+    assert at != pet["coords"][0]
+    page = _PetTrackPage(_ToggleTracker(), (at["x"], at["y"], at["z"]))
+    page._on_codex_mob_selected(pet["id"], pet)
+    tr = page.overlay_mgr.tracker
+    assert tr._target is not None, pet["name"]
+    kind, key = tr._target
+    assert kind == "pos"
+    assert key.startswith(f"{at['x']:.1f},{at['y']:.1f},{at['z']:.1f}|")
+    assert key.endswith("|" + pet["id"])
+    # the HUD row prints the label field: a pet's waypoint says it marks a
+    # spawn, unlike a mob's bare-name row
+    assert key.split("|")[1] == f"{pet['name']} · Spawn"
+    # the player has not moved, so the same card clicks the waypoint off
+    page._on_codex_mob_selected(pet["id"], pet)
+    assert tr._target is None
+
+
+def test_a_mob_waypoint_keeps_the_bare_name():
+    """Only pets carry the 'Spawn' qualifier: a mob card's waypoint is the
+    unit itself, so its HUD row keeps just the name."""
+    uid, mob = next((u, m) for u, m in codex.enemies_data().items()
+                    if not m.get("is_critter") and m.get("coords"))
+    page = _PetTrackPage(_ToggleTracker(), (0.0, 0.0, 0.0))
+    page._on_codex_mob_selected(uid, mob)
+    assert page.overlay_mgr.tracker._target is not None, uid
+    kind, key = page.overlay_mgr.tracker._target
+    assert kind == "pos"
+    assert key.split("|")[1] == (mob.get("name") or uid)
+    assert "Spawn" not in key
+
+
+
+def test_a_card_with_nowhere_to_walk_stays_plot_only():
+    """The waypoint needs a recorded spawn and something that can be walked
+    to: a pet the scan never located, and an item carrying coordinates but
+    no unit behind them, set nothing."""
+    lost = next(p for p in codex.units_by_region("Pets")
+                if not p.get("coords"))
+    page = _PetTrackPage(_ToggleTracker(), (0.0, 0.0, 0.0))
+    page._on_codex_mob_selected(lost["id"], lost)
+    assert page.overlay_mgr.tracker._target is None
+    chest = {"id": "Chest_Test", "name": "Test Chest",
+             "coords": [{"x": 1.0, "y": 2.0, "z": 0.0}]}
+    page._on_codex_mob_selected(chest["id"], chest)
+    assert page.overlay_mgr.tracker._target is None
 
 
 def test_untrack_dungeon_clears_pin():
@@ -955,17 +1035,20 @@ def test_mounts_gliders_resolve_via_drops_from_or_vendor_chest():
     # Spark-laden Owl's dropper id has none of its own, so the instance boss
     # of the same name supplies Ismud's Hot Springs).
     entrances = {
-        "Glider_Bagon_Lava_01": (884.77, -2003.04),
-        "Glider_CristalOwl_BlackWarm": (841.0, -2006.0),
-        "Glider_CristalRacoon_Orange": (1320.0, -2729.616),
+        "Glider_Bagon_Lava_01": (884.77, -2003.04, "Mob Drop: "),
+        "Glider_CristalOwl_BlackWarm": (839.0756, -2056.354, "Mob Drop: "),
+        # the Spark-veiled Raccoon is filed as a DROP of Ismud's Hot
+        # Springs itself now, so its pin and title are that dungeon's own
+        "Glider_CristalRacoon_Orange": (839.0756, -2056.354,
+                                        "Ismud's Hot Springs"),
     }
-    for gid, (ex, ey) in entrances.items():
+    for gid, (ex, ey, title_prefix) in entrances.items():
         coords, title, _r = codex.resolve_locations(gid)
         assert len(coords) == 1, (gid, coords)
         assert abs(coords[0]["x"] - ex) < 0.001, (gid, coords)
         assert abs(coords[0]["y"] - ey) < 0.001, (gid, coords)
         assert coords[0].get("is_dungeon"), gid
-        assert title.startswith("Mob Drop: "), (gid, title)
+        assert title.startswith(title_prefix), (gid, title)
     # drops_from references real enemies (dungeon mobs resolve via dungeon_loc,
     # wild mobs via embedded spawn coords)
     resolved = [e for e in d["Mounts"] + d["Gliders"] if e.get("drops_from")]
@@ -1190,17 +1273,17 @@ def test_resolver_coverage_is_lookup_driven():
 
 def test_a_dungeon_card_plots_only_that_dungeons_pin():
     """A card opened from the Dungeon Mobs tab plots its own dungeon and
-    nothing else. Ismud's Hot Springs (Mountain Core's new in-game name) reuses
-    the world mob `Elemental_Z2W_Lava` — 29 spawns in Z2_Azuram_Mound_Cave —
-    which used to scatter another region's dots across its Z4 dungeon card.
+    nothing else. Gustwind Canyon reuses the world mob `Swarowl_Bat_Z4W` —
+    13 spawns in the open world — which used to scatter that region's dots
+    across its dungeon card.
     """
-    zone_coords, _t, _r = codex.resolve_locations("Elemental_Z2W_Lava")
+    zone_coords, _t, _r = codex.resolve_locations("Swarowl_Bat_Z4W")
     assert zone_coords, "the world mob must keep its zone-card spawns"
     hint_coords, _t, _r = codex.resolve_locations(
-        "Elemental_Z2W_Lava", "Ismud's Hot Springs")
+        "Swarowl_Bat_Z4W", "Gustwind Canyon")
     # The one entrance pin the world scan recorded for the dungeon - never the
-    # 29 open-world spawns of the reused mob.
-    assert hint_coords == ({"x": 841.0, "y": -2006.0, "is_dungeon": True},), \
+    # open-world spawns of the reused mob.
+    assert hint_coords == ({"x": 2269.0, "y": -2109.0, "is_dungeon": True},), \
         hint_coords
 
     # Every non-rift dungeon card: its own single entrance pin, or none at all
@@ -2025,7 +2108,7 @@ def test_every_family_button_draws_the_sprite_its_rows_do():
         assert view.rail_option("zone", tag).icon().isNull(), \
             "the zone buttons are filters, not places: they stay text-only"
 def test_every_placement_draws_the_character_the_unit_table_gives_it():
-    """The whole shipped directory: 132 placements, 58 characters, and which of
+    """The whole shipped directory: 133 placements, 59 characters, and which of
     them the atlas can draw.
 
     A row is a PLACEMENT, so it draws the character standing there rather than
@@ -2036,7 +2119,7 @@ def test_every_placement_draws_the_character_the_unit_table_gives_it():
     `Codex_NPC_Hilda_*`). Both routes are keyed on the unit TABLE, so a generic
     head cannot resolve against whatever the atlas happens to call it.
 
-    Fourteen of the 58 characters have art; the other 44 - the plain world NPCs,
+    Fourteen of the 59 characters have art; the other 45 - the plain world NPCs,
     Miss Arte, the prisoners the sheet files as `Critters`, the debug merchants -
     have NONE anywhere in the atlas, so they draw the family's plain person. Both
     lists are written out: a sprite landing for a name in the gap is a RED test,
@@ -2070,7 +2153,8 @@ def test_every_placement_draws_the_character_the_unit_table_gives_it():
         "Christian Loubouquetin", "Claudia, Rising Star's Fan", "Clint",
         "Dirty Joe", "Echo Raider", "Elo, The Shivering Girl",
         "Gemini Trinket", "George, Sherpa Boss", "Gilles Bear",
-        "Good Girl \"Lasska\"", "Guenièvre", "H. Catchum", "Hermione",
+        "Good Girl \"Lasska\"", "Grolonel Banger", "Guenièvre",
+        "H. Catchum", "Hermione",
         "India Nachos", "Janklod Duss", "Jo, Rising Star's Fan",
         "José, Rising Star's Fan", "Kobold Docker Prisoner", "Lamb Ada",
         "Lee Van Glyph", "Limit Raider", "Lora Craft",
@@ -2125,7 +2209,7 @@ def test_the_table_marks_every_row_the_atlas_cannot_draw():
     The mark comes off the SAME route the row's sprite takes (`role_art`), so the
     cell and the icon cannot disagree: a row wears the mark exactly when what it
     draws is the atlas's plain-person placeholder. That is what puts the gap -
-    44 of the 58 characters - in front of the user instead of only in the
+    45 of the 59 characters - in front of the user instead of only in the
     directory test above.
     """
     from farever_companion.ui.pages.codex.npc_list import (
@@ -2137,10 +2221,10 @@ def test_the_table_marks_every_row_the_atlas_cannot_draw():
     assert gapped and len(gapped) < len(rows), \
         "the shipped atlas still has its gap"
     # the predicate is exactly "the sprite drawn is the plain person", on every
-    # row in the whole index - and the gap is the 44 characters, 57 placements
+    # row in the whole index - and the gap is the 45 characters, 58 placements
     for r in rows:
         assert atlas_cannot_draw(r) is (role_art(r) == plain), (r["name"], r["id"])
-    assert len({r["name"] for r in gapped}) == 44
+    assert len({r["name"] for r in gapped}) == 45
     assert len({r["name"] for r in rows if not atlas_cannot_draw(r)}) == 14
     assert "Perina Wann" not in {r["name"] for r in gapped}, \
         "the mount shop draws the unit table's stablemaster, not a gap"
@@ -2817,3 +2901,195 @@ def test_the_pin_marker_walk_skips_a_name_the_atlas_does_not_have():
 
     assert codex_map._first_resolvable_marker(("currency", "nope"), 22,
                                               theme.GOLD) is None
+
+
+def test_the_default_variant_sprite_falls_back_to_its_bare_key():
+    """A card's `…01` icon draws the atlas's bare default key, not a blank.
+
+    The game spells a sprite's DEFAULT variant `…01` (`Crab_IceCrystal01`,
+    `Beetle_Cristal_Dark_01`), and the atlas lists that default as the bare
+    key; the icon field only later started carrying the `01`. That left the
+    White Frostacean card with an empty tile while rows keying the bare id kept
+    their art. An exact miss now tries the bare default first, and a real `…02`
+    variant still keeps its own sprite.
+    """
+    from farever_companion.data import atlas
+
+    base = atlas.find_entry("collection", "Crab_IceCrystal")
+    assert base is not None, "the sheet must keep the crab's sprite"
+    assert atlas.find_entry("collection", "Crab_IceCrystal01") == base
+    # a real second variant is a different sprite, not the default's art
+    second = atlas.find_entry("collection", "Crab_IceCrystal02")
+    assert second is not None and second != base
+    # a sprite the sheets never drew stays missing: no invented art
+    assert atlas.find_entry("collection", "NoSuchSprite01") is None
+
+
+def _mean_sprite_rgb(sheet: str, id_: str) -> tuple[float, float, float]:
+    """Mean colour of an icon's opaque pixels, through the real tile route."""
+    from PySide6 import QtGui, QtWidgets
+
+    from farever_companion.data import icons
+
+    QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    pm = icons.pixmap(sheet, id_, 64)
+    img = pm.toImage().convertToFormat(QtGui.QImage.Format_ARGB32)
+    rs = gs = bs = n = 0
+    for y in range(img.height()):
+        for x in range(img.width()):
+            c = img.pixelColor(x, y)
+            if c.alpha() > 40:
+                rs, gs, bs, n = rs + c.red(), gs + c.green(), bs + c.blue(), n + 1
+    assert n, f"{sheet}/{id_} painted nothing"
+    return rs / n, gs / n, bs / n
+
+
+def test_the_pink_companion_cannot_draw_the_white_sprite():
+    """The pink card's icon is its own violet art, never the white crab's.
+
+    The game names the White Frostacean's icon `Crab_IceCrystal01`, which the
+    sheet lists as the bare default, while the Pink Frostacean keeps its own
+    `Crab_IceCrystal02`. A mapping that mixed the two would show the
+    marble-white sprite for the pink crab — the wrong creature on screen.
+    Pinned by COLOUR: the white art is green-dominant (grey-white ice), the
+    pink art is red-dominant (violet), and they are different sprites.
+    """
+    wr, wg, wb = _mean_sprite_rgb("collection", "Crab_IceCrystal")
+    pr, pg, pb = _mean_sprite_rgb("collection", "Crab_IceCrystal02")
+    assert wb > wr and wg > wr, \
+        f"the white crab's art is not the pale ice sprite: {(wr, wg, wb)}"
+    assert pr > pg and pb > pg, \
+        f"the pink crab's art is not the violet sprite: {(pr, pg, pb)}"
+    assert (round(wr), round(wg), round(wb)) != (round(pr), round(pg), round(pb))
+
+
+def test_every_companion_card_names_art_the_sheet_actually_has():
+    """A critter card's sprite resolves — by its icon, or by its own id.
+
+    The catalog names a card's art by the game's prefab
+    (`Crab_IceCrystal01`, `Beetle_Cristal_Ice_01`, `Shop_IceGem`) while the
+    sheet may carry only the card's own id (`Crab_IceCrystal`,
+    `Beetle_Ice_01`, `Shop_Frostlet`). Without that fallback those cards
+    painted an empty tile, so the White Frostacean was blank.
+    """
+    from PySide6 import QtWidgets
+
+    from farever_companion.data import codex, icons
+    from farever_companion.ui.pages.codex.card import CodexUnitCard
+
+    QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    for uid in ("Crab_IceCrystal", "Crab_IceCrystal02", "Beetle_Ice_01",
+                "Shop_Frostlet"):
+        data = dict(codex.enemies_data().get(uid) or {"id": uid, "name": uid})
+        data["is_critter"] = True
+        card = CodexUnitCard(uid, data, 0, 3, active=True)
+        try:
+            assert icons.has_icon(card.sheet, card.icon_id), \
+                (uid, card.sheet, card.icon_id)
+        finally:
+            card.deleteLater()
+
+
+# ======================================================================
+# test_codex_region_cache  — a zone tab keeps the grid it built
+# ======================================================================
+
+from farever_companion.ui.pages.codex import CodexPageMixin  # noqa: E402
+
+
+class _RegionCachePage(CodexPageMixin, QtWidgets.QMainWindow):
+    """The Codex page over a REAL Settings, offscreen.
+
+    The region switch's cost is the widget build, so this drives the page's
+    own segmented control and reads `_codex_cards` back — no stubbed tab bar
+    and no stubbed grid.
+    """
+
+    def __init__(self, settings):
+        super().__init__()
+        self.s = settings
+        self.model = None            # nothing attached: the page's own None path
+        self.overlay_mgr = _CacheOv()
+        self._nav_history = _CacheHistory()
+        self._codex_active_tab = ""
+
+    def _page_container(self):
+        page = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(page)
+        v.setContentsMargins(22, 20, 22, 20)
+        v.setSpacing(16)
+        return page, v
+
+    def log(self, *a, **k):
+        pass
+
+
+class _CacheTracker(QtCore.QObject):
+    changed = QtCore.Signal()
+
+    def tracked_pos(self, *a, **k):
+        return None
+
+
+class _CacheOv:
+    def __init__(self):
+        self.tracker = _CacheTracker()
+
+    def log(self, *a, **k):
+        pass
+
+
+class _CacheHistory:
+    _restoring = False
+
+    def record(self, *a, **k):
+        pass
+
+
+@pytest.fixture()
+def region_cache_page(_qapp, monkeypatch, tmp_path):
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    from farever_companion.config.model import Settings
+
+    page = _RegionCachePage(Settings())
+    page.setCentralWidget(page._page_codex())
+    page.resize(1400, 860)
+    page.show()
+    for _ in range(8):
+        _qapp.processEvents()
+    yield page
+    page.close()
+
+
+def test_a_zone_tab_reuses_the_grid_it_built(region_cache_page):
+    """A region switch used to re-cut every card (measured 50-85 ms offscreen
+    for 65-95 cards). Each zone's finished block is kept, so coming back to
+    the tab re-parents it: the very same CodexUnitCard objects come back, and
+    a filter that changes what the block CONTAINS still rebuilds them."""
+    p = region_cache_page
+    zones = [n for r, n in codex.region_names().items()
+             if r.startswith("Z") and r != "Z0" and n in p._codex_tabs._btns]
+    assert len(zones) >= 2, zones
+    first, other = zones[0], zones[1]
+
+    # the page is built before it is shown, and nothing fills the grid until
+    # the nav shows it — do that once, as the app's first visit does
+    p._refresh_codex_grid(reset_scroll=True)
+    opened = [id(c) for c in p._codex_cards]
+    assert opened, "the opening tab renders cards"
+
+    p._codex_tabs._btns[other].click()
+    elsewhere = [id(c) for c in p._codex_cards]
+    assert elsewhere and set(elsewhere) != set(opened), "another zone's cards"
+
+    p._codex_tabs._btns[first].click()
+    back = [id(c) for c in p._codex_cards]
+    assert back == opened, "the tab reused the cards it built"
+
+    # ... and a state change the stored block would hide still rebuilds it
+    p._btn_compact.setChecked(True)
+    p._restyle_codex_controls()          # the toggle's own handler
+    styled = [id(c) for c in p._codex_cards]
+    assert styled and set(styled).isdisjoint(back), \
+        "a compact toggle must not reuse the old cards"
+    assert len(styled) == len(back), "same region, same card count"

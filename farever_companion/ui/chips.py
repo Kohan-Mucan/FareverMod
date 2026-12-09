@@ -234,7 +234,14 @@ class SegmentedGrid(QtWidgets.QFrame):
     """A multi-row / multi-column grid of toggle buttons housed in a QFrame#Cell
     container with exact SegmentedControl / Entity Loot Filter styling and inset padding."""
 
-    def __init__(self, items: list[tuple[str, str, bool, callable]], cols: int = 3, parent=None):
+    def __init__(self, items: list[tuple[str, str, bool, callable]], cols: int = 3,
+                 *, extra: QtWidgets.QWidget | None = None, parent=None):
+        """`extra` is one non-toggle control placed in the next free cell.
+
+        The HUD cards' row-marker cycle button is a `#SegmentBtn` that walks
+        five modes, not a checkable tile: dropping a tile from `items` to
+        make room for it would leave the grid's last row with a hole.
+        """
         super().__init__(parent)
         self.setObjectName("Cell")
         grid = QtWidgets.QGridLayout(self)
@@ -266,6 +273,12 @@ class SegmentedGrid(QtWidgets.QFrame):
             b.set_checked_silent = _silent_set
             grid.addWidget(b, i // cols, i % cols)
             self._btns[key] = b
+        if extra is not None:
+            # ONE cell, in the group with the tiles: the Minimap card's
+            # marker cycle button is a peer of the toggles beside it.
+            row, col = divmod(len(items), cols)
+            extra.setMinimumHeight(32)
+            grid.addWidget(extra, row, col)
 
     def _btn_qss(self) -> str:
         return theme.checkable_btn_qss()

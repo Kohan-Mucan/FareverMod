@@ -844,6 +844,16 @@ def test_implausible_value_rejected():
     assert scene.difficulty(player) is None
 
 
+def test_config_without_a_readable_id_supplies_no_difficulty():
+    """The number only counts when the config's own id can be read.
+
+    LIVE 2026-12-09: reopening the app inside a NORMAL dungeon showed VETERAN;
+    a config whose id could not be read let another object's 0x08 slot pass as
+    the difficulty. With no id the rung is unknown, not the fallback."""
+    scene, player = _scene_with_difficulty(1, map_id="")
+    assert scene.difficulty(player) is None
+
+
 def test_no_player_is_none():
     scene, _ = _scene_with_difficulty(1)
     assert scene.difficulty(None) is None
@@ -885,14 +895,14 @@ def test_asset_path_decoy_loses_to_the_real_config_behind_it():
                  hb.make_string("UI/icons/POI_DifficultySkulls_atlas_38PX.png"))
     proc.put_u64(gl + 0x300, decoy)
     cfg = hb.alloc(0x20)
-    proc.put_u64(cfg + OFF_CONFIG_MAPID, hb.make_string("POI_Forest_Z1"))
+    proc.put_u64(cfg + OFF_CONFIG_MAPID, hb.make_string("R1_POI_ManfishRuins_Z1"))
     box = hb.alloc(0x10)
     proc.put_i32(box + OFF_BOX_VALUE, 1)
     proc.put_u64(cfg + OFF_CONFIG_DIFFICULTY, box)
     proc.put_u64(gl + CONFIG_AT, cfg)
     scene = Scene(proc, Hl(proc))
     assert scene.difficulty(player) == 1        # hard, read from the real config
-    assert scene.map_id(player) == "POI_Forest_Z1"
+    assert scene.map_id(player) == "R1_POI_ManfishRuins_Z1"
     assert scene._cfg_off == CONFIG_AT          # the decoy was not remembered
 
 
@@ -1074,3 +1084,31 @@ def test_no_boss_in_scene_clears_the_dungeon_boss():
     m.dungeon_boss = "Nightking_Maat_Demon"
     m.units()
     assert m.dungeon_boss is None
+
+
+# --- world-orb collection policy (geo/orb_sync.FxSync) ----------------------
+# A dark read alone is no opinion: the 2026-11 Z4 placements read
+# `currentFx == 0` while the game shows them Enabled, so first-sight marking
+# ticked 8 of them as collected on load. Only an orb that GLOWED earlier this
+# session may be marked by the dark read.
+def test_world_orb_first_sight_dark_is_no_opinion():
+    from farever_companion.geo.orb_sync import FxSync
+    sync = FxSync()
+    for _ in range(3):
+        assert sync.update([("RedOrb_World_285", False)], set()) == ([], [])
+
+
+def test_world_orb_dark_twice_after_a_glow_marks_it():
+    from farever_companion.geo.orb_sync import FxSync
+    sync = FxSync()
+    assert sync.update([("RedOrb_World_1", True)], set()) == ([], [])
+    assert sync.update([("RedOrb_World_1", False)], set()) == ([], [])
+    assert sync.update([("RedOrb_World_1", False)], set()) == (["RedOrb_World_1"], [])
+
+
+def test_world_orb_glowing_twice_undoes_a_wrong_mark_but_one_glow_only_pends():
+    from farever_companion.geo.orb_sync import FxSync
+    sync = FxSync()
+    done = {"RedOrb_World_1"}
+    assert sync.update([("RedOrb_World_1", True)], done) == ([], [])
+    assert sync.update([("RedOrb_World_1", True)], done) == ([], ["RedOrb_World_1"])

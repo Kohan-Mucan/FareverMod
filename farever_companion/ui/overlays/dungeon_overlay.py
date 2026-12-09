@@ -17,7 +17,8 @@ from ...data import names, units as udata
 from ...data.items import catalog
 from .dungeon_render import DungeonRenderMixin
 from .loot_rows import DungeonLootMixin
-from .entity_rows import _Section, _scroll_body, RowSpec
+from .entity_rows import (_Section, _scroll_body, RowSpec, dist_text,
+                           hud_view_phi, level_dz, side_bearing)
 
 POLL_MS = 350
 
@@ -595,9 +596,14 @@ class DungeonOverlay(DungeonRenderMixin, DungeonLootMixin, TrackerHostMixin,
                         key=lambda f: f.dist2d(xyz[0], xyz[1]))[:_MAX_FOOD_ROWS]:
             d = f.dist2d(xyz[0], xyz[1])
             disp_name, iid = catalog.resolve_food_info(f.name)
+            dz = level_dz(f.z, xyz[2])
             common = dict(
                 accent="#FB923C", name=disp_name, name_color="#FDBA74",
-                value=f"{d:>6.0f}m",
+                value=dist_text(
+                    d,
+                    side_bearing(hud_view_phi(self, xyz),
+                                 xyz[0], xyz[1], f.x, f.y)),
+                level_dz=dz,
                 key=("food", getattr(f, "addr", None)))
             specs.append(RowSpec("item", iid, **common))
         return specs or None

@@ -115,7 +115,10 @@ _LAYER_EMOJI = {
 
 _LAYER_DESCS = {
     "enemies": "Hostile enemy radar, level & health bars",
-    "spark_mobs": "Special spark dust elite mob tracking",
+    # Both surfaces show a spark mob on this switch ALONE: it bypasses the
+    # hidden / collected lists (`entity_hide_collected`, the per-unit hides),
+    # which is the point of a spark hunt - the note says so on the card.
+    "spark_mobs": "Spark dust elites - shown even when hidden or collected",
     "companions": "Tamed pets, companions & summon minions",
     "chests": "Treasure chests, loot containers & locks",
     "gatherables": "Harvestable flowers, herbs & ore nodes",

@@ -260,6 +260,59 @@ class ItemFiltersMixin:
         self._items_show_merchants()
         self._merchants_built = True
 
+    # --- Enchants stat chips ---------------------------------------------
+    # the chips' per-tab counts and the active pick live with the rest of
+    # the filtering, beside the page that renders them
+    def _ench_selected_stat(self) -> str:
+        """The active filter stat ("" = all)."""
+        return self._ench_stat.currentData() or ""
+
+    def _ench_stat_counts(self) -> dict[str, int]:
+        """How many rows on the ACTIVE tab touch each stat — the chips show
+        the count ('Strength · 10'); a stat with zero rows on the page is
+        hidden rather than shown as '· 0'."""
+        tab = self._ench_tabs.currentText()
+        out: dict[str, int] = {}
+
+        def _grants(it: dict, s: str) -> bool:
+            return any(x["n"] == s for x in (idata.own_stats(it) or []))
+
+        def _aug_grants(it: dict, s: str) -> bool:
+            if _grants(it, s):
+                return True
+            c = self._ench_corrupt_by_item.get(it.get("id") or "")
+            return c is not None and s in (c["stat"], c["penalty"])
+
+        for s in self._ench_stat_names:
+            if tab == "Scrolls":
+                n = sum(1 for r in self._ench_scrolls if r["stat"] == s)
+                n += sum(1 for c in self._ench_corrupt
+                         if s in (c["stat"], c["penalty"]))
+            elif tab == "Gems":
+                n = sum(1 for g in self._ench_gems if s in g["stats"])
+            elif tab == "Conversions":
+                # one trade per pair, however many gifts sell it
+                n = len({(c["source"], c["target"])
+                         for c in self._ench_convs
+                         if s in (c["source"], c["target"])})
+            elif tab == "Elixirs":
+                n = sum(1 for it in self._ench_elixirs
+                        + self._ench_potions if _grants(it, s))
+            elif tab == "Food":
+                n = sum(1 for it in self._ench_foods if _grants(it, s))
+            elif tab in ("Upgrades", "Soulwell"):
+                n = 0               # materials grant no stats, and the
+                                    # Soulwell tab is sheet rules; both
+                                    # leave the chips untouched (see
+                                    # _ench_refilter)
+            else:                                   # Augments
+                n = sum(1 for it in (self._ench_enchanter
+                                     + self._ench_outfitter
+                                     + self._ench_blacksmith)
+                        if _aug_grants(it, s))
+            out[s] = n
+        return out
+
     def _items_set_mode(self, mode: str, record_history: bool = True) -> None:
         """Switch the Gear / Items / Loadout / Enchants / Farm tabs.
 

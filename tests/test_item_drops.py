@@ -313,7 +313,7 @@ def test_dungeon_set_drops_real_chances():
     # UpgradeRare (pool 157) from the upgrade activities / dungeon crates
     assert by_src["Upgrade Items"]["prob"] == pytest.approx(1.0 / 157)
     # World/Demon crates roll their own pools — never listed for the sets
-    assert "World Crates (x79)" not in by_src
+    assert "World Crates (x123)" not in by_src
     assert "Demon Crates" not in str(list(by_src))
     # merged rows collapse each faction's mob zones into one row per source
     merged = idata.merge_drops("Shoulders_RManfish_FigAss")
@@ -364,8 +364,8 @@ def test_zone_gear_drops_real_chances():
     assert mobs["kind"] == "unit"
     assert mobs["prob"] == pytest.approx(0.06 / 126)
     assert mobs["quiet"] is True
-    assert by_src["World Crates (x79)"]["kind"] == "chest"
-    assert by_src["World Crates (x79)"]["prob"] == pytest.approx(0.35 / 126)
+    assert by_src["World Crates (x123)"]["kind"] == "chest"
+    assert by_src["World Crates (x123)"]["prob"] == pytest.approx(0.35 / 126)
     # the affinity rows are chance-less (the per-activity pool is untraced)
     aff = [r for r in rows if r["kind"] == "worldloot_affinity"]
     assert [r["source"] for r in aff] == ["Unique Foes", "Zone activities"]
@@ -376,7 +376,7 @@ def test_zone_gear_drops_real_chances():
     assert len(rows) == 4
     assert by_src["Crimson mobs · Kobold mobs · Manfish mobs"]["prob"] \
         == pytest.approx(0.06 / 166)
-    assert by_src["World Crates (x79)"]["prob"] == pytest.approx(0.35 / 166)
+    assert by_src["World Crates (x123)"]["prob"] == pytest.approx(0.35 / 166)
     # the zone jewelry joins its region's pool (both tiers of each region
     # share the same WorldLoot sources — the rolled level picks the piece)
     for iid in ("Finger_Z1_Vit", "Necklace_Z2_Cri", "Chest_Z1U2_Fig",
@@ -645,7 +645,7 @@ def test_boss_rows_flagged_with_source_for_icon():
     # dungeon's in-game name, 'Rift (arena entrance)' for the rift bosses
     assert by["Reblochonk"]["dungeon"] == "Mine Estrone"
     bee = {r["source"]: r for r in idata.resolve_drops("Chest_RBee_Fig")}
-    assert bee["Gatsbee"]["dungeon"] == "Bee Hive"
+    assert bee["Gatsbee"]["dungeon"] == "Trunk of the Hivetree"
     # merged rows keep the flag, the source id and the dungeon (the icon
     # and its sub-line survive the per-source merge)
     merged = {r["source"]: r for r in idata.merge_drops("GA_Demon")}
@@ -677,7 +677,7 @@ def test_zone_gear_shown_drops_collapsed():
     (quiet=True) — the source name is the whole story."""
     rows = idata.shown_drops("Finger_Z2_Cri")      # Ringlet of Precision
     assert [r["source"] for r in rows] == [
-        "World Crates (x79)",
+        "World Crates (x123)",
         "Crimson mobs · Kobold mobs · Manfish mobs",
         "Unique Foes",
         "Zone activities",
@@ -804,14 +804,14 @@ def test_unknown_location_rows_resolved():
     assert by_src["Ariana Grandemon"] == "West Majoram Bridge"
     # dungeon mob -> its dungeon + entrance zone
     merged = {r["source"]: r for r in idata.merge_drops("Cloth_Z1")}
-    # the refreshed scan emits the dungeon-joined form ('Abandoned Mines ·
-    # Aurock Mound') for the Overseer's spot
+    # the refreshed scan emits the dungeon-joined form ('Ruins of
+    # Gorgon's Hollow · Aurock Mound') for the Overseer's spot
     assert merged["Gorgon's Hollow Overseer"]["locs"] == \
-        ["Abandoned Mines · Aurock Mound"]
+        ["Ruins of Gorgon's Hollow · Aurock Mound"]
     # the scan emits the bare zone AND the dungeon-joined form for the same
     # spot; the merge dedupes the tail-suffix copy
     assert merged["Honey Slime of the Hivetree"]["locs"] == \
-        ["Bee Hive · Rootbee Cave"]
+        ["Trunk of the Hivetree · Rootbee Cave"]
     # world-mob variant -> its spawn zones (normalized mob_locs id)
     assert merged["Kobold Overseer"]["locs"] == ["Gorgon's Hollow"]
 
@@ -846,77 +846,107 @@ def test_rift_classification():
 
 def test_gear_ilevel_tiers_use_scaling_block():
     sc = idata.gear_scaling()
-    assert sc.get("max_level") == 25
+    assert sc.get("max_level") == 35
     sword = idata.item("Sword_Start")
     assert sword is not None
     tiers = idata.ilevel_tiers(sword)
     assert tiers is not None
     by = {t["rarity"]: t for t in tiers}
-    # base iLevel = 10 x 25 = 250, + rarity bonuses from the scaling block
-    assert by["Rare"]["base"] == 250 + sc["rarity_ilevel"]["Rare"] == 260
-    assert by["Epic"]["base"] == 300
-    assert by["Legendary"]["base"] == 320
+    # base iLevel = 10 x 35 = 350, + rarity bonuses from the scaling block
+    # (rarity.json `iLevelBonus`: Rare 10 / Epic 30 / Legendary 50)
+    assert by["Rare"]["base"] == 350 + sc["rarity_ilevel"]["Rare"] == 360
+    assert by["Epic"]["base"] == 380
+    assert by["Legendary"]["base"] == 400
     # max = base + 10 x live upgrade cap (Rare +3 / Epic +4 /
     # Legendary +5; Uncommon cannot upgrade)
-    assert by["Uncommon"]["max"] == 250
+    assert by["Uncommon"]["max"] == 350
     assert by["Uncommon"]["upgrades"] == 0
-    assert by["Rare"]["max"] == 260 + 10 * 3
+    assert by["Rare"]["max"] == 360 + 10 * 3
     assert by["Rare"]["upgrades"] == 3
-    assert by["Epic"]["max"] == 300 + 10 * 4
+    assert by["Epic"]["max"] == 380 + 10 * 4
     assert by["Epic"]["upgrades"] == 4
-    assert by["Legendary"]["max"] == 320 + 10 * 5
+    assert by["Legendary"]["max"] == 400 + 10 * 5
     assert by["Legendary"]["upgrades"] == 5
 
 
 def test_upgrade_path_shows_every_step_for_own_rarity():
     # Uncommon cannot upgrade live (cap 0): the path is the base iLevel
-    # alone — Rare/Epic/Legendary climb +3/+4/+5
+    # alone — Rare/Epic/Legendary climb +3/+4/+5. The default level is the
+    # game's cap (35 since Obral Summit): base 350, Rare 360 (bonus 10),
+    # Epic 380 (bonus 30).
     sword = idata.item("Sword_Start")          # Uncommon
     path = idata.upgrade_path(sword)
     assert path is not None
     sc = idata.gear_scaling()
     base = 10 * sc["max_level"] + sc["rarity_ilevel"]["Uncommon"]
     assert path == [base]
-    assert path == [250]
-    assert idata.upgrade_path(sword, rarity="Rare") == [260, 270, 280, 290]
+    assert path == [350]
+    assert idata.upgrade_path(sword, rarity="Rare") == [360, 370, 380, 390]
     assert idata.upgrade_path(sword, rarity="Epic") == [
-        300, 310, 320, 330, 340]
+        380, 390, 400, 410, 420]
 
 
 def test_upgrade_materials_by_rarity():
-    assert idata.upgrade_material("Uncommon") == "Spark Dust"
-    assert idata.upgrade_material("Rare") == "Spark Shard"
-    assert idata.upgrade_material("Epic") == "Spark Crystal"
-    assert idata.upgrade_material("Legendary") == "Spark Crystal"
-    assert idata.upgrade_material("Common") is None
+    assert idata.upgrade_material("Uncommon", 25) == "Spark Dust"
+    assert idata.upgrade_material("Rare", 25) == "Spark Shard"
+    assert idata.upgrade_material("Epic", 25) == "Spark Crystal"
+    assert idata.upgrade_material("Legendary", 25) == "Spark Crystal"
+    assert idata.upgrade_material("Common", 25) is None
+    # the 26-35 tier is billed in Frozen Spark: constant.json's `*_2` rows
+    # (maxLvl 35) replace the base Spark family past its own maxLvl 25
+    assert idata.upgrade_material("Uncommon", 35) == "Frozen Spark Dust"
+    assert idata.upgrade_material("Rare", 35) == "Frozen Spark Shard"
+    assert idata.upgrade_material("Epic", 35) == "Frozen Spark Crystal"
+    assert idata.upgrade_material("Legendary", 35) == "Frozen Spark Crystal"
+    assert idata.upgrade_material("Uncommon", 26) == "Frozen Spark Dust"
+    assert idata.upgrade_material("Rare", 25) == "Spark Shard"
 
 
 def test_upgrade_costs_at_max_level():
-    # cost = base[rank] x level ^ levelExponent, rounded to 2dp (constant.json
-    # GearUpgrades, confirmed in GEAR_SCALING_README.md §8). At L25:
-    # 25^0.05 = 1.17462...
+    # The default level is the game's cap (35): the level-25 rows are the
+    # MEASURED ones (live upgrade UI, 2026-09-26 - 3-5x the published
+    # `base[rank] x level^exp`, which is wrong; full evidence and the
+    # sheet-fallback guard live in tests/test_upgrade_costs_measured.py), and
+    # they are EXTENDED along the same log-linear curve to the cap. Past the
+    # base Spark rows' maxLvl 25 the cap's steps are billed in Frozen Spark.
     sword = idata.item("Sword_Start")     # Uncommon, cap 0 -> no cost rows
     assert idata.upgrade_costs(sword) == []
-    # Rare, cap 3: at level 25 the MEASURED costs answer, not the sheet
-    # formula - read off the live upgrade UI on 2026-09-26, and 3-5x the
-    # published `base[rank] x level^exp`, which is wrong. Full evidence and
-    # the sheet-fallback guard live in tests/test_upgrade_costs_measured.py.
-    rare = idata.upgrade_costs({"type": "Sword", "rarity": "Rare"})
-    assert [x["count"] for x in rare] == [53, 112, 176]
+    # Rare, cap 3, at the measured level: the exact readings
+    rare25 = idata.upgrade_costs({"type": "Sword", "rarity": "Rare"},
+                                 level=25)
+    assert [x["count"] for x in rare25] == [53, 112, 176]
+    assert [x["source"] for x in rare25] == ["measured"] * 3
     # ...and a step charges SEVERAL materials, which the sheet's
     # one-material-per-rarity model could not represent at all
-    assert [c["material"] for c in rare[1]["costs"]] == [
+    assert [c["material"] for c in rare25[1]["costs"]] == [
         "Spark Dust", "Spark Shard"]
+    # at the cap those same rows are extrapolated to 35, and renamed to the
+    # tier the game charges there
+    rare = idata.upgrade_costs({"type": "Sword", "rarity": "Rare"})
+    assert [x["count"] for x in rare] == [78, 164, 254]
+    assert {x["source"] for x in rare} == {"extrapolated"}
+    assert [c["material"] for c in rare[1]["costs"]] == [
+        "Frozen Spark Dust", "Frozen Spark Shard"]
     # Epic, cap 4. +2 was only ever measured at level 12, so at 25 it is
     # DERIVED from Rare x the rarity multiplier - labelled, not passed off
     # as measured.
-    epic = idata.upgrade_costs({"type": "Sword", "rarity": "Epic"})
-    assert [x["count"] for x in epic] == [64, 136, 214, 300]
-    assert [x["source"] for x in epic] == [
+    epic25 = idata.upgrade_costs({"type": "Sword", "rarity": "Epic"},
+                                 level=25)
+    assert [x["count"] for x in epic25] == [64, 136, 214, 300]
+    assert [x["source"] for x in epic25] == [
         "measured", "derived", "measured", "measured"]
-    # Legendary reuses the Epic crystal row, cap 5; all measured at 25
+    epic = idata.upgrade_costs({"type": "Sword", "rarity": "Epic"})
+    assert [x["count"] for x in epic] == [95, 199, 301, 421]
+    assert [x["source"] for x in epic] == [
+        "derived", "derived", "extrapolated", "extrapolated"]
+    # Legendary reuses the Epic crystal row, cap 5; all measured at 25, and
+    # all sole-row derived (its premium x the level curve) at the cap
+    leg25 = idata.upgrade_costs({"type": "Sword", "rarity": "Legendary"},
+                                level=25)
+    assert [x["count"] for x in leg25] == [71, 150, 236, 330, 434]
     leg = idata.upgrade_costs({"type": "Sword", "rarity": "Legendary"})
-    assert [x["count"] for x in leg] == [71, 150, 236, 330, 434]
+    assert [x["count"] for x in leg] == [105, 220, 340, 476, 626]
+    assert {x["source"] for x in leg} == {"derived"}
     # Common has no upgrade row at all -> None, which is NOT the same answer
     # as the cap-0 [] above
     assert idata.upgrade_costs({"type": "Sword", "rarity": "Common"}) is None
@@ -942,16 +972,23 @@ def test_upgrade_costs_fall_back_to_the_sheet_where_unmeasured():
 def test_upgrade_materials_table():
     # the Enchants Upgrades tab's matrix columns: one row per upgradable
     # rarity (Uncommon cannot upgrade) with its material, live cap and
-    # sheet costs — Legendary reuses the Epic crystal row
+    # sheet costs — Legendary reuses the Epic crystal row. The default
+    # level is the game's cap, so the rows are the 26-35 tier's Frozen
+    # Spark ones.
     mats = idata.upgrade_materials()
     assert [(m["rarity"], m["item"], m["cap"]) for m in mats] == [
-        ("Rare", "UpgradeRare", 3),
-        ("Epic", "UpgradeEpic", 4),
-        ("Legendary", "UpgradeEpic", 5)]
+        ("Rare", "UpgradeRare_2", 3),
+        ("Epic", "UpgradeEpic_2", 4),
+        ("Legendary", "UpgradeEpic_2", 5)]
     assert [m["name"] for m in mats] == [
-        "Spark Shard", "Spark Crystal", "Spark Crystal"]
+        "Frozen Spark Shard", "Frozen Spark Crystal", "Frozen Spark Crystal"]
     assert next(m for m in mats
                 if m["rarity"] == "Epic")["base"] == [0, 0, 0, 3, 15]
+    # up to the base rows' own maxLvl (25) the names stay Spark
+    assert [(m["item"], m["name"]) for m in idata.upgrade_materials(25)] == [
+        ("UpgradeRare", "Spark Shard"),
+        ("UpgradeEpic", "Spark Crystal"),
+        ("UpgradeEpic", "Spark Crystal")]
 
 
 def test_upgrade_gains_per_step():
@@ -994,42 +1031,63 @@ def test_class_primary_stats():
 
 
 def test_enchant_conversions():
-    # Demon-gear augments (DemonGearUpgrade*): every stat conversion exists
-    # as a Rare +20 and an Epic +40 version — the +N replaces the source
-    # stat with the target, and the higher rarity has the higher value.
+    # Demon-gear augments (DemonGearUpgrade*) ship TWO gift families: the
+    # original Corrupted ids (Rare +20 / Epic +40) and the December scan's
+    # `_2` Blighted twins (Rare +32 / Epic +64). The +N replaces the source
+    # stat with the target; keying by family keeps both magnitudes.
     conv = idata.enchant_conversions()
-    assert len(conv) == 12                       # 4 stats x 3 others
-    assert {c["rare"]["value"] for c in conv} == {20}
-    assert {c["epic"]["value"] for c in conv} == {40}
+    assert len(conv) == 24                       # 12 trades x 2 families
+    fams: dict[str, list[dict]] = {}
+    for c in conv:
+        fams.setdefault(c["family"], []).append(c)
+    assert sorted(fams) == ["blighted", "corrupted"]
+    assert {c["rare"]["value"] for c in fams["corrupted"]} == {20}
+    assert {c["epic"]["value"] for c in fams["corrupted"]} == {40}
+    assert {c["rare"]["value"] for c in fams["blighted"]} == {32}
+    assert {c["epic"]["value"] for c in fams["blighted"]} == {64}
     assert sorted({c["target"] for c in conv}) == [
         "Armor Penetration", "Critical", "Fervor", "Magic Penetration"]
-    pairs = {(c["target"], c["source"]) for c in conv}
-    assert len(pairs) == 12                      # every conversion unique
-    for c in conv:
-        assert c["rare"]["item"].startswith("DemonGearUpgradeRare_")
-        assert c["epic"]["item"].startswith("DemonGearUpgrade_")
-        assert "Rare" not in c["epic"]["item"]
-    # source/target come from the authored stats, not the id: the item that
+    for fam, rows in fams.items():
+        pairs = {(c["target"], c["source"]) for c in rows}
+        assert len(pairs) == 12, fam             # every trade unique
+        for c in rows:
+            assert c["rare"]["item"].startswith("DemonGearUpgradeRare_")
+            assert c["epic"]["item"].startswith("DemonGearUpgrade_")
+            assert "Rare" not in c["epic"]["item"]
+            assert c["rare"]["item"].endswith("_2") is (fam == "blighted")
+            assert c["epic"]["item"].endswith("_2") is (fam == "blighted")
+    # the family filter hands back one family
+    blighted = idata.enchant_conversions("blighted")
+    assert {c["family"] for c in blighted} == {"blighted"}
     # adds Critical and removes Fervor is the Fervor -> Critical conversion
-    by_pair = {(c["source"], c["target"]): c for c in conv}
-    ferv = by_pair[("Fervor", "Critical")]
+    by_pair = {(c["source"], c["target"], c["family"]): c
+               for c in idata.enchant_conversions("corrupted")}
+    ferv = by_pair[("Fervor", "Critical", "corrupted")]
     assert ferv["rare"]["item"] == "DemonGearUpgradeRare_FervToCrit"
     assert ferv["epic"]["item"] == "DemonGearUpgrade_FervToCrit"
 
 
 def test_enchant_scrolls():
-    # The +2 enchant scrolls cover the five primary stats; the corrupted
-    # scrolls carry no authored stats in the scan, so their +4/−4 values
-    # come from fareverdb (like the gem values).
-    assert idata.enchant_scrolls() == {
-        "Dexterity": 2, "Faith": 2, "Intellect": 2,
-        "Strength": 2, "Vitality": 2}
-    assert idata.own_stats(idata.item("ScrollOfCorruptedDexterity")) is None
+    # Both shipped tiers cover the five primary stats — +2 at Enchanter
+    # LV 1 and +7 (Vitality +8) at LV 7. The corrupted scrolls' authored
+    # affixes are stamped by the compiler's grant-stats pass, so their trade
+    # (+7 stat / −4 Vitality) follows the sheet, not a third-party table.
+    scrolls = idata.enchant_scrolls()
+    assert len(scrolls) == 10
+    assert sorted({(r["stat"], r["value"]) for r in scrolls}) == [
+        ("Dexterity", 2), ("Dexterity", 7), ("Faith", 2), ("Faith", 7),
+        ("Intellect", 2), ("Intellect", 7), ("Strength", 2),
+        ("Strength", 7), ("Vitality", 2), ("Vitality", 8)]
+    for r in scrolls:
+        assert r["item"].startswith("ScrollOf") and idata.item(r["item"])
+    assert idata.own_stats(idata.item("ScrollOfCorruptedDexterity")) == [
+        {"n": "Dexterity", "v": 7}, {"n": "Vitality", "v": -4}]
     corrupt = idata.corrupted_scrolls()
     assert len(corrupt) == 4
     for c in corrupt:
         assert c["item"].startswith("ScrollOfCorrupted")
-        assert c["value"] == 4 and c["penalty"] == "Vitality"
+        assert c["value"] == 7 and c["penalty"] == "Vitality"
+        assert c["penalty_value"] == 4
         assert idata.item(c["item"]) is not None
     assert sorted(c["stat"] for c in corrupt) == [
         "Dexterity", "Faith", "Intellect", "Strength"]
@@ -1038,40 +1096,45 @@ def test_enchant_scrolls():
 
 
 def test_gem_augments():
-    # Jeweller gem augments (values from MetaForge / fareverdb — the
-    # bundled scan has none): 18 gems — 14 plain (Z1/Z2, all positive) plus
-    # the 4 Cursed Eyes (Jeweller Lv 6) that grant three +9 ratings and
-    # drain one −9.
+    # Jeweller gem augments, read from the compiled sheet's own affixes (the
+    # compiler stamps `AugmentJeweller` rows into `stats`): 25 gems — 21
+    # plain (Z1/Z2/Z4, all positive) plus the 4 Cursed Eyes (Jeweller Lv 6)
+    # that grant three +5 ratings and drain one −5.
     gems = idata.gem_augments()
-    assert len(gems) == 18
-    assert sorted({g["zone"] for g in gems}) == ["Cursed", "Z1", "Z2"]
+    assert len(gems) == 25
+    assert sorted({g["zone"] for g in gems}) == ["Cursed", "Z1", "Z2", "Z4"]
     for g in gems:
         it = idata.item(g["item"])
         assert it and it["type"] == "AugmentJeweller", g["item"]
         assert g["stats"]
-    pairs = [g for g in gems
-             if "Vitality" not in g["stats"] and g["zone"] != "Cursed"]
-    assert all(len(g["stats"]) == 2 for g in pairs)
-    assert all(all(v > 0 for v in g["stats"].values())
-               for g in gems if g["zone"] != "Cursed")
-    # Cursed Eyes: three +9s and one −9 each, every stat penalized once
+        # the table IS the sheet: no hand-recorded (or third-party) values
+        assert g["stats"] == {s["n"]: s["v"] for s in
+                              (idata.own_stats(it) or [])}, g["item"]
+    # the plain tiers are one seven-stone matrix (three penetration stones,
+    # three crit stones, Strong) cut from each zone's two stones — the tiers
+    # differ only in their Jeweller level and their numbers: pair value and
+    # Strong's Vitality
+    for zone, (lv, pair, vit) in {"Z1": (2, 3, 1), "Z2": (4, 4, 2),
+                                  "Z4": (8, 7, 5)}.items():
+        group = [g for g in gems if g["zone"] == zone]
+        assert len(group) == 7, zone
+        assert all(g["level"] == lv for g in group), zone
+        # every stone of a tier grants a distinct stat pair
+        assert len({frozenset(g["stats"]) for g in group}) == 7, zone
+        for g in group:
+            if "Vitality" in g["stats"]:
+                assert g["stats"] == {"Vitality": vit}, g["item"]
+            else:
+                assert sorted(g["stats"].values()) == [pair, pair], g["item"]
+    # Cursed Eyes: three +5s and one −5 each, every stat penalized once
     cursed = [g for g in gems if g["zone"] == "Cursed"]
     assert len(cursed) == 4 and all(g["level"] == 6 for g in cursed)
     for g in cursed:
-        assert sorted(v for v in g["stats"].values() if v > 0) == [9, 9, 9]
-        assert [v for v in g["stats"].values() if v < 0] == [-9]
+        assert sorted(v for v in g["stats"].values() if v > 0) == [5, 5, 5]
+        assert [v for v in g["stats"].values() if v < 0] == [-5]
     assert {next(s for s, v in g["stats"].items() if v < 0)
             for g in cursed} == {"Critical", "Fervor", "Armor Penetration",
                                  "Magic Penetration"}
-    # Z1 stones (Beryl/Amber) +4, Z2 stones (Ruby/Agate) +7 — the highest
-    # version always carries the highest stats
-    assert {max(g["stats"].values()) for g in pairs if g["zone"] == "Z1"} == {4}
-    assert {max(g["stats"].values()) for g in pairs if g["zone"] == "Z2"} == {7}
-    strong = [g for g in gems if "Vitality" in g["stats"]]
-    assert sorted(list(g["stats"].values())[0] for g in strong) == [2, 4]
-    # each tier of a stone grants a distinct stat pair
-    beryl = [g for g in gems if g["item"].endswith("CutBeryl")]
-    assert len({frozenset(g["stats"]) for g in beryl}) == len(beryl)
 
 
 def test_matches_stat():
@@ -1322,11 +1385,11 @@ def test_upgrade_max_totals_match_rarity_tiers():
 
 def test_item_level_formula():
     assert idata.item_level(25, "Rare") == 260          # 250 + 10
-    assert idata.item_level(25, "Epic") == 300          # 250 + 50
-    assert idata.item_level(25, "Legendary") == 320     # 250 + 70
+    assert idata.item_level(25, "Epic") == 280          # 250 + 30
+    assert idata.item_level(25, "Legendary") == 300     # 250 + 50
     assert idata.item_level(10, "Common") == 100
     assert idata.item_level(25, "Rare", upgrades=9) == 290   # capped at 3
-    assert idata.item_level(25, "Epic", upgrades=9) == 340   # capped at 4
+    assert idata.item_level(25, "Epic", upgrades=9) == 320   # capped at 4
     assert idata.item_level(25, "Uncommon", upgrades=9) == 250  # cap 0
 
 
@@ -1453,12 +1516,12 @@ def test_the_single_class_armor_boost_stays_on_sampled_slots():
     assert sarmor == 286, (sarmor, "the boost reached a shield")
 
     # same on an unsampled worn slot: Legs_EKobold_Fig is Fighter-only and
-    # reads 174 raw, not 174 x 2.25
+    # reads 157 raw, not 157 x 2.25
     single = idata.item("Legs_EKobold_Fig")
     assert (single.get("aptitudes") or single.get("classes")) == ["Fighter"]
     gs = idata.gear_stats(single, level=25)
     armor = next(s for s in gs["stats"] if s["key"] == "armor")["value"]
-    assert armor == 174, (armor, "the boost leaked to an unsampled slot")
+    assert armor == 157, (armor, "the boost leaked to an unsampled slot")
 
     # a SAMPLED slot still gets it, or the restriction has over-corrected.
     # Crimson Wings is the piece the whole factor exists for: 45 raw x 2.25
@@ -1694,12 +1757,14 @@ def test_weapon_attack_real_data():
     sword = idata.weapon_attack(idata.item("Sword_Start"))
     assert sword == {"affinity": "Physical", "ratio": 0.13}
     staff = idata.weapon_attack(idata.item("Staff_Craft"))
-    assert staff is not None and staff["affinity"] == "Fire"
+    assert staff is not None and staff["affinity"] == "Magic"
     # non-weapons / shields roll no base attack
     assert idata.weapon_attack(idata.item("Chest_RDemon_Ass")) is None
     assert idata.weapon_attack(idata.item("Shield_Craft")) is None
     # every weapon in the catalog carries an attack
     for it in idata.items():
+        if it["id"].endswith("_Test"):
+            continue        # dev/activity placeholders carry no attack skill
         if it["type"] in ("GreatAxe", "Daggers", "Halos", "Staff", "DualAxes",
                            "Scepter", "Axe", "Crescent", "Spear", "Fists",
                            "DualMaces", "Thrown", "Sword", "Book", "Bow",
@@ -1716,6 +1781,13 @@ def test_own_stats_authored_affixes():
     aug = idata.own_stats(
         idata.item("DemonGearUpgradeRare_FervToCrit"))
     assert aug and any(s["v"] < 0 for s in aug)
+    # a ratio affix is carried as the percentage it is: Eye Salad's
+    # MoveSpeedFactor 0.1 is '+10% Move Speed', beside its −4 Vitality
+    eye = idata.own_stats(idata.item("Cook_Demon_0"))
+    assert eye == [{"n": "Vitality", "v": -4},
+                   {"n": "Move Speed", "v": 10, "pct": True}]
+    assert [idata.own_stat_text(s) for s in eye] == \
+        ["−4 Vitality", "+10% Move Speed"]
     # generated gear has no authored stats (rolls from aptitude curves)
     assert idata.own_stats(idata.item("Chest_RDemon_Ass")) is None
     assert idata.own_stats(idata.item("CopperIngot")) is None
@@ -1800,10 +1872,10 @@ def test_item_source_max_level_real_sources():
     assert idata.item_source_max_level("Legs_RDemon_FigAss") is None
     assert idata.item_source_max_level("Trinket_Demon") is None
     # pure drops cap at their highest real mob level too: Cloth_Z1 tops at
-    # the level-25 Knight Slime (= the global max), and Sword_Swarm only
-    # drops from the level-13 Bee boss Lady Bee. Placeholder units (the
-    # level-100 prisoners) never count; crafted gear has no sources at all.
-    assert idata.item_source_max_level("Cloth_Z1") == 25
+    # a level-34 mob, and Sword_Swarm only drops from the level-13 Bee boss
+    # Lady Bee. Placeholder units (the level-100 prisoners) never count;
+    # crafted gear has no sources at all.
+    assert idata.item_source_max_level("Cloth_Z1") == 34
     assert idata.item_source_max_level("Sword_Swarm") == 13
     # WorldLoot zone gear (not crafted, not shop) caps at its authored
     # zone-tier level — the Reinforced Hauberk is a Z1U1 drop at L2
@@ -1874,7 +1946,7 @@ def test_upgrade_path_rarity_override():
     assert idata.upgrade_path(book, level=25, rarity="Uncommon") == [250]
     assert idata.upgrade_path(book, level=25) == [250]  # authored by default
     assert idata.upgrade_path(book, level=25, rarity="Epic") == [
-        300, 310, 320, 330, 340]
+        280, 290, 300, 310, 320]
 
 
 
@@ -1910,7 +1982,7 @@ def test_upgrade_ladder_default_level_vendor_gear():
     Munster Chuck, but the vendor sells it at L25, so its default ladder
     (rarities, base values, material costs) is the L25 one — same as the
     explicit-level ladder. The Void Jerkin (a player-scale chest, not
-    vendor gear) keeps its L25 default too."""
+    vendor gear) scales to the game's cap (35) by default."""
     jud = idata.item("GA_Craft")
     lad = idata.upgrade_ladder(jud)
     at25 = idata.upgrade_ladder(jud, level=25)
@@ -1930,11 +2002,14 @@ def test_upgrade_ladder_default_level_vendor_gear():
         {s["label"]: s["value"] for s in
          idata.stat_rows(idata.gear_stats(
              glory, level=25, rarity="Rare")["stats"])}
-    # the Void Jerkin's default ladder is the L25 values (Armor 230, incl.
-    # the single-class Assassin factor) — the chest scales to the player
+    # the Void Jerkin is player-scale, so its default is the game's cap (35):
+    # Armor 376 (incl. the single-class Assassin factor), matching the
+    # explicit level-35 ladder. Level 25's 230 is the retired cap.
     rift = idata.item("Chest_RDemon_Ass")
     lad = idata.upgrade_ladder(rift)
-    assert {b["label"]: b["value"] for b in lad[0]["base"]}["Armor"] == 230
+    assert lad[0]["base"] == idata.upgrade_ladder(
+        rift, level=35)[0]["base"]
+    assert {b["label"]: b["value"] for b in lad[0]["base"]}["Armor"] == 376
 
 
 def test_vendor_rows_split_per_offer():
@@ -1947,11 +2022,12 @@ def test_vendor_rows_split_per_offer():
     # at different town levels, so they split into per-town rows with levels
     m = idata.merge_drops("Sword_Craft")
     gms = [r for r in m if r["kind"] == "npc" and r.get("cost")]
-    assert len(gms) == 2
+    assert len(gms) == 3
     by_loc = {r["locs"][0]: r for r in gms}
-    assert set(by_loc) == {"Tyrna", "Lower Ramburg"}
+    assert set(by_loc) == {"Tyrna", "Lower Ramburg", "Saligos"}
     assert by_loc["Tyrna"]["hub_level"] == 20
     assert by_loc["Lower Ramburg"]["hub_level"] == 25
+    assert by_loc["Saligos"]["hub_level"] is None
     assert all(r["cost"][0]["amount"] == 2000 for r in gms)
     # every Guild Merchant offer names its currency now (the drops index
     # carries the cost; the old scanned sheet authored none)
@@ -1960,12 +2036,15 @@ def test_vendor_rows_split_per_offer():
     # Lower Ramburg 2000 Gold), so each row keeps its own price + level
     d = idata.merge_drops("Daggers_Start")
     gms = [r for r in d if r["kind"] == "npc" and r.get("cost")]
-    assert len(gms) == 2
+    assert len(gms) == 3
     by_loc = {r["locs"][0]: r for r in gms}
+    assert set(by_loc) == {"Tyrna", "Lower Ramburg", "Saligos"}
     assert by_loc["Tyrna"]["cost"][0]["amount"] == 1000
     assert by_loc["Lower Ramburg"]["cost"][0]["amount"] == 2000
+    assert by_loc["Saligos"]["cost"][0]["amount"] == 1000
     assert by_loc["Tyrna"]["hub_level"] == 20
     assert by_loc["Lower Ramburg"]["hub_level"] == 25
+    assert by_loc["Saligos"]["hub_level"] is None
     # Mira's Demon chest: the three hub names merge (same price, no town
     # level) — unchanged
     m = idata.merge_drops("Chest_RDemon_Ass")
@@ -2010,12 +2089,12 @@ def test_gear_tables_default_to_fixed_level():
         {b["label"]: b["value"] for b in
          idata.upgrade_ladder(glory, level=25)[0]["base"]}
     # Mira's Rift chest scales to the PLAYER: its default ladder is the
-    # max-level values (Armor 230, not the L21 105)
+    # max-level values (Armor 376 at the game's level-35 cap, not the L25 230)
     rift = idata.item("Chest_RDemon_Ass")
     assert idata.item_fixed_level(rift) is None
     assert idata.item_source_max_level("Chest_RDemon_Ass") is None
     assert {b["label"]: b["value"] for b in
-            idata.upgrade_ladder(rift)[0]["base"]}["Armor"] == 230
+            idata.upgrade_ladder(rift)[0]["base"]}["Armor"] == 376
     # a drop-only weapon that drops from a single boss defaults to the
     # boss's level — Sword_Swarm only drops from Lady Bee (Mokshi, L13)
     drop = idata.item("Sword_Swarm")
@@ -2198,9 +2277,6 @@ def test_compiled_heroic_set_pieces_carry_their_hard_mode_boss():
     (`compiler._stamp_heroic_boss_edges` / `rules.heroic_boss_items`), so a
     consumer that never touches the item card still sees who drops the piece.
     """
-    import json
-
-    from farever_companion import paths
     from farever_companion.data.items import sources
 
     tables = sources._heroic_tables()
@@ -2212,25 +2288,21 @@ def test_compiled_heroic_set_pieces_carry_their_hard_mode_boss():
             assert idata.shown_drops(iid), iid
             assert (compiled.get(iid) or {}).get("drops"), iid
 
-    # and it names THAT boss on every piece the SCAN left blank
-    try:
-        scan = json.loads(paths.item_drops_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return                      # loose scan sheet unavailable: skip half
+    # and it names THAT boss on every piece's compiled row (the refreshed
+    # scan records each heroic table's own rows, so nothing is left to the
+    # old "scan left it blank" branch, but the edge must still be there)
     srcs = sources._sources()
-    stamped = 0
+    total = 0
     for tid, ids in tables.items():
         bid = tid[:-3]
         for iid in ids:
-            if (scan.get("items", {}).get(iid) or {}).get("drops"):
-                continue            # the scan recorded its own rows: untouched
             rows = (compiled.get(iid) or {}).get("drops") or []
             assert any(0 <= r["s"] < len(srcs)
                        and (srcs[r["s"]].get("id") or "") == bid
                        for r in rows), (iid, bid, rows)
-            stamped += 1
-    # the gap is real on this data — the assertion above is not vacuous
-    assert stamped, "no heroic piece had a missing row — check is vacuous"
+            total += 1
+    assert total, "no heroic set piece rows to check"
+
 
 
 # --- the "ships with no acquisition path" guard -----------------------------
@@ -2257,6 +2329,36 @@ _NEVER_DROPPED_TYPES = {
     "CompletedPackage", "Misc", "Currency", "Usable", "Consumable",
     "HealthPotion",
 }
+
+
+def test_level_35_reward_items_show_their_recorded_root_tables():
+    """The frozen-spark and Z4 soulstone rows are in the game's items.json
+    direct roots, but the drop scan emitted no rows for them, so their cards
+    showed "0 sources" (and, before this, the bare no-source line). Resolve
+    those roots as real Drops From rows."""
+    from farever_companion.data.items import sources
+    rare = {r["source"]: r for r in idata.resolve_drops("UpgradeRare_2")}
+    assert set(rare) == {"Dungeon Crates", "Upgrade Items"}
+    assert rare["Dungeon Crates"]["table"] == "DungeonCrate"
+    assert rare["Dungeon Crates"]["prob"] == 1.0
+    assert rare["Upgrade Items"]["table"] == "UpgradeItems_Activity"
+    assert rare["Upgrade Items"]["prob"] == 1.0
+    epic = {r["source"]: r for r in idata.resolve_drops("UpgradeEpic_2")}
+    assert set(epic) == {"Heroic dungeons"}
+    assert epic["Heroic dungeons"]["table"] == \
+        "Dungeon_Heroic_PLACEHOLDER"
+    ss = {r["source"]: r for r in idata.resolve_drops("Soulstone_Z4_4")}
+    assert set(ss) == {"Rift Boss Chest"}
+    assert ss["Rift Boss Chest"]["table"] == "Rift_Tier4"
+    assert ss["Rift Boss Chest"]["prob"] == pytest.approx(1 / 3)
+    assert ss["Rift Boss Chest"]["rift"] is True
+    for iid in ("UpgradeRare_2", "UpgradeEpic_2", "Soulstone_Z4_4"):
+        assert idata.has_drops(iid), iid
+        assert idata.shown_drops(iid), iid
+        # the rows come from the compiled game roots, not an id allowlist
+        roots = sources._data()["items"][iid]["direct_roots"]
+        rows = idata.resolve_drops(iid)
+        assert {r["table"]: r["prob"] for r in rows} == pytest.approx(roots)
 
 
 def test_no_item_ships_with_neither_a_source_nor_a_named_reason():
@@ -2310,7 +2412,7 @@ def test_every_infusion_pattern_names_its_crucible_mechanic():
     from farever_companion.data.items import sources
     patterns = [it["id"] for it in idata.items()
                 if it.get("type") == "InfusionPattern"]
-    assert len(patterns) == 15, patterns
+    assert len(patterns) == 18, patterns
     for iid in patterns:
         note = sources.no_source_reason(iid)
         assert note != _GENERIC_NO_SOURCE, iid
@@ -2549,8 +2651,8 @@ def test_effect_sentence_is_the_games_own_tooltip_text():
         assert "X%" not in sentence, (item_id, sentence)
         assert "".join(t for t, _ in tr["parts"]) == tr["text"], item_id
         types.add(pas["id"])
-    # every rankOverride type is covered: 12 of them, one per weapon type
-    assert len(types) == 12, sorted(types)
+    # every rankOverride type is covered: 13 of them, one per weapon type
+    assert len(types) == 13, sorted(types)
 
 
 def test_weapon_upgrade_ladders_survive_the_frozen_build():
@@ -2582,14 +2684,15 @@ def test_weapon_upgrade_ladders_survive_the_frozen_build():
             (bow_row.get("props") or {}).get("rankOverride") or []] \
         == [2, 3, 4, 5]                                    # the effect path
     assert (bow_row.get("vars") or {}).get("damage") == 0.08
-    # and the split itself — 8 affix / 12 rankOverride — is what the mapping
-    # turns on, so it has to survive the compiler too
+    # and the split itself — 8 affix / 13 rankOverride (Katana is the 2026
+    # patch's 21st weapon type) — is what the mapping turns on, so it has to
+    # survive the compiler too
     affix = [t for t in idata.types()
              if (rows.get(f"{t}_Upgrade") or {}).get("affixes")]
     override = [t for t in idata.types()
                 if ((rows.get(f"{t}_Upgrade") or {}).get("props") or {})
                 .get("rankOverride")]
-    assert (len(affix), len(override)) == (8, 12), (sorted(affix),
+    assert (len(affix), len(override)) == (8, 13), (sorted(affix),
                                                     sorted(override))
     # ...and prove the trimmed mirror really is poorer, so those fields cannot
     # be satisfied through some other route: it carries no affixes at all
@@ -2628,9 +2731,9 @@ def test_weapon_upgrade_ladders_survive_the_frozen_build():
 
 
 def test_both_weapon_upgrade_ladders_share_one_rank_map():
-    """The 8 affix types and the 12 props.rankOverride types state the SAME
+    """The 8 affix types and the 13 props.rankOverride types state the SAME
     thing to the engine — value(rank) for ranks 1..5 — so one rank rule
-    serves all 20 weapon types and an effect-path weapon may not be shifted
+    serves all 21 weapon types and an effect-path weapon may not be shifted
     differently from an axe.
 
     Read straight off the SOURCE skill.json (both the compiled shim and the
@@ -2648,7 +2751,7 @@ def test_both_weapon_upgrade_ladders_share_one_rank_map():
         typ = it.get("type") or ""
         if typ and f"{typ}_Upgrade" in rows and typ not in reps:
             reps[typ] = it["id"]
-    assert len(reps) == 20, sorted(reps)
+    assert len(reps) == 21, sorted(reps)
 
     for typ, iid in sorted(reps.items()):
         row = rows[f"{typ}_Upgrade"]
@@ -3316,25 +3419,30 @@ def test_heroic_caches_open_the_box_the_compiled_gain_item_names():
             f"but the data layer maps it to {table!r} — its Contents list and "
             "'opens into' line are showing the wrong box")
     boxes = sources.heroic_cache_contents()
+    # The II tier reuses each I tier's table at a fixed level 35, so the
+    # pool sizes come in pairs; the names and the box's own rarity do not.
     assert {c: len(b) for c, b in boxes.items()} == {
-        "HM_Gear_Cache_25": 24, "HM_Weapon_Cache_25": 4,
-        "HM_Demon_Cache_25": 25, "Rift_Gear_Cache": 25,
-        "Rift_Weapon_Cache": 4, "Rift_Gift_Cache": 12}
-    assert {r["rarity"] for r in boxes["HM_Gear_Cache_25"]} == {"Epic"}
-    assert {r["rarity"] for r in boxes["HM_Weapon_Cache_25"]} == {"Epic"}
-    assert {r["rarity"] for r in boxes["HM_Demon_Cache_25"]} == {"Epic"}
-    assert {r["rarity"] for r in boxes["Rift_Gear_Cache"]} == {"Rare"}
-    assert {r["rarity"] for r in boxes["Rift_Weapon_Cache"]} == {"Rare"}
-    assert {r["rarity"] for r in boxes["Rift_Gift_Cache"]} == {"Epic"}
+        "HM_Gear_Cache_25": 24, "HM_Gear_Cache_35": 24,
+        "HM_Weapon_Cache_25": 4, "HM_Weapon_Cache_35": 4,
+        "HM_Demon_Cache_25": 25, "HM_Demon_Cache_35": 25,
+        "Rift_Gear_Cache": 25, "Rift_Gear_Cache_35": 25,
+        "Rift_Weapon_Cache": 4, "Rift_Weapon_Cache_35": 4,
+        "Rift_Gift_Cache": 24, "Rift_Gift_Cache_35": 24}
+    for cid, box in boxes.items():
+        want = "Rare" if cid.startswith(("Rift_Gear", "Rift_Weapon")) else "Epic"
+        assert {r["rarity"] for r in box} == {want}, cid
 
 
 def test_chaotic_gear_cache_name_is_shared_by_two_different_boxes():
     """`Rift_Gear_Cache` and `HM_Demon_Cache_25` are BOTH named "Chaotic Gear
-    Cache" in game, and they are nothing alike:
+    Cache I" in game (and the level-35 pair both "Chaotic Gear Cache II"),
+    and they are nothing alike:
 
       Rift_Gear_Cache     RARE, player-scale 1-25, 25 Nightling pieces — the
                           one Mira the Demon Huntress sells for rift currency
       HM_Demon_Cache_25   EPIC, fixed 25, 25 Nightling pieces — the Heroic box
+      Rift_Gear_Cache_35  RARE, fixed 35, same table, Mira's II-tier box
+      HM_Demon_Cache_35   EPIC, fixed 35, same table, the Heroic II-tier box
 
     Verified in-game on 2026-09-26: 20 Chaotic Gear Caches bought from Mira
     produced 20 Rare pieces, at the player's level, with names from the Rare
@@ -3344,21 +3452,34 @@ def test_chaotic_gear_cache_name_is_shared_by_two_different_boxes():
     from farever_companion.data.items import sources
     specs = sources.heroic_cache_spec()
     rift, hm = specs["Rift_Gear_Cache"], specs["HM_Demon_Cache_25"]
-    assert rift["name"] == hm["name"] == "Chaotic Gear Cache"
+    assert rift["name"] == hm["name"] == "Chaotic Gear Cache I"
+    # the fixed-35 pair carries the II numeral and reuses the same tables
+    rift35, hm35 = specs["Rift_Gear_Cache_35"], specs["HM_Demon_Cache_35"]
+    assert rift35["name"] == hm35["name"] == "Chaotic Gear Cache II"
     # ...but they are LISTED under different names, because both appear side
     # by side on Mira's vendor line and two identical chips read as one box.
     # The sheet name stays the sheet name — this is a disambiguator for lists,
     # and the item's own page still shows what the game calls it.
-    assert sources.cache_display_name("Rift_Gear_Cache") == "Chaotic Gear Cache"
+    assert sources.cache_display_name("Rift_Gear_Cache") == \
+        "Chaotic Gear Cache I"
     assert sources.cache_display_name("HM_Demon_Cache_25") == \
-        "Heroic Chaotic Gear Cache"
+        "Heroic Chaotic Gear Cache I"
+    assert sources.cache_display_name("Rift_Gear_Cache_35") == \
+        "Chaotic Gear Cache II"
+    assert sources.cache_display_name("HM_Demon_Cache_35") == \
+        "Heroic Chaotic Gear Cache II"
     # and no two boxes share a listed name, so a collision cannot reappear
     listed = [sources.cache_display_name(c) for c in sources.heroic_cache_spec()]
     assert len(set(listed)) == len(listed), listed
     # same name, opposite everything else
     assert rift["rarity"] == "Rare" and hm["rarity"] == "Epic"
     assert rift["player_scale"] is True and hm["player_scale"] is False
+    assert rift35["player_scale"] is False and hm35["player_scale"] is False
+    assert (rift35["level_min"], rift35["level_max"]) == (35, 35)
+    assert (hm35["level_min"], hm35["level_max"]) == (35, 35)
     assert rift["table"] != hm["table"]
+    assert rift35["table"] == rift["table"]
+    assert hm35["table"] == hm["table"]
     # the two pools are disjoint, so no piece is claimed by both
     a = {r["item"] for r in sources.heroic_cache_contents()["Rift_Gear_Cache"]}
     b = {r["item"] for r in sources.heroic_cache_contents()["HM_Demon_Cache_25"]}
@@ -3425,14 +3546,20 @@ def test_boxes_nothing_hands_out_are_labelled_unreleased():
     from farever_companion.data.items import sources
     un = {cid for cid in sources.heroic_cache_contents()
           if sources.cache_is_unreleased(cid)}
-    # ONE box, and it is the Demon one. The two Hero caches were briefly
+    # FOUR boxes: the level-25 Demon box and the three level-35 `HM_` boxes
+    # the 2026-12 refresh added. The two level-25 Hero caches were briefly
     # mislabelled here: the sheet has no row for any of them, so the label
     # read from absence — but they are both sitting in Shiro James's stock at
     # 100 medals, which a recorded observation settles. A box we have watched
     # being sold can never be reported as unreachable, so the recorded seller
-    # is checked BEFORE the piece rows.
-    assert un == {"HM_Demon_Cache_25"}
+    # is checked BEFORE the piece rows. The level-35 Hero Weapon box is not
+    # saved by its template rows: those are craft starters with their own
+    # vendor rows, which describe the BASE weapon, not the box.
+    assert un == {"HM_Demon_Cache_25", "HM_Demon_Cache_35",
+                  "HM_Gear_Cache_35", "HM_Weapon_Cache_35"}
     for cid in ("Rift_Gear_Cache", "Rift_Weapon_Cache", "Rift_Gift_Cache",
+                "Rift_Gear_Cache_35", "Rift_Weapon_Cache_35",
+                "Rift_Gift_Cache_35",
                 "HM_Gear_Cache_25", "HM_Weapon_Cache_25"):
         assert not sources.cache_is_unreleased(cid), cid
     # the Hero Weapon Cache is the case that proves the ordering: its four
@@ -3449,17 +3576,19 @@ def test_cache_contents_with_no_other_source_list_the_box_as_a_drop():
     """The scan never records the container itself, so a piece that only ever
     comes out of a box reported 'no drop sources' while its own page named the
     box. The box IS the acquisition, so it belongs in the Drops From list —
-    as a BOXES row, flagged unreleased when nothing hands the box out."""
+    as a BOXES row, flagged unreleased when nothing hands the box out. The
+    II and I boxes share a table, so a piece gets a row for BOTH — the
+    level-35 II box leads, and the old I box follows it."""
     from farever_companion.data.items import sources
     epic = sources.heroic_cache_contents()["HM_Demon_Cache_25"][0]["item"]
     rows = sources.merge_drops(epic)
-    assert len(rows) == 1
-    r = rows[0]
-    assert r["kind"] == "cache"
-    assert r["source_id"] == "HM_Demon_Cache_25"
-    assert r["table"] == "HM_DemonGear"
-    assert r["unreleased"] is True
-    assert r["locs"] == [] and r["prob"] == 0.0
+    assert [r["source_id"] for r in rows] == [
+        "HM_Demon_Cache_35", "HM_Demon_Cache_25"]
+    for r in rows:
+        assert r["kind"] == "cache"
+        assert r["table"] == "HM_DemonGear"
+        assert r["unreleased"] is True
+        assert r["locs"] == [] and r["prob"] == 0.0
 
     # a piece that ALREADY has a real source keeps it and does not also get
     # the box — the same fact must not be listed twice
@@ -3478,7 +3607,10 @@ def test_released_box_rows_are_not_flagged_unreleased():
             continue
         for row in box:
             for d in sources.merge_drops(row["item"]):
-                if d["kind"] == "cache":
+                # the SAME piece can also carry its II-tier box row, and that
+                # one may legitimately be unreleased; only this box's own row
+                # is under test here
+                if d["kind"] == "cache" and d["source_id"] == cid:
                     assert d["unreleased"] is False, (cid, d)
 
 
@@ -3513,13 +3645,14 @@ def test_heroic_caches_report_the_rarity_they_actually_hand_out():
         assert {r["rarity"] for r in box} == {spec["rarity"]}, (
             cache_id, sorted({r["rarity"] for r in box}))
 
-    # the weapon box is the templated one, and says so rather than hiding it
-    wbox = sources.heroic_cache_contents()["HM_Weapon_Cache_25"]
-    assert specs["HM_Weapon_Cache_25"]["template"] is True
-    assert all(r["template"] for r in wbox)
+    # the weapon boxes are the templated ones, and say so rather than hiding it
+    for wid in ("HM_Weapon_Cache_25", "HM_Weapon_Cache_35"):
+        wbox = sources.heroic_cache_contents()[wid]
+        assert specs[wid]["template"] is True
+        assert all(r["template"] for r in wbox), wid
     # every other box names the real pieces
     for cid in specs:
-        if cid != "HM_Weapon_Cache_25":
+        if cid not in ("HM_Weapon_Cache_25", "HM_Weapon_Cache_35"):
             assert not any(r["template"]
                            for r in sources.heroic_cache_contents()[cid]), cid
 
@@ -3536,16 +3669,19 @@ def test_hero_weapon_cache_rolls_above_its_floor():
     point — a fixed box must not start claiming an upgrade it cannot back.
     """
     from farever_companion.data.items import catalog, sources
-    spec = sources.heroic_cache_spec()["HM_Weapon_Cache_25"]
-    assert spec["rarity"] == "Epic"          # the box's own tier, in a list
-    assert spec["rarity_min"] == "Epic"      # what an open can bottom out at
-    assert spec["rarity_max"] == catalog.RARITY_ORDER[-1] == "Legendary"
-    box = sources.heroic_cache_contents()["HM_Weapon_Cache_25"]
-    assert box, "the weapon box's contents are read from the sheet"
-    assert all(r["rarity_min"] == "Epic" and r["rarity_max"] == "Legendary"
-               for r in box), box
+    top = catalog.RARITY_ORDER[-1]
+    assert top == "Legendary"
+    for wid in ("HM_Weapon_Cache_25", "HM_Weapon_Cache_35"):
+        spec = sources.heroic_cache_spec()[wid]
+        assert spec["rarity"] == "Epic"          # the box's own tier, in a list
+        assert spec["rarity_min"] == "Epic"      # what an open can bottom out at
+        assert spec["rarity_max"] == top
+        box = sources.heroic_cache_contents()[wid]
+        assert box, "the weapon box's contents are read from the sheet"
+        assert all(r["rarity_min"] == "Epic" and r["rarity_max"] == top
+                   for r in box), (wid, box)
     for cid, s in sources.heroic_cache_spec().items():
-        if cid == "HM_Weapon_Cache_25":
+        if cid in ("HM_Weapon_Cache_25", "HM_Weapon_Cache_35"):
             continue
         assert s["rarity_min"] == s["rarity_max"] == s["rarity"], (cid, s)
         assert {r["rarity_max"] for r in
@@ -3765,14 +3901,15 @@ def test_roll_rarity_span_is_compiled_not_hand_recorded():
     items = sources._data().get("items", {})
     clamped = {iid for iid, row in items.items()
                if isinstance(row, dict) and row.get("roll_rarity_min")}
-    assert clamped == {"HM_Weapon_Cache_25"}, clamped
+    assert clamped == {"HM_Weapon_Cache_25", "HM_Weapon_Cache_35"}, clamped
 
     top = catalog.RARITY_ORDER[-1]
     specs = sources.heroic_cache_spec()
-    assert specs["HM_Weapon_Cache_25"]["rarity_min"] == "Epic"
-    assert specs["HM_Weapon_Cache_25"]["rarity_max"] == top
+    for wid in ("HM_Weapon_Cache_25", "HM_Weapon_Cache_35"):
+        assert specs[wid]["rarity_min"] == "Epic"
+        assert specs[wid]["rarity_max"] == top
     for cid, spec in specs.items():
-        if cid != "HM_Weapon_Cache_25":
+        if cid not in ("HM_Weapon_Cache_25", "HM_Weapon_Cache_35"):
             assert spec["rarity_min"] == spec["rarity_max"] == spec["rarity"], cid
 
     assert sources.container_roll_span({"rarity": "Rare"}) == ("Rare", "Rare")
@@ -3807,7 +3944,7 @@ def test_the_roll_span_collapses_to_the_tier_for_every_non_clamped_container():
     from farever_companion.data.items import catalog, sources
 
     containers = sources.compiled_container_facts()
-    assert len(containers) >= 7, sorted(containers)
+    assert len(containers) >= 13, sorted(containers)
     specs = sources.heroic_cache_spec()
     items = sources._data().get("items", {})
     top = catalog.RARITY_ORDER[-1]
@@ -3834,11 +3971,13 @@ def test_the_roll_span_collapses_to_the_tier_for_every_non_clamped_container():
             got = (specs[cid]["rarity_min"], specs[cid]["rarity_max"])
             assert got == (floor, ceiling), (cid, got, (floor, ceiling))
 
-    assert widened == {"HM_Weapon_Cache_25"}, sorted(widened)
+    assert widened == {"HM_Weapon_Cache_25", "HM_Weapon_Cache_35"}, \
+        sorted(widened)
 
     # the non-Heroic boxes the request named are all point spans == their tier
-    for cid in ("Rift_Gear_Cache", "Rift_Weapon_Cache", "Rift_Gift_Cache",
-                "Z1_WeaponBundle"):
+    for cid in ("Rift_Gear_Cache", "Rift_Gear_Cache_35",
+                "Rift_Weapon_Cache", "Rift_Weapon_Cache_35",
+                "Rift_Gift_Cache", "Rift_Gift_Cache_35", "Z1_WeaponBundle"):
         assert cid in containers, cid
         assert not ((containers[cid]["gain"].get("rarity") or {}).get("min")), cid
         assert cid not in widened, cid
@@ -3856,12 +3995,20 @@ def test_cache_contents_name_the_box_they_come_from():
     # the box's own source is unrecorded, and the note must SAY that rather
     # than assert a Heroic boss drop the scan never captured
     assert "unreleased" in note, note
+    # The II tier shares its I tier's loot table, so a piece is honestly in
+    # BOTH boxes. The card names the box the reverse map resolves (the first
+    # by spec order), which may be either sibling; what must hold is that the
+    # box it names really does hold that piece — never a different pool.
+    specs = sources.heroic_cache_spec()
     for cache_id, box in sources.heroic_cache_contents().items():
-        label = idata.item(cache_id)["name"]
+        table = specs[cache_id]["table"]
+        labels = {idata.item(c)["name"] for c, s in specs.items()
+                  if s["table"] == table}
         assert box, cache_id
         for row in box:
             got = sources.no_source_reason(row["item"])
-            assert label in got, (cache_id, row["item"], got)
+            assert any(label in got for label in labels), \
+                (cache_id, row["item"], labels, got)
 
 
 def test_merchants_view_lists_the_cache_vendors():
@@ -3888,3 +4035,65 @@ def test_merchants_view_lists_the_cache_vendors():
     mira_items = [r["item"] for r in secs["Mira, Demon Huntress"]["rows"]]
     for cid in ("Rift_Gear_Cache", "Rift_Weapon_Cache", "Rift_Gift_Cache"):
         assert mira_items.count(cid) == 1, (cid, mira_items.count(cid))
+
+
+def test_template_weapon_cache_releases_from_a_recorded_box_source(monkeypatch):
+    """A templated weapon cache must not be hard-wired UNRELEASED.
+
+    Its loot rows are base weapons whose own drop rows describe the weapon
+    (the craft starters' Guild Merchant shop), so those rows cannot stand in
+    for the box. But a future scan that records the BOX itself — a shop row
+    on the container, or a sale attributed to the box's loot table — must
+    clear the label, exactly as it does for every other box. Before this,
+    `_unreleased_cache_ids` always added template boxes and no scan could
+    ever release one.
+    """
+    from farever_companion.data.items import sources
+
+    def fake_resolve(item_id: str):
+        if item_id == "HM_Weapon_Cache_35":
+            return [{"kind": "npc", "source": "Test Vendor",
+                     "source_id": "TestVendor", "table": "Shop",
+                     "cost": [{"kind": "BadgeOfGlory", "amount": 100}],
+                     "locs": [], "n_locs": 0}]
+        return []
+
+    monkeypatch.setattr(sources, "resolve_drops", fake_resolve)
+    sources._unreleased_cache_ids.cache_clear()
+    sources.cache_vendor.cache_clear()
+    try:
+        assert not sources.cache_is_unreleased("HM_Weapon_Cache_35")
+        assert sources.cache_vendor("HM_Weapon_Cache_35")["source"] \
+            == "Test Vendor"
+        # the hand-recorded seller still keeps the level-25 box released
+        assert not sources.cache_is_unreleased("HM_Weapon_Cache_25")
+        assert "Test Vendor" in sources.cache_via("HM_Weapon_Cache_35")
+    finally:
+        sources._unreleased_cache_ids.cache_clear()
+        sources.cache_vendor.cache_clear()
+
+
+def test_shared_table_piece_card_names_both_box_tiers():
+    """A piece in HM_Items belongs to both the level-25 and the level-35
+    Hero Gear Cache. Naming only the first dropped the II-tier box from every
+    piece card, which is exactly where a player looks to learn where the
+    level-35 set comes from. The note names both boxes and states each one's
+    disposition, so the released I box and unreleased II box are both visible.
+    """
+    from farever_companion.data.items import sources
+    note = sources.no_source_reason("Head_EBee_AssWiz")
+    assert "Hero Gear Cache I" in note
+    assert "Hero Gear Cache II" in note
+    assert note.index("Hero Gear Cache II and") < note.index("Hero Gear Cache I ")
+    assert "Hero Gear Cache II is unreleased" in note
+    assert "Hero Gear Cache I from Shiro James" in note
+
+    # Mira's pair is released by the same seller, so it reads once
+    rift = sources.no_source_reason("Back_RDemon_Ass")
+    assert "Chaotic Gear Cache II and Chaotic Gear Cache I from Mira" in rift
+
+    # both unreleased boxes are named too
+    demon = sources.no_source_reason("Head_EDemon_FigWiz")
+    assert "Heroic Chaotic Gear Cache II and Heroic Chaotic Gear Cache I" \
+        in demon
+    assert "are unreleased" in demon

@@ -1,9 +1,10 @@
 """The Enchants page's tables: the scrolls, elixir / food, gem, conversions and
 augments rows, and the Upgrades card's cost table.
 
-This is the Enchants family's ONE shard, beside `enchants.py` (the page and
-the Infusions tab). The line budget measures one file, so the family's tables
-live here - one shard of real size, not a module per table.
+The Enchants family's table shard, beside `enchants.py` (the page and the
+Infusions tab). The line budget measures one file, so the Trades card's gift
+list lives in `enchants_conv_gifts.py` - one shard of real size, not a module
+per table.
 
 `_upgrade_matrix_data` is the single source of the Upgrades table: the
 summary tiles and the per-step matrix both render from it and the tests
@@ -21,7 +22,8 @@ from ....data import icons
 from ....data import items as idata
 from ....data.items import stats as istats
 from . import support
-from .support import GLYPH_DOWN, GLYPH_RIGHT
+from .enchants_conv_gifts import conv_gift_list
+from .support import GLYPH_DOWN, GLYPH_RIGHT, MONO_CSS as _MONO
 
 
 # the augments card's job badges — color names the job, rank orders the
@@ -136,6 +138,32 @@ def _golden_duration(sh: C.SectionHeader, title: str) -> None:
         f'<span style="color:{theme.GOLD};">{dur}</span>')
 
 
+def _dim_header(grid: QtWidgets.QGridLayout, names: tuple[str, ...]) -> None:
+    """Row 0 of a crafted table (scrolls, elixirs, food): one dim label
+    per column, flagged `headerRow` so it is not counted as data.
+
+    These cards mix quantities a bare cell cannot tell apart — a scroll's
+    value beside its ENCHANTER · LV tag, the Food title's COOK time
+    beside a dish's EFFECT — so the columns are named once here. The
+    labels carry no width cap: the last column takes the leftover width
+    and a capped label there only shortened a transparent background."""
+    for c, name in enumerate(names):
+        h = QtWidgets.QLabel(name)
+        h.setObjectName("Mono")
+        h.setStyleSheet(f"color:{theme.DIM};{_MONO}font-size:10px;"
+                        "font-weight:700;letter-spacing:1px;"
+                        "background:transparent;")
+        grid.addWidget(h, 0, c)
+    grid.setProperty("headerRow", True)
+
+
+def _short_stat(stat: str) -> str:
+    """A stat's short label — ARMOR PENETRATION → ARMOR PEN. The gem
+    headers and the conversion matrix's columns AND rows all read it,
+    so one stat wears one name wherever it appears."""
+    return stat.upper().replace("PENETRATION", "PEN")
+
+
 class EnchantsRowsMixin:
     def _ench_card(self, title: str, header: bool = True):
         """One enchant-group card: a SectionHeader over a tight row list
@@ -159,20 +187,28 @@ class EnchantsRowsMixin:
         m.setWordWrap(True)
         lay.addWidget(m)
 
-    def _build_scroll_table(self, rows: list) -> QtWidgets.QGridLayout:
+    def _build_scroll_table(self, rows: list[dict]) -> QtWidgets.QGridLayout:
         """The scrolls card as ONE table: clickable names with item icons,
         the ENCHANTER · LV tag, and every value left-anchored beside the
-        name, on the faint alternating tint."""
-        mono = f'font-family:"{theme.MONO_FONT}","Consolas";'
+        name, on the faint alternating tint. A row is one scroll item — a
+        plain one reads its own +value, a corrupted one the +/→/− trade.
+        A dim header row (NAME / LV / STATS) names the three columns, the
+        same header the elixir and food tables carry, so the LV tag and
+        the value are labelled rather than left to be recognised."""
         grid = QtWidgets.QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(4)
         grid.setContentsMargins(0, 0, 0, 0)
-        for r, (s, v) in enumerate(rows):
+        _dim_header(grid, ("NAME", "LV", "STATS"))
+        for r, row in enumerate(rows, start=1):
             bg = theme.with_alpha(theme.TEXT, 10) if r % 2 else "transparent"
-            corrupt = isinstance(v, dict)
-            iid = v["item"] if corrupt else self._ench_scroll_items[s]
-            name = f"Scroll of Corrupted {s}" if corrupt else f"Scroll of {s}"
+            corrupt = "penalty" in row
+            s, iid = row["stat"], row["item"]
+            # the sheet's own name carries the tier ('Scroll Of Dexterity
+            # II'); its capitalised 'Of' is the one piece of casing the rest
+            # of the page does not use, so it is levelled down here
+            name = ((idata.item(iid) or {}).get("name")
+                    or f"Scroll of {s}").replace(" Of ", " of ")
             grid.addWidget(self._name_with_icon(iid, name, bg), r, 0)
             # the job · level tag — the recipes' real craft levels (LV 1/6)
             rec = idata.recipe(iid) or {}
@@ -185,25 +221,26 @@ class EnchantsRowsMixin:
             grid.addWidget(tag, r, 1)
             if corrupt:
                 s_s = support.CHIP_SHORT.get(s, s)
-                p_s = support.CHIP_SHORT.get(v["penalty"], v["penalty"])
+                p_s = support.CHIP_SHORT.get(row["penalty"], row["penalty"])
                 cell = QtWidgets.QWidget()
                 cell.setStyleSheet(f"background:{bg};")
                 val = QtWidgets.QHBoxLayout(cell)
                 val.setContentsMargins(0, 0, 0, 0)
                 val.setSpacing(4)
-                for t, col in ((f"+{v['value']} {s_s}", theme.ACCENT),
+                for t, col in ((f"+{row['value']} {s_s}", theme.ACCENT),
                                ("→", theme.DIM),
-                               (f"−{v['value']} {p_s}", theme.DANGER)):
+                               (f"−{row['penalty_value']} {p_s}",
+                                theme.DANGER)):
                     lb = QtWidgets.QLabel(t)
                     lb.setStyleSheet(
-                        f"color:{col};{mono}font-size:13px;"
+                        f"color:{col};{_MONO}font-size:13px;"
                         "font-weight:700;background:transparent;")
                     val.addWidget(lb, 0, QtCore.Qt.AlignVCenter)
                 grid.addWidget(cell, r, 2)
             else:
-                val_l = QtWidgets.QLabel(f"+{v}")
+                val_l = QtWidgets.QLabel(f"+{row['value']}")
                 val_l.setStyleSheet(
-                    f"color:{theme.ACCENT};{mono}font-size:13px;"
+                    f"color:{theme.ACCENT};{_MONO}font-size:13px;"
                     "font-weight:700;background:transparent;")
                 grid.addWidget(val_l, r, 2)
         # the value column hugs the names — a trailing empty column absorbs
@@ -212,28 +249,37 @@ class EnchantsRowsMixin:
         grid.setColumnStretch(3, 1)
         return grid
 
-    def _build_consumable_table(self, items: list[dict], dur: str
+    def _build_consumable_table(self, items: list[dict]
                                 ) -> QtWidgets.QGridLayout:
-        """The Elixirs / Food cards as ONE scrolls-style table each:
-        clickable names, the LV tag, and the granted stat as the value
-        column. The job + group craft duration ride the card title (`dur`);
-        a row whose real effect duration differs carries its own gold
-        pill beside the name. The stat column takes the leftover width so
-        long multi-stat grants fit on one line; statless rows leave the
-        value cell empty."""
-        mono = f'font-family:"{theme.MONO_FONT}","Consolas";'
+        """The Alchemist (elixirs + potions) and Food cards as ONE
+        scrolls-style table each: the clickable name, the row's own effect
+        time, the LV tag and the granted stat as the value column.
+
+        The EFFECT column sits right after the name because no card here
+        shares one length — an elixir runs the 1H its craft takes, a
+        potion 10s to 10M, a dish the buff it grants (read per row, never
+        assumed) — so every row states its own and neither the title nor a
+        pill beside the name has to. A dim header row (NAME / EFFECT / LV /
+        STATS) names the two quantities the Food card mixes: the title's
+        15M is the COOK time, each row's EFFECT is the buff the dish grants.
+        The stat column takes the leftover width so long multi-stat grants
+        fit on one line. A row that grants no stat states what it does
+        instead — the item sheet's own effect prose (the status potions),
+        muted, or a dim dash when the sheet states nothing at all — so no
+        row reads blank."""
         grid = QtWidgets.QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(4)
         grid.setContentsMargins(0, 0, 0, 0)
-        for r, it in enumerate(items):
-            bg = theme.with_alpha(theme.TEXT, 10) if r % 2 else "transparent"
+        _dim_header(grid, ("NAME", "EFFECT", "LV", "STATS"))
+        for r, it in enumerate(items, start=1):
+            bg = (theme.with_alpha(theme.TEXT, 10)
+                  if (r - 1) % 2 else "transparent")
             iid = it["id"]
             name = it.get("name") or iid
             rec = idata.recipe(iid) or {}
             grant = self._ench_grant(it)
             own = idata.item_effect_duration(iid)
-            diff = bool(own) and _fmt_duration(own) != dur
             btn = QtWidgets.QPushButton(name)
             btn.setFlat(True)
             btn.setCursor(QtCore.Qt.PointingHandCursor)
@@ -241,22 +287,19 @@ class EnchantsRowsMixin:
                 f"QPushButton{{color:{theme.TEXT};background:{bg};border:0;"
                 "padding:0;font-size:14px;text-align:left;}"
                 f"QPushButton:hover{{color:{theme.ACCENT};}}")
-            dt = None
-            if diff:
-                # the differing duration rides right beside the item name
-                # as a gold pill — it stands out next to the dim level
-                # tags without shifting the stat column (the Feast is
-                # the one 1H dish)
-                dt = QtWidgets.QLabel(_fmt_duration(own))
-                dt.setObjectName("Mono")
-                dt.setStyleSheet(
-                    f"color:{theme.GOLD};"
-                    f"background:{theme.with_alpha(theme.GOLD, 25)};"
-                    f"border:1px solid {theme.with_alpha(theme.GOLD, 80)};"
-                    "border-radius:3px;padding:1px 6px;font-size:11px;"
-                    "font-weight:700;")
-            grid.addWidget(
-                self._name_with_icon(iid, name, bg, extra=dt), r, 0)
+            grid.addWidget(self._name_with_icon(iid, name, bg), r, 0)
+            # the EFFECT column: the row's own effect length from the item
+            # data ('20s' ... '1H'), gold because the timer is the point; a
+            # dim dash where the sheet records none (the Invisibility
+            # Potion's 15s lives in its prose, not in a duration field)
+            t = QtWidgets.QLabel(_fmt_duration(own) if own else "\u2014")
+            t.setObjectName("Mono")
+            t.setStyleSheet(
+                f"color:{theme.GOLD if own else theme.DIM};"
+                f"{_MONO}font-size:12px;font-weight:700;background:{bg};")
+            # cap at the label's own width so the column hugs its content
+            t.setMaximumWidth(t.sizeHint().width())
+            grid.addWidget(t, r, 1)
             # the level tag — the job rides the card title, so the rows
             # just show 'LV 5' (no repeated ALCHEMIST / COOK spam)
             tag = QtWidgets.QLabel(f"LV {rec.get('level', '')}")
@@ -268,30 +311,64 @@ class EnchantsRowsMixin:
             # spills the rest into this column (a 'LV 6' cell reads ~100px
             # wide); capping keeps the LV column hugging its content
             tag.setMaximumWidth(tag.sizeHint().width())
-            grid.addWidget(tag, r, 1)
+            grid.addWidget(tag, r, 2)
             if grant:
-                # the granted stats read as the value column, in accent.
-                # The STATS column takes the leftover width (like the
-                # augments table), so a long multi-stat grant (the
-                # Feast's five stats, the Cauldron's four) reads wide on
-                # one line instead of wrapping tall; word-wrap stays on
-                # so a narrow window degrades gracefully. No max width
-                # cap: a cap would bind once the column passes it and
-                # the grid would spill the rest into the name / LV
-                # columns (a 'LV 6' cell read ~100px wide, the 1H pill
-                # 200px+); uncapped, the STATS column absorbs it all
-                val = QtWidgets.QLabel(grant)
+                # the granted stats read as the value column, on one
+                # rich-text line so a drain keeps its danger colour. The
+                # STATS column takes the leftover width (like the augments
+                # table), so a long multi-stat grant (the Feast's five
+                # stats, the Cauldron's four) reads on one line instead of
+                # wrapping tall; word-wrap stays on so a narrow window
+                # degrades gracefully. No max width cap: a cap would bind
+                # and the grid would spill the rest into the name / LV
+                # columns; uncapped, the STATS column absorbs it all.
+                # Segments sit one space apart (the augments table's
+                # labels), so a drain never reads as '+ −4'
+                val = QtWidgets.QLabel(" ".join(
+                    f'<span style="color:{col};">{txt}</span>'
+                    for txt, col in grant))
+                val.setTextFormat(QtCore.Qt.RichText)
                 val.setObjectName("Mono")
                 val.setWordWrap(True)
                 val.setStyleSheet(
-                    f"color:{theme.ACCENT};{mono}font-size:13px;"
-                    "font-weight:700;background:transparent;")
-                grid.addWidget(val, r, 2)
+                    f"{_MONO}font-size:13px;font-weight:700;"
+                    "background:transparent;")
+                grid.addWidget(val, r, 3)
+            else:
+                # a status potion grants no stat, so the value column takes
+                # the sheet's own effect text ('You gain a [Shield]
+                # absorbing 250 damage for 20s.') instead of staying blank.
+                # Muted and regular-weight: it is prose, not a rolled value.
+                text = idata.item_desc(iid)
+                if text:
+                    if own and "::status_dur::" in text:
+                        # the sheet's slot for the effect's own length — the
+                        # same number this row's EFFECT cell states
+                        text = text.replace("::status_dur::",
+                                            _fmt_duration(own))
+                    desc_l = QtWidgets.QLabel(text)
+                    desc_l.setObjectName("Mono")
+                    desc_l.setWordWrap(True)
+                    desc_l.setStyleSheet(
+                        f"color:{theme.MUTED};{_MONO}font-size:12px;"
+                        "background:transparent;")
+                    grid.addWidget(desc_l, r, 3)
+                else:
+                    # nothing the sheet states (the Elixir of Abundance
+                    # carries no stat and no prose, only its status ref) —
+                    # an explicit dim dash, never an empty cell
+                    dash = QtWidgets.QLabel("\u2014")
+                    dash.setObjectName("Mono")
+                    dash.setStyleSheet(
+                        f"color:{theme.DIM};{_MONO}font-size:12px;"
+                        "background:transparent;")
+                    grid.addWidget(dash, r, 3)
         # the STATS column takes the leftover width — long multi-stat
         # grants fit on one line instead of wrapping tall
         grid.setColumnMinimumWidth(0, 240)
-        grid.setColumnMinimumWidth(2, 380)
-        grid.setColumnStretch(2, 1)
+        grid.setColumnMinimumWidth(1, 44)
+        grid.setColumnMinimumWidth(3, 380)
+        grid.setColumnStretch(3, 1)
         return grid
 
     def _build_gem_table(self, by_zone: dict[str, list[dict]]
@@ -302,51 +379,50 @@ class EnchantsRowsMixin:
         tint, and a socket-slot badge (RING · NECK) per row. Groups read
         highest-tier first; a mixed-tier zone shows a per-row 'Lv N' tag."""
         cols = self._ench_gem_cols
-        mono = f'font-family:"{theme.MONO_FONT}","Consolas",monospace;'
         grid = QtWidgets.QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(4)
         grid.setContentsMargins(0, 0, 0, 0)
 
         def head(text: str, color: str = theme.MUTED) -> QtWidgets.QLabel:
+            """A stat column header: one line, its own width.
+
+            No wrap and no width cap — the short PEN form puts the widest
+            header in CRITICAL's width band, so there is nothing to fold
+            and no cap for a font or tracking change to clip against."""
             h = QtWidgets.QLabel(text)
             h.setObjectName("Mono")
             h.setStyleSheet(
-                f"color:{color};{mono}font-size:12px;font-weight:700;"
+                f"color:{color};{_MONO}font-size:12px;font-weight:700;"
                 "letter-spacing:1px;background:transparent;padding:2px 4px;")
-            # long two-word stat names (ARMOR PENETRATION, MAGIC
-            # PENETRATION) wrap onto two lines so the stat columns can
-            # stay narrow — the header caps at its longest word, so the
-            # text breaks at the space instead of forcing the column wide
-            if " " in text:
-                h.setWordWrap(True)
-                fm = h.fontMetrics()
-                longest = max(fm.horizontalAdvance(w) for w in text.split())
-                h.setMaximumWidth(longest + 10)   # 2×4px padding + slack
             return h
 
         grid.addWidget(head("GEM"), 0, 0, QtCore.Qt.AlignLeft)
-        # full-name stat headers in their identity colors, centered over
-        # their value columns so the signed chips line up beneath
+        # stat headers in their identity colors, centered over their
+        # value columns so the signed chips line up beneath
         for c, stat in enumerate(cols, start=1):
-            h = head(stat.upper(),
+            h = head(_short_stat(stat),
                      _STAT_COLORS.get(stat, theme.MUTED))
             h.setAlignment(QtCore.Qt.AlignHCenter)
             grid.addWidget(h, 0, c)
 
         r = 1
         band = 0
+        # a zone is one cut stone, so all its gems share a tier: order the
+        # groups by that tier (the group's max level), highest first
         for zone, group in sorted(
                 by_zone.items(),
-                key=lambda kv: (-kv[1][0]["level"], kv[0])):
+                key=lambda kv: (-max(g["level"] for g in kv[1]), kv[0])):
             # mixed-tier zones name the level per row, not in the header
             lvls = {g["level"] for g in group}
             tier = (f" · JEWELLER LV {next(iter(lvls))}"
                     if len(lvls) == 1 else "")
-            zh = QtWidgets.QLabel(f"{zone.upper()}{tier}")
+            label = zone.upper()
+            zh = QtWidgets.QLabel(f"{label}{tier}" if label
+                                  else tier.removeprefix(" · "))
             zh.setObjectName("Mono")
             zh.setStyleSheet(
-                f"color:{theme.MUTED};{mono}font-size:12px;font-weight:700;"
+                f"color:{theme.MUTED};{_MONO}font-size:12px;font-weight:700;"
                 "background:transparent;padding-top:8px;")
             grid.addWidget(zh, r, 0, 1, len(cols) + 1)
             r += 1
@@ -401,7 +477,7 @@ class EnchantsRowsMixin:
                         cell = QtWidgets.QLabel("·")
                         cell.setObjectName("Mono")
                         cell.setStyleSheet(
-                            f"color:{theme.DIM};{mono}font-size:13px;"
+                            f"color:{theme.DIM};{_MONO}font-size:13px;"
                             f"background:{bg};padding:2px 4px;")
                         cell.setAlignment(QtCore.Qt.AlignCenter)
                         grid.addWidget(cell, r, c)
@@ -420,14 +496,17 @@ class EnchantsRowsMixin:
                         *[s["n"] for s in (idata.own_stats(it) or [])]])
         return q in hay.lower()
 
-    def _ench_grant(self, it: dict) -> str | None:
-        """The crafting consumable's granted stat as a readable '+6
-        Strength' line — the positive side only; statless / penalty-only
-        rows show no grant."""
-        pos = [s for s in (idata.own_stats(it) or []) if s["v"] > 0]
-        if not pos:
+    def _ench_grant(self, it: dict) -> list[tuple[str, str]] | None:
+        """This item's own stats as (text, colour) segments — a buff in
+        accent, a drain in danger. A drain is kept: six dishes trade one stat
+        for another, and Eye Salad's −4 Vitality sits beside its +10% Move
+        Speed (dropping drains left its row's STATS cell empty)."""
+        stats = idata.own_stats(it) or []
+        if not stats:
             return None
-        return " + ".join(f"+{s['v']} {s['n']}" for s in pos)
+        return [(idata.own_stat_text(s),
+                 theme.ACCENT if s["v"] > 0 else theme.DANGER)
+                for s in stats]
 
     def _ench_food_key(self, it: dict) -> tuple:
         """Sort key for a crafted consumable: highest craftable level
@@ -499,7 +578,6 @@ class EnchantsRowsMixin:
         materials), the job · slot badge, the craft level, and the
         granted stats in their colors on the faint alternating tint. No
         column headers; the STATS column takes the leftover width."""
-        mono = f'font-family:"{theme.MONO_FONT}","Consolas";'
         grid = QtWidgets.QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(4)
@@ -545,12 +623,13 @@ class EnchantsRowsMixin:
             nv.addLayout(line)
             # the granted stats — the weapon formulas carry none, so their
             # effect note reads in the STATS column; the corrupted scrolls
-            # show the '+4 Strength' grant AND the '−4 Vitality' drain
+            # show the '+7 Strength' grant AND the '−4 Vitality' drain
             grant = self._ench_grant(it)
             if grant is None and it["id"] in self._ench_corrupt_by_item:
                 c = self._ench_corrupt_by_item[it["id"]]
                 grant = [(f"+{c['value']} {c['stat']}", theme.ACCENT),
-                         (f"−{c['value']} {c['penalty']}", theme.DANGER)]
+                         (f"−{c['penalty_value']} {c['penalty']}",
+                          theme.DANGER)]
             # the weapon Magic Formulas carry no flat stats — their
             # resolved effect reads in the STATS column (wrapped, capped
             # so the table stays tight), not under the name, so a weapon
@@ -606,9 +685,7 @@ class EnchantsRowsMixin:
                 sl = QtWidgets.QHBoxLayout(stats_w)
                 sl.setContentsMargins(0, 0, 0, 0)
                 sl.setSpacing(4)
-                segs = (grant if isinstance(grant, (list, tuple))
-                        else [(grant, theme.ACCENT)])
-                for txt, col in segs:
+                for txt, col in grant:
                     gl = QtWidgets.QLabel(txt)
                     gl.setObjectName("Mono")
                     gl.setStyleSheet(
@@ -645,140 +722,60 @@ class EnchantsRowsMixin:
         return d
 
     def _build_conv_table(self, convs: list[dict]) -> QtWidgets.QGridLayout:
-        """The conversion card as a deduplicated matrix: rows are the stat
-        given up, the columns the stat gained, and each stat pair is ONE
-        marker cell ('↘' = the conversion exists, '↑' = no self-trade).
-        Every trade is identical, so the numbers live once in the corner
-        line ('GIVE UP ↓ / GAIN → +40 −40'), chosen by the EPIC / RARE
-        swap chips. The columns hug their content."""
-        mono = f'font-family:"{theme.MONO_FONT}","Consolas";'
+        """The twelve trades as ONE matrix for all four gifts: rows are the
+        stat given up, columns the stat gained, and each pair is a single
+        marker ('↘' = the conversion exists, '↑' = no self-trade).
+
+        The left column is the gift list — both families, each with its
+        Lesser and Major gift and the trade that gift buys — because the
+        pairs are the same in every gift. An empty trailing column takes
+        the card's spare width, so the table stays a closed block on the
+        left instead of four columns spread across the page."""
         grid = QtWidgets.QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(4)
         grid.setContentsMargins(0, 0, 0, 0)
-        rar = self._ench_conv_rar
-        # the top line is closed — the WEAPON badge and the EPIC / RARE
-        # swap chips sit together on the left; the chips choose which
-        # rarity's numbers the corner line below carries
-        top = QtWidgets.QWidget()
-        tl = QtWidgets.QHBoxLayout(top)
-        tl.setContentsMargins(0, 0, 0, 0)
-        tl.setSpacing(8)
-        tl.addWidget(_slot_badge("WEAPON", theme.ACCENT))
-        chips = QtWidgets.QWidget()
-        cl = QtWidgets.QHBoxLayout(chips)
-        cl.setContentsMargins(0, 0, 0, 0)
-        cl.setSpacing(6)
-        for key in ("epic", "rare"):
-            colr = theme.rarity_color(key.title())
-            chip = QtWidgets.QPushButton(key.upper())
-            chip.setCursor(QtCore.Qt.PointingHandCursor)
-            if rar == key:
-                chip.setStyleSheet(
-                    f"QPushButton{{color:{colr};"
-                    f"background:{theme.with_alpha(colr, 45)};"
-                    f"border:1px solid {theme.with_alpha(colr, 90)};"
-                    f"border-radius:3px;padding:2px 8px;font-size:11px;"
-                    f"font-weight:700;letter-spacing:1px;{mono}}}"
-                    f"QPushButton:hover{{color:{theme.ACCENT};}}")
-            else:
-                chip.setStyleSheet(
-                    f"QPushButton{{color:{theme.DIM};background:transparent;"
-                    f"border:1px solid {theme.BORDER};border-radius:3px;"
-                    f"padding:2px 8px;font-size:11px;font-weight:700;"
-                    f"letter-spacing:1px;{mono}}}"
-                    f"QPushButton:hover{{color:{theme.ACCENT};}}")
-            chip.clicked.connect(
-                lambda _=False, k=key: self._ench_conv_set_rar(k))
-            cl.addWidget(chip)
-        tl.addWidget(chips)
-        tl.addStretch(1)
-        grid.addWidget(top, 0, 0, 1, 5)
-        # the corner names the axes and carries the active rarity's trade
-        # — the markers say WHICH pairs convert, this line says the amounts
-        corner = QtWidgets.QWidget()
-        cl = QtWidgets.QHBoxLayout(corner)
-        cl.setContentsMargins(0, 0, 0, 0)
-        cl.setSpacing(6)
-        lab = QtWidgets.QLabel("GIVE UP ↓ / GAIN →")
-        lab.setObjectName("Mono")
-        lab.setStyleSheet(
-            f"color:{theme.DIM};{mono}font-size:11px;letter-spacing:1px;"
-            "background:transparent;")
-        cl.addWidget(lab)
-        v = max(c[rar]["value"] for c in convs)
-        for txt, col in ((f"+{v}", theme.ACCENT), (f"−{v}", theme.DANGER)):
-            tb = QtWidgets.QLabel(txt)
-            tb.setObjectName("Mono")
-            tb.setStyleSheet(
-                f"color:{col};{mono}font-size:13px;font-weight:700;"
-                "background:transparent;")
-            cl.addWidget(tb)
-        grid.addWidget(corner, 1, 0, QtCore.Qt.AlignLeft)
-        cols = sorted({c["target"] for c in convs})
-        by = {(c["source"], c["target"]): c for c in convs}
-        for ci, target in enumerate(cols, start=1):
-            # the column header: just the short stat name — every trade
-            # is identical, so the numbers live once in the swap chips,
-            # not repeated beside every column
-            head = QtWidgets.QWidget()
-            hl = QtWidgets.QHBoxLayout(head)
-            hl.setContentsMargins(0, 0, 0, 0)
-            hl.setSpacing(4)
-            gname = QtWidgets.QLabel(target.upper().replace(
-                "PENETRATION", "PEN"))
-            gname.setObjectName("Mono")
-            gname.setStyleSheet(
-                f"color:{_STAT_COLORS.get(target, theme.MUTED)};{mono}"
+        grid.addWidget(_slot_badge("WEAPON", theme.ACCENT), 0, 0,
+                       QtCore.Qt.AlignLeft)
+        # the gift list runs down the left, under the badge
+        grid.addWidget(conv_gift_list(convs), 1, 0, 5, 1,
+                       QtCore.Qt.AlignTop | QtCore.Qt.AlignLeft)
+        # every traded stat is a row AND a column: the twelve pairs cover
+        # each unordered pair of the four stats once
+        stats = sorted({c["target"] for c in convs})
+        pairs = {(c["source"], c["target"]) for c in convs}
+        for ci, stat in enumerate(stats, start=2):
+            # just the short stat name — the numbers live in the gift list
+            head = QtWidgets.QLabel(_short_stat(stat))
+            head.setObjectName("Mono")
+            head.setStyleSheet(
+                f"color:{_STAT_COLORS.get(stat, theme.MUTED)};{_MONO}"
                 "font-size:12px;font-weight:700;letter-spacing:1px;"
                 "background:transparent;padding-bottom:2px;")
-            hl.addWidget(gname)
-            hl.addStretch(1)
-            grid.addWidget(head, 1, ci)
-        rows = sorted({c["source"] for c in convs})
-        data = 0
-        for ri, source in enumerate(rows, start=2):
+            grid.addWidget(head, 1, ci, QtCore.Qt.AlignHCenter)
+        for ri, source in enumerate(stats, start=2):
             # faint stripe on every other data row so the grid scans
-            data += 1
             bg = (theme.with_alpha(theme.TEXT, 10)
-                  if data % 2 else "transparent")
-            rl = QtWidgets.QLabel(source)
-            rl.setStyleSheet(
+                  if ri % 2 == 0 else "transparent")
+            label = QtWidgets.QLabel(_short_stat(source))
+            label.setStyleSheet(
                 f"color:{_STAT_COLORS.get(source, theme.TEXT)};"
                 f"background:{bg};font-size:13px;font-weight:600;")
-            rl.setAlignment(QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft)
-            grid.addWidget(rl, ri, 0)
-            for ci, target in enumerate(cols, start=1):
-                c = by.get((source, target))
-                cell_w = QtWidgets.QWidget()
-                cell_w.setStyleSheet(f"background:{bg};")
-                cl = QtWidgets.QHBoxLayout(cell_w)
-                cl.setContentsMargins(0, 0, 0, 0)
-                cl.setSpacing(4)
-                if c is None:
-                    # the diagonal — no self-trade (and any absent pair);
-                    # blue so the 'no conversion here' cells read apart
-                    # from the muted ↘ markers
-                    dot = QtWidgets.QLabel("↑")
-                    dot.setObjectName("Mono")
-                    dot.setStyleSheet(
-                        f"color:{theme.BLUE};{mono}font-size:13px;"
-                        "background:transparent;")
-                    cl.addWidget(dot, 0, QtCore.Qt.AlignVCenter)
-                else:
-                    # every trade is identical (40 on Epic, 20 on Rare),
-                    # so the cells carry no numbers — the corner line
-                    # above shows the active rarity's gain / loss. The
-                    # marker just says the conversion exists.
-                    mark = QtWidgets.QLabel("↘")
-                    mark.setObjectName("Mono")
-                    mark.setStyleSheet(
-                        f"color:{theme.MUTED};{mono}font-size:13px;"
-                        "background:transparent;")
-                    cl.addWidget(mark, 0, QtCore.Qt.AlignVCenter)
-                grid.addWidget(cell_w, ri, ci)
-        # the columns hug their content — a closed matrix on the left,
-        # not four columns stretched across the card
+            label.setAlignment(QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft)
+            grid.addWidget(label, ri, 1)
+            for ci, target in enumerate(stats, start=2):
+                # blue marks the diagonal ('no self-trade'), muted the pairs
+                # that do convert — so a diagonal cell never reads as a trade
+                held = (source, target) in pairs
+                mark = QtWidgets.QLabel("↘" if held else "↑")
+                mark.setObjectName("Mono")
+                mark.setAlignment(QtCore.Qt.AlignCenter)
+                mark.setStyleSheet(
+                    f"color:{theme.MUTED if held else theme.BLUE};{_MONO}"
+                    f"font-size:13px;background:{bg};")
+                grid.addWidget(mark, ri, ci)
+        # the spare width goes here, not into the stat columns
+        grid.setColumnStretch(len(stats) + 2, 1)
         return grid
 
     # the Upgrades card's cost table (_upgrade_matrix_data + the summary tiles
@@ -810,13 +807,11 @@ _FIGURE_COLOR = theme.ACCENT
 
 #: The one exception, kept as a guard rather than something on screen: the
 #: sheet's own `base x level^exp` formula, which is 3-5x off wherever it has
-#: been checked. It cannot appear at any level the tab offers (every offered
-#: level has the anchor rarity measured — see stats.upgrade_cost_levels), but a
+#: been checked. It cannot appear at any level the tab offers (both offered
+#: levels sit on the measured curve — see stats.upgrade_cost_levels), but a
 #: placeholder guess must never wear the colour of a reading if that ever
 #: changes.
 _UNVERIFIED_COLOR = theme.TEXT
-
-_MONO = f'font-family:"{theme.MONO_FONT}","Consolas";'
 
 
 @lru_cache(maxsize=1)
@@ -824,12 +819,12 @@ def _material_art() -> dict[str, tuple[str, str]]:
     """Upgrade-material display name -> (the item id carrying that art, that
     item's OWN rarity colour).
 
-    The cost table names materials by display name ('Spark Dust', 'Spark
-    Shard', 'Spark Crystal'), so the art is resolved through the item sheet by
-    name: Spark Dust is `UpgradeAll`, Spark Shard `UpgradeRare`, Spark Crystal
-    `UpgradeEpic` in the current data. Resolved rather than restated, so a patch
-    that renames or re-rarifies a material follows instead of leaving a stale id
-    and a stale tint behind here.
+    The cost table names materials by display name ('Spark Dust', 'Frozen
+    Spark Shard'), so the art is resolved through the item sheet by name:
+    Spark Dust is `UpgradeAll`, Frozen Spark Dust `UpgradeAll_2`, and so on in
+    the current data. Resolved rather than restated, so a patch that renames or
+    re-rarifies a material follows instead of leaving a stale id and a stale
+    tint behind here.
     """
     out: dict[str, tuple[str, str]] = {}
     for it in idata.items():

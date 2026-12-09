@@ -9,6 +9,7 @@ reference back to the panel. Read-only: the overlays only consume the model.
 """
 from __future__ import annotations
 
+import re
 import sys
 
 from PySide6 import QtCore, QtWidgets
@@ -16,6 +17,8 @@ from shiboken6 import isValid
 
 from .tracker import TrackController, _VolatileTrackSettings
 from ..geo import orb_sync
+from ..core.chest_resolver import ORB_DONE_STATES, is_event_orb_id
+from ..data import names
 from ..core.game_state import (GameState, TickReads, in_instance,
                                read_instance)
 from ..core.game_state import _instance_gate_line  # noqa: F401  (re-exported: tests import it through here)
@@ -33,6 +36,57 @@ from .game_window import (_click_through_decision, _cursor_lock_state,
 # playing) but keeps its own always-visible rule in the visibility loop below.
 HUD_OVERLAYS = ("entity", "map", "speedrun", "dungeon", "dps", "dummy",
                 "devscanner")
+
+# --- goldorb chains (TimerCollectRun / ChestOrb) ---------------------------
+# A chain's orbs read Enabled only while its run is live, and Disabled once
+# taken or before the run starts (docs/CHEST_ORB_LOGIC.md). Tracking one is a
+# walk along the chain, so a tracked orb that reads Done hands the needle to
+# the lowest-numbered orb still Enabled in the same chain. The done-state list
+# is `chest_resolver.ORB_DONE_STATES`, shared with the minimap's show/hide rule.
+# The name segment that turns a chain's base id into one of its orbs.
+_ORB_PART_RE = re.compile(r"_(?:startorb|orb|start)(?:_\d+)?$", re.IGNORECASE)
+_ORB_NUM_RE = re.compile(r"_(\d+)$")
+
+
+def goldorb_base(orb_id: str | None) -> str:
+    """The chain id an orb belongs to (`..._TimerCollectRun_14`)."""
+    return _ORB_PART_RE.sub("", orb_id or "")
+
+
+def goldorb_number(orb_id: str | None) -> int:
+    """The orb's own number in its chain, 0 when it has none."""
+    m = _ORB_NUM_RE.search(orb_id or "")
+    return int(m.group(1)) if m else 0
+
+
+def _is_start_orb(orb_id: str | None) -> bool:
+    """A chain's entry point (`_StartOrb_1`, `_Start_2`, bare `_Start`)."""
+    return bool(re.search(r"_(?:startorb|start)(?:_\d+)?$", orb_id or "", re.IGNORECASE))
+
+
+def next_goldorb(live, tracked_id: str | None) -> tuple[str, float, float, float] | None:
+    """The next orb of `tracked_id`'s chain to walk to, or None when none is up.
+
+    `live` is the live scene's event orbs. The chain is matched by base id, and
+    only collectible orbs that are not in a done state qualify: the start orb
+    is the entry point, never the next target, and the lowest number wins.
+    """
+    base = goldorb_base(tracked_id)
+    best = None
+    for e in live:
+        eid = getattr(e, "elem_id", None)
+        if not eid or goldorb_base(eid) != base or _is_start_orb(eid):
+            continue
+        if (getattr(e, "state", "") or "").lower() in ORB_DONE_STATES:
+            continue
+        num = goldorb_number(eid)
+        if best is None or num < best[0]:
+            best = (num, eid, e)
+    if best is None:
+        return None
+    _num, eid, e = best
+    return eid, e.x, e.y, e.z
+
 
 # Overlay key -> (module, class). Resolved lazily in _make() so opening the
 # app idle doesn't import overlay modules' worth of code + PySide
@@ -519,6 +573,36 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
             self._orb_timer.start(1000)
             self._combat_timer.start(getattr(self.s, "mouse_snap_rate", 500))
 
+    def _goldorb_tick(self) -> None:
+        """Walk a tracked goldorb chain: a taken orb hands off to the next one.
+
+        A goldorb is saved as a position key under kind "chest"
+        (tracker.track). The live scene says the tracked orb is taken only
+        while it is loaded, so nothing happens while it is out of range - the
+        needle keeps pointing at its saved spot until the orb loads again.
+        """
+        tr = getattr(self, "tracker", None)
+        m = self.model
+        if tr is None or m is None:
+            return
+        if self.s.track_kind != "chest" or not self.s.track_id:
+            return
+        parts = str(self.s.track_id).split("|")
+        if len(parts) < 3 or not is_event_orb_id(parts[2]):
+            return
+        live = m.live_chest_orbs()
+        tracked = parts[2]
+        cur = next((e for e in live if e.elem_id == tracked), None)
+        if cur is None or (cur.state or "").lower() not in ORB_DONE_STATES:
+            return
+        nxt = next_goldorb(live, tracked)
+        if nxt is None:
+            tr.clear()
+            return
+        oid, x, y, z = nxt
+        tr.track("chest_orb",
+                 f"{x:.1f},{y:.1f},{z:.1f}|{names.goldorb_label(oid)}|{oid}")
+
     def _orb_tick(self) -> None:
         """Mark loaded world orbs with no glow fx as collected.
 
@@ -529,6 +613,10 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
         m = self.model
         if m is None:
             return
+        try:
+            self._goldorb_tick()
+        except Exception:
+            pass
         try:
             profile = m.player_profile()
             # Base on the DISK file, never on possibly-stale/empty memory: a

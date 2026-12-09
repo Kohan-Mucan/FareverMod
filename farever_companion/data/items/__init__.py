@@ -18,7 +18,8 @@ idata` and `idata.<fn>(...)` — because the public API is re-exported here.
 re-export apart from a stray import, and the hygiene suite resolves every
 entry against this module.
 """
-from .catalog import (available, is_shop_item, item, item_effect_duration,
+from .catalog import (available, is_shop_item, item, item_desc,
+                     item_effect_duration,
                      item_id_by_name, item_special_traits, items, matched_skill_labels,
                      matches_class, matches_skill, rarities, resolve_food_info,
                      search, types, weapon_skills, weapon_upgrade_passive,
@@ -28,8 +29,8 @@ from .craft import (craft_bill, craft_bill_many, craft_chain, craft_jobs,
                     jobs, recipe, recipe_scroll_name, recipe_unlocked_by,
                     recipes, recipes_using)
 from .labels import (affinity_color, categories, category, class_label,
-                     gear_classes, gear_slots, is_gear, is_shield, own_stats,
-                     weapon_attack)
+                     gear_classes, gear_slots, is_gear, is_shield,
+                     own_stat_text, own_stats, weapon_attack)
 from .sources import (acquisition_note, armor_locked, dungeon_drop_groups,
                       drops_from_table, gear_tables, has_drops,
                       heroic_infusions,
@@ -91,7 +92,8 @@ __all__ = [
     "is_shield",
     "is_rift_location", "is_shop_item", "item", "item_display_rarity",
     "obtainable_tiers",
-    "item_effect_duration", "item_fixed_level", "item_id_by_name",
+    "item_desc", "item_effect_duration", "item_fixed_level",
+    "item_id_by_name",
     "item_level", "loadout_stat_totals", "resolve_food_info",
     "item_scale_max_level",
     "item_source_max_level", "item_vendor_levels", "items", "jobs",
@@ -101,7 +103,7 @@ __all__ = [
     "suggest_augment_plan", "suggest_main_weapon", "suggest_offhand_shield",
     "epic_pieces", "merge_drops",
     "no_source_reason", "item_unreleased", "z4_dungeon_groups",
-    "own_stats", "rarities",
+    "own_stats", "own_stat_text", "rarities",
     "shared_source",
     "rating_short", "recipe", "recipe_scroll_name", "recipe_unlocked_by",
     "recipes", "recipes_using",

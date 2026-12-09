@@ -29,6 +29,16 @@ def own_stats(item_row: dict) -> list[dict] | None:
     return item_row.get("stats") if item_row else None
 
 
+def own_stat_text(stat_row: dict) -> str:
+    """One authored stat as its signed display label — '+2 Strength',
+    '−4 Vitality', '+10% Move Speed'. `pct` marks a ratio affix (the
+    game's TAttribute_ARatio), whose value is already the percentage."""
+    row = stat_row or {}
+    v = row.get("v") or 0
+    pct = "%" if row.get("pct") else ""
+    return f"{'−' if v < 0 else '+'}{abs(v):g}{pct} {row.get('n') or ''}".rstrip()
+
+
 _CATEGORIES = {
     "Weapons": (
         "Sword", "GreatSword", "DualSwords", "Shield", "Axe", "GreatAxe", "DualAxes",

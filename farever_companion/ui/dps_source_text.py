@@ -78,14 +78,15 @@ def resolved_mode(model) -> tuple[str, str]:
 def instance_mode(model) -> tuple[str | None, str]:
     """What a difficulty badge should say right now, or ``(None, "")``.
 
-    Inside a dungeon/rift that is :func:`resolved_mode` - a named difficulty
-    even when the game can't be read, which is what the Run Timer shows and
-    what the DPS surfaces were missing. Outside one it stays the plain live
-    read (usually None): the difficulty doc's rule is that the label hides in
-    the open world rather than ghosting instance data while walking in town.
+    Only the game's own read is badged. The Run Timer's fixed manual fallback
+    ("hard") stays the timer's, because it is a guess that can be wrong:
+    reopening the app inside a NORMAL dungeon showed VETERAN until the live
+    read resolved (live 2026-12-09). Outside an instance the badge uses the
+    plain live read, so it hides in town rather than ghosting instance data.
     """
     if game_state.in_instance(model):
-        return resolved_mode(model)
+        mode, source = resolved_mode(model)
+        return (mode, source) if source == "auto" else (None, "")
     try:
         m = model.dungeon_mode() if model is not None else None
     except Exception:

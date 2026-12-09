@@ -34,6 +34,10 @@ GLYPH_DOWN = "▾"
 GLYPH_UP = "▴"
 GLYPH_RIFT = "◆"
 
+#: The items tables' one mono stack: the Enchants rows and the Trades card's
+#: gift list paint their figures through this string.
+MONO_CSS = f'font-family:"{theme.MONO_FONT}","Consolas";'
+
 
 # the dungeon factions, in the Dungeons tab's canonical order, with their
 # emoji — shared by that tab's faction chips and the Enchants page's
@@ -759,12 +763,15 @@ def is_enchant_item(it: dict) -> bool:
 def enchant_depth(stat: str) -> int:
     """How many enchant-database items touch a stat (scrolls, gems,
     conversions), for the gear page's ENCHANTS chips."""
-    n = int(stat in idata.enchant_scrolls())
+    n = sum(1 for r in idata.enchant_scrolls() if r["stat"] == stat)
     n += sum(1 for c in idata.corrupted_scrolls()
              if stat in (c["stat"], c["penalty"]))
     n += sum(1 for g in idata.gem_augments() if stat in g["stats"])
-    n += sum(1 for c in idata.enchant_conversions()
-             if stat in (c["source"], c["target"]))
+    # one count per trade, not per gift family: the Corrupted and
+    # Blighted ids are the same twelve conversions at two magnitudes
+    n += len({(c["source"], c["target"])
+              for c in idata.enchant_conversions()
+              if stat in (c["source"], c["target"])})
     return n
 
 

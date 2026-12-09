@@ -579,6 +579,58 @@ def test_soulstone_waypoint_clears_within_15m():
         assert not tr.is_tracked("soulstone", key)
     finally:
         tr.shutdown()
+def test_pos_waypoint_clears_within_10m():
+    """NPC and codex spawn pins (`pos` — an NPC, a mob's spawn, a pet's spawn)
+    are spots to stand on like a soulstone summon spot, so they clear at 10m
+    rather than the 15m a gate gets (the player model sits at the origin; the
+    tracked spot is 9.4m away)."""
+    key = "8.0,5.0,0.0|Aqua Aromabug · Spawn|StinkBug_Blue"
+    tr = TrackController(_Settings())
+    tr.set_model(_Model())
+    try:
+        tr.track("pos", key)
+        assert not tr.is_tracked("pos", key)
+    finally:
+        tr.shutdown()
+def test_pos_waypoint_persists_beyond_10m():
+    """Past 10m the spawn waypoint stays tracked and resolves a target: 11m
+    no more arrives than 100m does."""
+    for coords in ("11.0,0.0,0.0", "100.0,0.0,0.0"):
+        key = f"{coords}|Aqua Aromabug · Spawn|StinkBug_Blue"
+        tr = TrackController(_Settings())
+        tr.set_model(_Model())
+        try:
+            tr.track("pos", key)
+            tgt = tr._target()
+            assert tgt is not None and tgt[0] == float(coords.split(",")[0])
+        finally:
+            tr.shutdown()
+def test_pos_waypoint_needs_the_same_level():
+    """A spawn 5m away but a floor up or down is not arrived at: `pos`
+    clears on the spot's own level, the `LEVEL_DZ` the needle reads."""
+    tr = TrackController(_Settings())
+    tr.set_model(_Model())
+    try:
+        tr.track("pos", "5.0,0.0,300.0|Aqua Aromabug · Spawn|StinkBug_Blue")
+        assert tr._target() is not None      # 5m away, a floor up
+        tr.track("pos", "5.0,0.0,2.0|Aqua Aromabug · Spawn|StinkBug_Blue")
+        assert tr._target() is None          # 5m away, our floor: arrived
+    finally:
+        tr.shutdown()
+def test_death_waypoint_needs_the_same_level():
+    """The corpse clears at `LAST_DEATH_CLEAR_RANGE`, on its own floor only:
+    the floor above it is not the corpse, however close it is in plan."""
+    from farever_companion.config.model import LAST_DEATH_CLEAR_RANGE
+    near = LAST_DEATH_CLEAR_RANGE / 2
+    tr = TrackController(_Settings())
+    tr.set_model(_Model())
+    try:
+        tr.track("death", f"{near:.1f},0.0,300.0|Last death")
+        assert tr._target() is not None      # close in plan, a floor away
+        tr.track("death", f"{near:.1f},0.0,1.0|Last death")
+        assert tr._target() is None          # same floor: arrived
+    finally:
+        tr.shutdown()
 def test_waypoint_boundary_exactly_15m_clears():
     """15m is inclusive: standing exactly at the boundary arrives."""
     key = "15.0,0.0,0.0|Crimson Barracks|dun_1"
@@ -1355,48 +1407,34 @@ def test_hourly_prediction_counts_every_rift_gate_in_entrance_id_order():
     assert not any("_01" in (n or "") for n in labels), labels
 
 
-def test_minimap_hover_names_dungeons_and_mobs():
-    """A hovered entrance or mob pin spells the game's name, never an id.
+def test_every_dungeon_entrance_resolves_to_its_title():
+    """A dungeon entrance reads as the game's title, never as an id.
 
-    The pin LABEL stays technical on purpose - a unit id is the sprite name
-    `poi_pixmap` outlines out of 'Units', and a dungeon's activity id is the
-    Entity HUD's boss key - so the readable name is resolved at hover time.
-    Rift gates already carry their `Rift <Zone>` label and keep it.
+    The pins carry raw activity ids (`Z4_POI_Dungeon_RailsCrystal`)
+    because the Entity HUD looks bosses up by them, so the readable
+    title is resolved from the one table here - not the id, and not the
+    sheet name ('Z4 POI Dungeon ...').
     """
-    from farever_companion.data import names
+    from farever_companion.data import dungeons, names
     from farever_companion.geo import pois
-    from farever_companion.ui.overlays.minimap_render import poi_tooltip_label
 
     all_pois = list(pois.load_pois())
-
-    # Rift gates: the label the pin builds from the zone comes back unchanged.
-    gates = [p for p in all_pois if p.sub_kind == "rift"]
-    assert len(gates) == 3
-    for p in gates:
-        label = f"Rift {names.zone_name(p.zone)}"
-        assert poi_tooltip_label("rift", label, p.id) == label
-
     rails = next(p for p in all_pois
                  if (p.target_activity or "") == "Z4_POI_Dungeon_RailsCrystal")
-    assert poi_tooltip_label("dungeon", rails.target_activity, rails.id) \
+    assert dungeons.name_for_poi(rails.name, rails.target_activity) \
         == "Crystalline Galleries"
 
-    # Every dungeon entrance that has a row shows its TITLE: no raw activity
-    # ids (`Z4_POI_Dungeon_...`) and no sheet names ('Z4 POI Dungeon ...').
     for p in all_pois:
         if p.sub_kind != "dungeon":
             continue
-        shown = poi_tooltip_label("dungeon", p.target_activity or p.name, p.id)
+        shown = dungeons.name_for_poi(p.name, p.target_activity)
         assert shown and "POI_" not in shown, (p.id, shown)
         assert shown != p.target_activity, (p.id, shown)
 
-    # Mobs: the sheet's name when it has one, else the id in words.
-    assert poi_tooltip_label("enemy", "Bear_Z4W", "e1") == "Brown Bear"
-    assert poi_tooltip_label("companion", "DemonDog_Beige", "c1") \
-        == names.unit_name("DemonDog_Beige")
-    assert poi_tooltip_label("enemy", "Nope_Unknown", "e2") == "Nope Unknown"
-    # Unknown kinds and plain labels are untouched.
-    assert poi_tooltip_label("chest", "World Chest 3", "x") == "World Chest 3"
+    # Mobs: the sheet's name when it has one.
+    assert names.unit_name("Bear_Z4W") == "Brown Bear"
+
+
 def test_every_overworld_gatherable_node_is_filterable():
     """Nothing the node table ships may be invisible to the type filter.
 

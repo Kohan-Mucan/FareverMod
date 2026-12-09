@@ -44,6 +44,14 @@ class CodexGridMixin:
             hidden_comps = set(self.s.get_companion_hidden_units(profile)) if hasattr(self.s, "get_companion_hidden_units") else set()
             self._update_last_hidden_widget()
 
+            # the cached zone blocks belong to ONE filter state; a move in
+            # the search, status, hidden sets or card style drops them
+            block_key = self._codex_block_state_key(
+                query, status_filter, hidden_units, hidden_comps)
+            if getattr(self, "_codex_block_state", None) != block_key:
+                self._codex_drop_blocks()
+                self._codex_block_state = block_key
+
             nearby_info = self._codex_nearby_info() if status_filter == "NEARBY" else {}
             dungeon_tab = current_rid == "Bosses"
             collection_tab = current_rid == "Pets" or tab_label == "Collection"
@@ -86,6 +94,42 @@ class CodexGridMixin:
                     if not matches:
                         continue
                     self._sort_codex_matches(matches, rid, status_filter, query, collection_tab)
+                    cacheable = self._codex_block_cacheable(
+                        rid, is_global, regions_to_show, status_filter,
+                        collection_tab)
+                    if cacheable:
+                        hit = (getattr(self, "_codex_block_cache", {}) or {}).get(rid)
+                        if hit is not None and hit[0] == block_key:
+                            # the tab was built under this exact filter state:
+                            # reparent its block instead of re-cutting cards
+                            block, rows, count = hit[1], hit[2], hit[3]
+                            self._mount_codex_block(block, grid_row)
+                            self._codex_cards.extend(
+                                getattr(block, "_codex_cards", ()))
+                            grid_row += rows
+                            total_shown += count
+                            continue
+                        # build the region into a block of its own, so the
+                        # next visit to this tab is the cheap path above
+                        block = QtWidgets.QWidget()
+                        block._codex_block = True
+                        bgrid = QtWidgets.QGridLayout(block)
+                        bgrid.setHorizontalSpacing(4)
+                        bgrid.setVerticalSpacing(4)
+                        bgrid.setContentsMargins(0, 0, 0, 0)
+                        bgrid.setAlignment(QtCore.Qt.AlignTop)
+                        first_card = len(self._codex_cards)
+                        rows = self._render_codex_region(
+                            rid, rname, matches, 0, is_global,
+                            status_filter, current_rid, collection_tab,
+                            collection_search, target=bgrid)
+                        block._codex_cards = self._codex_cards[first_card:]
+                        self._mount_codex_block(block, grid_row)
+                        self._codex_block_cache[rid] = (block_key, block,
+                                                        rows, len(matches))
+                        grid_row += rows
+                        total_shown += len(matches)
+                        continue
                     grid_row = self._render_codex_region(rid, rname, matches, grid_row,
                                                          is_global, status_filter, current_rid,
                                                          collection_tab, collection_search)
@@ -123,6 +167,11 @@ class CodexGridMixin:
                 else:
                     sb.setValue(scroll_val)
                     QtCore.QTimer.singleShot(0, lambda val=scroll_val: sb.setValue(val))
+                # This view's header strip just changed height (a zone row, a
+                # family row, or nothing) — remeasure the map pane's top once
+                # the header has actually been laid out again.
+                if hasattr(self, "_sync_codex_map_top"):
+                    QtCore.QTimer.singleShot(0, self._sync_codex_map_top)
 
     def _codex_filter_state(self) -> tuple[str, str]:
         """(lowercased search query, status filter label) from the current controls."""
@@ -145,17 +194,82 @@ class CodexGridMixin:
             is_global = False
         return is_global
 
+    # ── the per-region block cache ───────────────────────────────────
+    # A zone tab renders ONE region of cards, and re-cutting those cards
+    # is what made a region switch cost 50-85 ms (measured: 65-95 cards,
+    # offscreen, real settings). The finished block of a tab is kept, so
+    # coming back to it is a reparent; any filter that changes what the
+    # block CONTAINS (search, status, hidden sets, compact, badges) is in
+    # the state key, and a changed key drops every block.
+
+    def _codex_block_state_key(self, query: str, status_filter: str,
+                               hidden_units, hidden_comps) -> tuple:
+        """Everything a cached block depends on EXCEPT its region."""
+        return (query, status_filter, frozenset(hidden_units),
+                frozenset(hidden_comps),
+                bool(getattr(self.s, "codex_compact", False)),
+                bool(getattr(self.s, "codex_pets_compact", True)),
+                tuple(sorted(getattr(self, "_source_filters", ()) or ())),
+                bool(getattr(self, "_spark_only", False)),
+                bool(getattr(self, "_dungeon_only", False)))
+
+    def _codex_block_cacheable(self, rid: str, is_global: bool,
+                               regions_to_show: dict,
+                               status_filter: str,
+                               collection_tab: bool) -> bool:
+        """True when this refresh renders exactly one zone's cards.
+
+        Global views stack every region, the Dungeons / Collection / Other
+        tabs render their own lists, and NEARBY carries live distances
+        that a stored block would freeze — none of those are cached."""
+        return (not is_global and not collection_tab
+                and status_filter != "NEARBY"
+                and len(regions_to_show) == 1
+                and rid.startswith("Z") and rid != "Z0"
+                and rid[1:].isdigit())
+
+    def _codex_block_hold(self) -> QtWidgets.QWidget:
+        """The hidden owner a cached block waits in while another tab
+        is on screen (so clearing the grid never deletes it)."""
+        hold = getattr(self, "_codex_block_store", None)
+        if hold is None or not isValid(hold):
+            hold = QtWidgets.QWidget()
+            hold.hide()
+            self._codex_block_store = hold
+        return hold
+
+    def _codex_drop_blocks(self) -> None:
+        """Forget every cached block (the state key moved)."""
+        for _key, block, _rows, _count in (
+                getattr(self, "_codex_block_cache", {}) or {}).values():
+            block.setParent(None)
+            block.deleteLater()
+        self._codex_block_cache = {}
+
+    def _mount_codex_block(self, block, row: int) -> None:
+        """Put a cached or just-built block into the grid at `row`: full
+        width, shown, and all four card columns stretchable."""
+        self._codex_grid.addWidget(block, row, 0, 1, 4)
+        block.show()
+        for c in range(4):
+            self._codex_grid.setColumnStretch(c, 1)
+
     def _clear_codex_grid(self) -> None:
         """Drop every widget from the grid and reset row stretches."""
         while self._codex_grid.count():
             item = self._codex_grid.takeAt(0)
-            if item.widget():
+            w = item.widget()
+            if w is not None:
                 # Hide before deleteLater: removed widgets stay painted at
                 # their old spot until the deferred delete runs, so an
                 # unfiltered key click would briefly flash the stale cards
                 # under/around the rebuilt grid.
-                item.widget().setVisible(False)
-                item.widget().deleteLater()
+                w.setVisible(False)
+                if getattr(w, "_codex_block", False):
+                    # a cached zone block: park it instead of deleting it
+                    w.setParent(self._codex_block_hold())
+                else:
+                    w.deleteLater()
         self._codex_cards.clear()
         for r in range(self._codex_grid.rowCount()):
             self._codex_grid.setRowStretch(r, 0)
@@ -511,12 +625,27 @@ class CodexGridMixin:
     def _render_codex_region(self, rid: str, rname: str, matches: list, grid_row: int,
                              is_global: bool, status_filter: str, current_rid: str,
                              collection_tab: bool = False,
-                             collection_all: bool = False) -> int:
-        """Render one region's cards into the grid; returns the next grid row."""
+                             collection_all: bool = False,
+                             target: QtWidgets.QGridLayout | None = None) -> int:
+        """Render one region's cards into the grid; returns the next grid row.
+
+        `target` renders into a block of its own instead of the page grid
+        (the per-region cache), so a zone's cards can be built once and
+        kept."""
         cols = 4
+        grid = target if target is not None else self._codex_grid
         compact_mobs = self.s.codex_compact if hasattr(self.s, "codex_compact") else False
         compact_pets = self.s.codex_pets_compact if hasattr(self.s, "codex_pets_compact") else True
         is_collection_view = self._codex_is_collection_view(current_rid, rname)
+
+        # The four card columns SHARE the panel width: every column takes the
+        # same stretch, so a card widens with the pane (grid view and the
+        # compact outline view alike) and the row keeps its 4-per-row order
+        # instead of leaving a dead gap between the last column and the map.
+        # `_clear_codex_grid` zeroes these on every rebuild, so a list view
+        # never inherits them.
+        for c in range(cols):
+            grid.setColumnStretch(c, 1)
 
         # The Collection tab's All view renders two regions back to back, so it
         # keeps the section headers there too — otherwise the pets simply run
@@ -524,7 +653,7 @@ class CodexGridMixin:
         if is_global or (collection_tab and (
                 collection_all or self._codex_collection_sub_tag() == "all")):
             header = C.SectionHeader(rname)
-            self._codex_grid.addWidget(header, grid_row, 0, 1, cols)
+            grid.addWidget(header, grid_row, 0, 1, cols)
             grid_row += 1
 
         curr_col = 0
@@ -557,7 +686,7 @@ class CodexGridMixin:
                             header_text = f"<b>{header_text}</b> (LEVEL {level})"
                     sub_header = QtWidgets.QLabel(header_text)
                     sub_header.setStyleSheet(f"color: {theme.ACCENT}; margin-top: 10px; margin-bottom: 4px; font-size: 13px;")
-                    self._codex_grid.addWidget(sub_header, grid_row, 0, 1, cols)
+                    grid.addWidget(sub_header, grid_row, 0, 1, cols)
                     grid_row += 1
 
             is_coll = is_pet or is_collection_view
@@ -578,7 +707,7 @@ class CodexGridMixin:
                 card.toggled.connect(lambda on, u=uid: self._set_unit_hidden(u, not on))
             card.selected.connect(lambda uid_arg, it=item: self._on_codex_mob_selected(uid_arg, it))
 
-            self._codex_grid.addWidget(card, grid_row, curr_col)
+            grid.addWidget(card, grid_row, curr_col)
             # A card added while the grid is being rebuilt counts as "empty"
             # to the layout until it is shown, so the row it sits in measured
             # 0px tall and every card landed on y=0 for a frame. Showing it as

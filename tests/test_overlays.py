@@ -396,7 +396,7 @@ class _Host(EntityRenderMixin):
         self._static_pois = []
         for name in ("rift_box", "enemy_box", "spark_box", "comp_box",
                      "group_box", "gather_box", "orb_box", "chest_box",
-                     "loot_box", "food_box", "static_box"):
+                     "loot_box", "food_box", "static_box", "death_box"):
             setattr(self, name, _Box())
 
     def _is_tracked(self, kind, key):
@@ -422,6 +422,35 @@ def settings(tmp_path, monkeypatch):
     monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
     from farever_companion.config import Settings
     return Settings()
+def test_elite_enemies_get_the_silver_icon_box_border(settings, monkeypatch):
+    """An elite's icon box carries a SILVER border, a boss's a GOLD one.
+
+    In game the thicker 4px icon ring alone made an elite row read like a
+    boss row — both had the same frame — so the two could not be told
+    apart. The box border is what separates them at a glance.
+    """
+    from farever_companion.data import names as names_mod
+    from farever_companion.data import units as udata
+    from farever_companion.ui import theme
+
+    monkeypatch.setattr(udata, "is_elite", lambda uid: uid == "Elite_1")
+    monkeypatch.setattr(udata, "is_boss", lambda uid: uid == "Boss_1")
+    # distinct groups (the real resolver would merge two unknown names)
+    monkeypatch.setattr(names_mod, "unit_name", lambda uid: uid)
+
+    class _E:
+        def __init__(self, uid):
+            self.unit_id, self.addr, self.kind = uid, 0, "enemy"
+            self.x = self.y = self.z = 0.0
+
+    host = _Host(settings)
+    host._enemies = [(_E("Elite_1"), 5.0), (_E("Boss_1"), 6.0)]
+    host.render()
+    borders = {spec.key: spec.border_color for spec in host.enemy_box.specs}
+    assert borders[("enemy", "Elite_1")] == theme.SILVER
+    assert borders[("enemy", "Boss_1")] == theme.GOLD
+
+
 def test_toggle_table_maps_to_real_settings_attrs(settings):
     assert [k for k, *_ in _ENTITY_SECTION_TOGGLES] == ["rift", "loot"]
     attrs = [spec[0] for spec in _ENTITY_TOGGLES_BY_KEY.values()]
@@ -488,6 +517,49 @@ def test_entity_hud_reports_the_size_it_takes_in_game(settings):
     finally:
         ov._timer.stop()
         ov.close()
+def test_a_simple_row_marker_mode_narrows_the_entity_hud(settings):
+    """A mode that draws no cue/height takes their width out of the window.
+
+    Hiding them let the right-aligned distance slide into the height column's
+    old spot while the HUD kept its width. The window now gives exactly the
+    dropped slots and gaps back, and its minimum follows, so the distance
+    column stays put even below the Width setting. Driven through
+    `_check_auto_height`, the live tick's own path, so the mode really is in
+    the fingerprint that re-applies the width.
+    """
+    import types
+
+    from farever_companion.ui.overlays import entity_rows as er
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    settings.entity_width = 500
+    settings.hud_row_markers = "Distance + Height"
+    ov = EntityOverlay(model=None, settings=settings)
+    try:
+        ov.model = types.SimpleNamespace(player_profile=lambda: None)
+        ov.show()
+        app.processEvents()
+        full = ov.width()
+        assert ov._base_w == 500
+        assert full == round(ov._base_w * ov._scale)
+
+        settings.hud_row_markers = "Distance"
+        ov._check_auto_height()
+        # both slots are gone, so the window gives them back
+        assert ov._base_w == er.hud_width_for_markers(500, "Distance")
+        assert ov.width() == round(ov._base_w * ov._scale)
+        assert ov.width() < full
+        assert ov.minimumWidth() == er.hud_width_for_markers(300, "Distance")
+
+        settings.hud_row_markers = "Distance + Height"
+        ov._check_auto_height()
+        assert ov._base_w == 500 and ov.width() == full
+        assert ov.minimumWidth() == 300
+    finally:
+        ov._timer.stop()
+        ov.close()
+
+
 def _overlay_host(s):
     """__new__-built EntityOverlay with just the section-button surface."""
     ov = EntityOverlay.__new__(EntityOverlay)
@@ -623,19 +695,21 @@ def test_resolved_mode_falls_back_to_hard_when_nothing_can_be_read():
     assert dst.resolved_mode(_Model_(None)) == ("hard", "manual")
     assert dst.resolved_mode(None) == ("hard", "manual")
     assert dst.resolved_mode(_Model_(raises=True)) == ("hard", "manual")
-def test_instance_mode_only_guesses_inside_an_instance():
-    """The fallback is for an instance; walking in town must not ghost it."""
-    assert dst.instance_mode(_Model_(None, inside=True)) == ("hard", "manual")
+def test_instance_mode_never_badges_the_manual_fallback():
+    """A fixed guess must not become the dungeon's tier: reopening the app
+    inside a NORMAL dungeon showed VETERAN (live 2026-12-09)."""
+    assert dst.instance_mode(_Model_(None, inside=True)) == (None, "")
     assert dst.instance_mode(_Model_(None, inside=False)) == (None, "")
-    # Outside, a real read still shows (it is not a guess).
+    # A real read still shows, inside and out.
+    assert dst.instance_mode(_Model_("normal", inside=True)) == ("normal", "auto")
     assert dst.instance_mode(_Model_("hard", inside=False)) == ("hard", "auto")
 def test_mode_tooltip_owns_the_fallback():
     assert "live game state" in dst.mode_tooltip("normal", "auto")
     assert "manual fallback" in dst.mode_tooltip("hard", "manual")
     assert dst.mode_tooltip(None, "") == ""
-def test_top_dps_title_shows_the_fallback_mode_inside_a_dungeon():
-    """The reported bug, on the surface it was reported on."""
-    ov = DpsOverlay(_Model_(None, inside=True), _Settings__difficulty_badge())
+def test_top_dps_title_shows_the_live_mode_inside_a_dungeon():
+    """The live read is what the badge shows, in the game's own words."""
+    ov = DpsOverlay(_Model_("normal", inside=True), _Settings__difficulty_badge())
     ov.show()
     QtWidgets.QApplication.processEvents()
     try:
@@ -643,10 +717,22 @@ def test_top_dps_title_shows_the_fallback_mode_inside_a_dungeon():
         QtWidgets.QApplication.processEvents()
         title = ov.titlebar.title.text()
         assert "TOP DPS" in title
-        # the GAME's word for the middle rung, never the stored token
-        assert "· VETERAN" in title
-        assert "HARD" not in title
-        assert "manual fallback" in ov.titlebar.title.toolTip()
+        assert "· NORMAL" in title
+        assert "live game state" in ov.titlebar.title.toolTip()
+    finally:
+        destroy(ov)
+
+
+def test_top_dps_title_stays_bare_when_the_read_is_missing():
+    """No live read must not become a guessed tier (reopen in a dungeon)."""
+    ov = DpsOverlay(_Model_(None, inside=True), _Settings__difficulty_badge())
+    ov.show()
+    QtWidgets.QApplication.processEvents()
+    try:
+        ov._tick()
+        QtWidgets.QApplication.processEvents()
+        assert "TOP DPS" in ov.titlebar.title.text()
+        assert "·" not in ov.titlebar.title.text()
     finally:
         destroy(ov)
 def test_top_dps_title_stays_bare_out_in_the_world():
@@ -664,12 +750,15 @@ def test_dps_analysis_header_badges_the_same_mode():
     host = combat_page.CombatPageMixin.__new__(combat_page.CombatPageMixin)
     host.cp_mode_badge = QtWidgets.QLabel("")
     try:
+        host.model = _Model_("normal", inside=True)
+        host._refresh_combat_mode_badge()
+        assert "· NORMAL" in host.cp_mode_badge.text()
+        assert not host.cp_mode_badge.isHidden()
+        assert "live game state" in host.cp_mode_badge.toolTip()
+
         host.model = _Model_(None, inside=True)
         host._refresh_combat_mode_badge()
-        assert "· VETERAN" in host.cp_mode_badge.text()
-        assert "HARD" not in host.cp_mode_badge.text()
-        assert not host.cp_mode_badge.isHidden()
-        assert "manual fallback" in host.cp_mode_badge.toolTip()
+        assert host.cp_mode_badge.isHidden()
 
         host.model = _Model_(None, inside=False)
         host._refresh_combat_mode_badge()
@@ -712,13 +801,19 @@ def test_an_archived_fight_badges_its_own_difficulty():
         destroy(host.cp_mode_badge)
 def test_every_surface_resolves_the_same_mode():
     """One model, three surfaces, one answer - the drift this class of bug is."""
-    for mode in (None, "normal", "hard", "heroic"):
+    for mode in ("normal", "hard", "heroic"):
         model = _Model_(mode, inside=True)
         expected = dst.resolved_mode(model)
         ov = SpeedrunOverlay.__new__(SpeedrunOverlay)
         ov.model = model
         assert ov._resolve_mode() == expected          # Run Timer
         assert dst.instance_mode(model) == expected    # DPS HUD + DPS Analysis
+    # With no read the Run Timer keeps its fallback, but no badge guesses it.
+    unread = _Model_(None, inside=True)
+    ov = SpeedrunOverlay.__new__(SpeedrunOverlay)
+    ov.model = unread
+    assert ov._resolve_mode() == ("hard", "manual")
+    assert dst.instance_mode(unread) == (None, "")
 
 # ========================================================================
 # from tests/test_rift_ding.py
@@ -1428,3 +1523,173 @@ def test_a_tracked_mob_waypoint_draws_the_mobs_own_sprite():
     assert mr.tracked_pos_poi("1.0,2.0,3.0|Brown Bear|Bear_Z4W") == (
         1.0, 2.0, 3.0, "Brown Bear", "Bear_Z4W")
     assert mr.tracked_pos_poi("1.0,2.0,3.0|Vendor Nella|tracked_pos")[4] == "tracked_pos"
+
+
+def test_a_fresh_hud_has_every_cache_its_first_tick_reads(settings):
+    """A freshly opened HUD must not raise on its first tick.
+
+    `_death_m` (and `_loots`/`_foods`) lived in `reset_state` only, so a new
+    EntityOverlay had no `_death_m` and its first tick failed with
+    AttributeError ("'EntityOverlay' object has no attribute '_death_m'"),
+    leaving the HUD blank. `__init__` now builds every per-zone cache through
+    `reset_state()`, and a relog still clears the same set.
+    """
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    ov = EntityOverlay(model=None, settings=settings)
+    try:
+        for attr in ("_sel", "_enemies", "_spark_mobs", "_comps",
+                     "_gatherables", "_orbs", "_chests", "_loots",
+                     "_foods", "_static_pois", "_group_members",
+                     "_group_away", "_player_deaths", "_death_m",
+                     "_death_xyz", "_death_zone", "_player_prev_alive"):
+            assert hasattr(ov, attr), attr
+        ov._track_last_death("Z1", (1.0, 2.0, 3.0))   # pre-fix: AttributeError
+        ov.reset_state()                              # relog clears them again
+        assert ov._death_m is None and ov._spark_mobs == []
+    finally:
+        ov._timer.stop()
+        ov.close()
+
+def test_an_opened_respawn_point_is_marked_discovered(settings):
+    """The game's own state decides: "Opened" = discovered, "Closed" = not.
+
+    The minimap draws a not-yet-discovered respawn point with a thick red
+    ring, so an opened beacon has to land in the done list - one-way, like a
+    chest: a beacon that reads "Closed" for a tick after loading must not be
+    un-discovered (and ringed) again.
+    """
+    class E:
+        def __init__(self, eid, state, cls="ent.interactible.RespawnPoint"):
+            self.cls = cls
+            self.elem_id, self.state = eid, state
+            self.x = self.y = self.z = 0.0
+
+    opened = E("Z1_World_Greenlands_RespawnPoint_14", "Opened")
+    closed = E("Z1_World_Greenlands_RespawnPoint_15", "Closed")
+    # a Refresher is not a respawn point, whatever its state says
+    refresher = E("Refresher_Generic", "Opened", "ent.interactible.Refresher")
+
+    class M:
+        def live_chests(self, **kwargs):
+            return []
+
+        def world_orb_fx(self):
+            return []
+
+        def obelisks(self, **kwargs):
+            return [opened, closed, refresher]
+
+        chests = []
+
+    h = EntityGatherMixin.__new__(EntityGatherMixin)
+    h.model = M()
+    h.s = settings
+    h._tracker = None
+    done = h._sync_done_state((0.0, 0.0, 0.0), "Mage", [], 0.0)
+    assert done == ["Z1_World_Greenlands_RespawnPoint_14"]
+    # a closed read never takes the mark back off
+    assert h._sync_done_state((0.0, 0.0, 0.0), "Mage", done, 0.0) == done
+
+def test_rift_row_puts_the_countdown_and_the_distance_on_one_line(
+        settings, monkeypatch):
+    """The name is ONE line; the time and distance are the line under it.
+
+    "Starting In" used to ride in the name, so "Rift · Outer Ruins of
+    Tihocha Starting In" wrapped over four lines and the numbers sat in the
+    separate right-hand value column (2026-12-07). The name is now the name
+    alone (elided when the HUD is narrow, never wrapped) and the row's sub
+    line carries the countdown (level green) then the distance (the row's
+    own colour).
+    """
+    from farever_companion.ui.overlays import entity_render as er
+
+    class Far(_Rift):
+        poi_x, poi_y = 3000.0, 0.0
+
+    monkeypatch.setattr(er.game_state, "rift", lambda _m: Far())
+    host = _Host(settings)
+    host.render()
+    spec = host.rift_box.specs[0]
+    assert "Next Rift" in spec.name and "Manfish Ruines" in spec.name
+    assert "Starting In" not in spec.name   # the name is the name alone
+    assert "12:00" not in spec.name
+    assert "3000m" not in spec.name
+    assert spec.elide                       # one line, never wrapped
+    assert not spec.value                   # no separate right-hand column
+    assert "12:00" in spec.sub and "3000m" in spec.sub
+    # the countdown keeps its green, the distance the row's own colour
+    assert spec.sub.index("12:00") < spec.sub.index("3000m")
+
+    # only a distance (the rift has no clock reading): just the number
+    class NoClock(Far):
+        formatted_time = ""
+
+    monkeypatch.setattr(er.game_state, "rift", lambda _m: NoClock())
+    host.render()
+    spec = host.rift_box.specs[0]
+    assert "3000m" in spec.sub and "12:00" not in spec.sub
+
+    # only the countdown (the POI position is not known): just the time
+    class NoPoi(Far):
+        poi_x = None
+        poi_y = None
+
+    monkeypatch.setattr(er.game_state, "rift", lambda _m: NoPoi())
+    host.render()
+    spec = host.rift_box.specs[0]
+    assert "12:00" in spec.sub and "m<" not in spec.sub
+
+
+# ========================================================================
+# minimap: the corpse skull answers a right click
+# ========================================================================
+
+def test_a_right_click_on_the_corpse_skull_dismisses_it(settings):
+    """`poi_at` skipped the "death" marker, so the release branch that
+    dismisses the corpse could never be reached: a right click on the skull
+    fell through to `mark_done`, which ignores it (it carries no poi id), and
+    the pin stayed on the map. The skull is still not a waypoint - a left
+    click must never start TRACKING it - so the hit test opts in instead.
+    """
+    from PySide6 import QtCore, QtGui
+    from farever_companion.ui.overlays import minimap as mm, minimap_render as mr
+
+    class _Tracker:
+        def __init__(self):
+            self.calls = []
+
+        def toggle(self, kind, key, **_kw):
+            self.calls.append(kind)
+
+        def parent(self):
+            return None
+
+    cv = mm._Canvas(None, settings)
+    cv.resize(220, 220)
+    cv._tracker = _Tracker()
+    centre = QtCore.QPointF(cv.width() / 2, cv.height() / 2)
+
+    def press(button, kind, label="", poi_id=""):
+        cv._pois = [(0.0, 0.0, 0.0, kind, label, poi_id)]
+        ev = QtGui.QMouseEvent(QtCore.QEvent.MouseButtonPress, centre, centre,
+                               button, button, QtCore.Qt.NoModifier)
+        cv.mousePressEvent(ev)
+        return ev
+
+    # a real pin still selects on the left click, exactly as before
+    press(QtCore.Qt.LeftButton, "chest", "Chest", "Chest_1")
+    assert cv._tracker.calls == ["chest"]
+
+    # the corpse is never a left-click target (that would track the death)
+    cv._tracker.calls = []
+    press(QtCore.Qt.LeftButton, "death", "Last death")
+    assert cv._tracker.calls == []
+    assert mr.poi_at(cv, centre) is None
+    assert mr.poi_at(cv, centre, include_death=True)[3] == "death"
+
+    # the right click dismisses it, exactly like the HUD's LAST DEATH row
+    cv._death_xyz, cv._death_zone = (0.0, 0.0, 0.0), "Z1"
+    ev = press(QtCore.Qt.RightButton, "death", "Last death")
+    cv.mouseReleaseEvent(ev)
+    assert cv._death_xyz is None
+    assert settings.last_death_dismissed(0.0)

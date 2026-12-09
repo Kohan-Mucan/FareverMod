@@ -1697,3 +1697,203 @@ def test_codex_map_writes_survive_a_dead_canvas(cp):
     cp._plot_soulstone_zone_pins("Z1")
     cp._plot_all_soulstone_pins()
     cp._plot_all_visible_pins()
+
+
+def test_a_rebuilt_combat_page_redraws_its_archive_views(cp):
+    """Eviction has to forget the archive fingerprints, not just the widgets.
+
+    The Records board and the Past Fights list both skip a rebuild when the
+    file list they last drew is unchanged. That fingerprint is a plain tuple,
+    so `_drop_page_owned_attrs` left it behind while the page tree went, and
+    the rebuilt page found its own render a no-op: a blank board and an empty
+    list over archives that were sitting right there. Both views are rendered
+    here the way the page's live tick renders them - unforced, so the guard
+    itself is what the assertions are about.
+    """
+    import time
+    from PySide6 import QtWidgets
+    from farever_companion.config import dps_dir
+    from farever_companion.core import dps_archive
+    from farever_companion.core.dps_data import _session_from_dict
+    from tests.qt_helpers import drain_deleted
+
+    start = time.time()
+    month = dps_dir() / time.strftime("%Y-%m", time.localtime(start))
+    month.mkdir(parents=True, exist_ok=True)
+    dps_archive.write_sessions(month / "King Ratsar.json.gz", [_session_from_dict({
+        "name": "King Ratsar", "kind": "boss", "boss_label": "King Ratsar",
+        "start_time": start, "end_time": start + 60.0, "state": "PAUSED",
+        "target_name": "\U0001f451 King Ratsar", "mode": "",
+        "boss_killed": True,
+        "players": [{"name": "Kartik (You)", "is_me": True,
+                     "hero_class": "Warrior", "total_damage": 500.0}],
+        "timeline": {}, "deaths": [], "burst_peak": 0.0,
+        "burst_peak_time": 0.0,
+    })])
+    dps_archive.refresh_index(dps_dir())
+
+    def cells():
+        body = getattr(cp, "cp_records_body", None)
+        if body is None:
+            return []
+        return [w for w in body.findChildren(QtWidgets.QFrame)
+                if w.objectName() == "BossRecordCell"]
+
+    cp._select_nav("combat")
+    cp._cp_metric = "records"
+    cp._render_combat_breakdown()
+    assert cells(), "the board drew nothing before the eviction"
+
+    cp._evict_page("combat")
+    drain_deleted()
+    assert not hasattr(cp, "_last_records_fp"), \
+        "the evicted page's fingerprint outlived it"
+    assert not hasattr(cp, "_last_past_fights_fp"), \
+        "the evicted list's fingerprint outlived it"
+
+    cp._select_nav("combat")                    # rebuild from the page builder
+    cp._cp_metric = "records"
+    cp._render_combat_breakdown()
+    assert cells(), "the rebuilt board skipped its render"
+
+    cp._cp_metric = "fights"
+    cp._render_combat_breakdown()
+    assert cp._cp_log_rows, "the rebuilt list skipped its render"
+
+
+def test_a_rebuilt_settings_page_forgets_the_dps_highlight_fingerprint(cp):
+    """The highlight fingerprint belongs to the cards it last styled.
+
+    `_last_dps_hl_key` is what the 1 s diagnostics paint compares before it
+    runs its styling pass at all. It is a tuple of scalars, so
+    `_drop_page_owned_attrs` left it behind while the page's cards went with
+    the tree - and a rebuilt page can then compare a match and skip the pass
+    that would style its fresh cards.
+    """
+    from tests.qt_helpers import drain_deleted
+
+    cp._select_nav("settings")
+    cp.s.dps_mode = "proxy"
+    cp._dps_diag_binfo = {"proxy_in_game_dir": True, "detected": False,
+                          "option": 0, "dll_name": "", "game_dir": ""}
+    cp._ensure_settings_tab("DPS")              # the tab owns the cards
+    cp._update_dps_card_highlights()
+    assert cp._last_dps_hl_key, "the styling pass left no fingerprint"
+    assert cp._dps_mode_select_btns["proxy"].text() == "✓ ACTIVE MODE"
+
+    cp._evict_page("settings")
+    assert not hasattr(cp, "_last_dps_hl_key"), \
+        "the evicted page's styling fingerprint outlived it"
+    drain_deleted()
+
+    cp._select_nav("settings")
+    cp._dps_diag_binfo = {"proxy_in_game_dir": True, "detected": False,
+                          "option": 0, "dll_name": "", "game_dir": ""}
+    cp._ensure_settings_tab("DPS")              # rebuild the cards
+    assert cp._dps_mode_select_btns["proxy"].text() == "✓ ACTIVE MODE", \
+        "the rebuilt page did not re-apply the DPS card highlights"
+
+
+def _exercise_combat_archive_views(cp):
+    """Open both archive views, which is the only way their guards run.
+
+    The Combat page opens on the live damage board; Records and Past Fights
+    are metric switches, and their renders are the two that compare a stored
+    file-list fingerprint before drawing anything.
+    """
+    for metric in ("records", "fights"):
+        cp._cp_metric = metric
+        cp._render_combat_breakdown()
+
+
+def _exercise_dps_tab(cp):
+    """Open the DPS tab and run the highlight pass its diagnostics paint runs."""
+    cp.s.dps_mode = "proxy"
+    cp._dps_diag_binfo = {"proxy_in_game_dir": True, "detected": False,
+                          "option": 0, "dll_name": "", "game_dir": ""}
+    cp._ensure_settings_tab("DPS")
+    cp._update_dps_card_highlights()
+
+
+# The views a page does NOT open on. A render that is skipped on a key match
+# only shows a blank pane when its view is up, so the test has to open it on
+# both sides of the eviction. Pages whose guarded render is the default view
+# need no entry here.
+_PAGE_EXERCISE = {
+    "combat": _exercise_combat_archive_views,
+    "settings": _exercise_dps_tab,
+}
+
+
+def _page_content(cp, key):
+    """The page's drawn content: widgets by class, plus the guarded views' own
+    bodies, where a skipped render leaves an empty skeleton behind."""
+    from collections import Counter
+
+    idx = cp._nav_order().index(key)
+    widgets = Counter(type(w).__name__
+                      for w in cp.stack.widget(idx).findChildren(QtWidgets.QWidget))
+    views = ()
+    if key == "combat":
+        empty = getattr(cp, "cp_records_empty", None)
+        lay = getattr(cp, "cp_content_lay", None)
+        views = (getattr(empty, "text", lambda: "")(),
+                 lay.count() if lay is not None else -1)
+    elif key == "settings":
+        btn = (getattr(cp, "_dps_mode_select_btns", None) or {}).get("proxy")
+        views = (btn.text() if btn is not None else "",)
+    return widgets, views
+
+
+@pytest.mark.parametrize("key", [k for k, _icon, _label in NAV])
+def test_a_rebuilt_page_keeps_the_content_it_first_drew(cp, key):
+    """Evicting a page must not cost it the content it just rendered.
+
+    Every page is built here, shed through `_evict_page`, and built again from
+    the same builder; the second tree has to carry at least the widgets the
+    first one drew, and the guarded views have to hold the same content. That
+    is the shape of the whole surviving-key class: a page-local fingerprint
+    (the Records/Past Fights file lists, the DPS highlight key, the codex block
+    state) outlives the widgets it describes, the rebuilt page compares a match
+    and returns before drawing, and the pane comes back blank.
+
+    Counting each widget class instead of naming one page's cells keeps the net
+    over every page, including pages added later. The views a page does not
+    open on are opened by `_PAGE_EXERCISE`: a skipped render only shows when
+    that view is up, and comparing their bodies is what pins the content a
+    class count alone cannot see (an empty-state note is the same QLabel
+    either way).
+
+    The Steam fetch is served from its 30-minute cache: its worker is a QThread
+    the panel never joins, and one still running when a fast test tears its
+    panel down crashes the interpreter. The cached path still labels the Server
+    page's badge, so its build is the real one.
+    """
+    exercise = _PAGE_EXERCISE.get(key, lambda panel: None)
+
+    cp._last_steam_count = 0
+    cp._last_steam_time = time.monotonic()
+
+    if cp._pages_built.get(key):
+        cp._evict_page(key)       # Overlays is built by the panel's constructor
+    cp._select_nav(key)                   # the first build
+    assert cp._pages_built.get(key), f"{key} did not build"
+    exercise(cp)
+    first_widgets, first_views = _page_content(cp, key)
+
+    cp._evict_page(key)                   # the eviction under test
+    assert not cp._pages_built.get(key), f"{key} was not evicted"
+    cp._select_nav(key)                   # rebuild from the page builder
+    assert cp._pages_built.get(key), f"{key} did not rebuild"
+    exercise(cp)
+    rebuilt_widgets, rebuilt_views = _page_content(cp, key)
+
+    lost = {name: first_widgets[name] - rebuilt_widgets.get(name, 0)
+            for name in first_widgets
+            if rebuilt_widgets.get(name, 0) < first_widgets[name]}
+    assert not lost, (
+        f"the rebuilt {key} page lost {lost} - a render was skipped over "
+        f"state that outlived the eviction")
+    assert rebuilt_views == first_views, (
+        f"the rebuilt {key} page drew {rebuilt_views!r} where its first build "
+        f"drew {first_views!r} - the guarded view skipped its render")

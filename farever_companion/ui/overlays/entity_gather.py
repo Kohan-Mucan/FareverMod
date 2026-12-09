@@ -14,11 +14,26 @@ from collections import defaultdict
 from ...data import names, units as udata
 from ...data import dungeons
 from ...core import chest_resolver, game_state
+from ...core.scene import is_discovered_beacon
 from ...geo import orbs as geo_orbs, pois as geo_pois, zones as geo_zones
+from ..tracker import WAYPOINT_KINDS
 from .entity_rows import _is_chest_orb_id
+from .last_death import LastDeathMixin
 
 
-class EntityGatherMixin:
+# A chest_orb / TimerCollectRun orb tracked from the minimap is stored under
+# kind "chest" (tracker.track) with a position key, never a chest id. Those
+# tokens in the key are what tell the WAYPOINT row it is a goldorb.
+_GOLDORB_KEY_TOKENS = ("timercollectrun", "chestorb", "chest_orb")
+
+
+def _is_goldorb_track(key) -> bool:
+    """True when a tracked chest key names a goldorb, not a chest."""
+    k = str(key).lower()
+    return "|" in k and any(t in k for t in _GOLDORB_KEY_TOKENS)
+
+
+class EntityGatherMixin(LastDeathMixin):
     """Provides `_refresh` and its data-collection helpers."""
 
     def _refresh(self):
@@ -75,6 +90,7 @@ class EntityGatherMixin:
         # Drop any raw technical IDs like "Z1", "Z2", "Z1_Enripit" that weren't mapped
         if _zname and re.fullmatch(r"Z\d+.*", _zname, re.IGNORECASE):
             _zname = ""
+        self._track_last_death(_zid, xyz)
         isz = round(self.s.icon_size * self._scale)
 
         # Limit by range (400m) toggle restricts everything in the list to 400m.
@@ -96,8 +112,22 @@ class EntityGatherMixin:
         self._gather_data(xyz, profile, done_list, eff_max_dist, comp_max_dist, show_e, show_s)
         done_list = self._sync_done_state(xyz, profile, done_list, eff_max_dist)
         self._force_selection_targets(xyz, profile, done_list, eff_max_dist)
-        self._render_sections(profile, done_list, isz, show_e, show_s)
+        self._render_sections(profile, done_list, isz, show_e, show_s, xyz)
         self._check_auto_height()
+
+    def _last_death_hook(self) -> None:
+        """The corpse is dismissed: hide its row and drop its needle."""
+        self.death_box.hide()
+        tr = getattr(self, "_tracker", None)
+        if tr is not None and self.s.track_kind == "death":
+            tr.clear()
+
+    def _track_last_death(self, zone_id, xyz=None) -> None:
+        """The corpse spot the minimap's skull marks, remembered only while
+        the LAST DEATH layer is on (off = nothing tracked at all, so the row
+        and the skull follow one switch each)."""
+        if self.s.entity_last_death:
+            super()._track_last_death(zone_id, xyz)
 
     # --- 1) gather every section's list (selection cycles across all of them)
     def _gather_group_away(self) -> list:
@@ -150,6 +180,9 @@ class EntityGatherMixin:
 
     def _gather_data(self, xyz, profile, done_list, eff_max_dist, comp_max_dist, show_e, show_s):
         # Using 2D distance for filtering ensures consistency with the Minimap's top-down view
+
+        # Companion hidden set, read once for the gather filter below.
+        comp_hidden = set(self.s.get_companion_hidden_units(profile))
 
         # ENEMIES: Grouping first to ensure the 'enemy_count' limit applies to groups, not raw units
         self._spark_mobs = []
@@ -211,7 +244,7 @@ class EntityGatherMixin:
             if getattr(self.s, "show_group_members", False) else []
         self._comps = self.model.nearest_companions(
             xyz, self.s.companion_count, eff_max_dist, player_zone=None, use_2d=True,
-            hide_units=set(self.s.get_companion_hidden_units(profile))) \
+            hide_units=comp_hidden) \
             if self.s.show_companions else []
         self._orbs = self._ranked_orbs(xyz, profile, player_zone=None, max_dist=eff_max_dist) if self.s.show_orbs else []
         self._static_pois = []
@@ -223,10 +256,12 @@ class EntityGatherMixin:
             # 1. Live memory elements first
             for g in self.model.gatherables(player_zone=None, max_dist=eff_max_dist, use_2d=True):
                 eid = g.elem_id or ""
-                eid_l = eid.lower()
-                is_resource = any(s in eid_l for s in ("ore", "flower", "madrigold", "zealotus", "lavendula", "thyme", "tungstene", "tin", "copper", "r2plant"))
-                is_internal = any(s in eid_l for s in ("spawn", "trigger", "point", "marker", "area", "volume", "target", "bumper", "idle"))
-                if is_internal and not is_resource:
+                # A row has to be an id the gatherable TABLES name. The scene's
+                # `is_gatherable` also catches other interactibles, and a
+                # Rogue's thrown dagger (`Rogue_Dagger`) split to the base name
+                # "Rogue": a plant row wearing a player class (live 2026-12-07).
+                # Word lists cannot do this job ("orbiting" contains "tin").
+                if geo_gatherables.get_type_key(eid) is None:
                     continue
                 dg = g.dist2d(xyz[0], xyz[1])
                 raw_g.append(((g.x, g.y, g.z, "gather", eid, f"gl{g.addr}"), dg))
@@ -294,7 +329,8 @@ class EntityGatherMixin:
                     ent = next((e for e in self.model.units() if e.addr == taddr), None)
                     if ent:
                         self._group_members.append((ent, ent.dist2d(xyz[0], xyz[1])))
-            elif tk in ("pos", "dungeon", "rift", "obelisk", "soulstone") and tid:
+            elif tid and (tk in ("pos", "checkpoint", "dungeon", "rift", "obelisk", "soulstone")
+                          or (tk == "chest" and _is_goldorb_track(tid))):
                 try:
                     parts = tid.split("|")
                     coords_str = parts[0]
@@ -354,11 +390,18 @@ class EntityGatherMixin:
                                         display_name = display_name[len(prefix):]
                                 # Simple typo fix for display if we still don't have d_info
                                 dungeon_name = "Dungeon"
+                        elif tk == "chest":
+                            # A tracked goldorb: `tracker.track` files a
+                            # chest_orb click under "chest" (its key is a
+                            # position, not a chest id), so this row names the
+                            # event it belongs to, not a bare "Goldorb".
+                            display_name = names.goldorb_label(label or tid)
                         else:
                             display_name = names.poi_label(label or tk)
 
                         sid = parts[2] if len(parts) > 2 else f"s{tx:.1f},{ty:.1f}"
-                        self._static_pois.append(((tx, ty, tz, tk, display_name, sid, boss_id, boss_level, dungeon_name), dg))
+                        row_kind = "chest_orb" if tk == "chest" else tk
+                        self._static_pois.append(((tx, ty, tz, row_kind, display_name, sid, boss_id, boss_level, dungeon_name), dg))
                 except (ValueError, IndexError):
                     pass
             elif tk == "gather" and tid:
@@ -369,6 +412,10 @@ class EntityGatherMixin:
                         # Find matching ones in memory/static and add at least the nearest one
                         cands = []
                         for g in self.model.gatherables(max_dist=eff_max_dist, use_2d=True):
+                            # the same id gate: a stale type track must not
+                            # rebuild a plant row from a non-gatherable id
+                            if geo_gatherables.get_type_key(g.elem_id or "") is None:
+                                continue
                             if geo_gatherables.get_display_name(g.elem_id or "") == tid:
                                 cands.append(((g.x, g.y, g.z, "gather", g.elem_id, f"gl{g.addr}"), g.dist2d(*xyz[:2])))
                         for node in geo_gatherables.load_nodes():
@@ -384,7 +431,11 @@ class EntityGatherMixin:
                         coords_str = parts[0]
                         label = parts[1] if len(parts) > 1 else ""
                         tx, ty, tz = (float(v) for v in coords_str.split(","))
-                        if not any(math.hypot(tx - g[0], ty - g[1]) < 0.5 for g, _ in self._gatherables):
+                        # the row is named from the saved track, so only an id
+                        # the tables carry may come back
+                        if (geo_gatherables.get_type_key(label) is not None
+                                and not any(math.hypot(tx - g[0], ty - g[1]) < 0.5
+                                            for g, _ in self._gatherables)):
                             dg = math.hypot(tx - xyz[0], ty - xyz[1])
                             gid = parts[2] if len(parts) > 2 else f"g{tx}{ty}"
                             self._gatherables.append(((tx, ty, tz, "gather", label, gid), dg))
@@ -445,15 +496,10 @@ class EntityGatherMixin:
         # Glow disappears reliably when collected. A live `RedOrb_World_<n>`
         # id IS the prefab id the static index keys on, so it resolves by id
         # first (position matching only for an id the index doesn't know).
-        #
-        # A dark read marks only an orb that GLOWED earlier this session (the
-        # rule the dungeon-orb gather uses): the 2026-11 Z4 placements report
-        # `currentFx == 0` from the start while the game shows them Enabled,
-        # so first-sight marking ticked them as collected on load.
-        seen_glow = getattr(self, "_orb_glow_seen", None)
-        if seen_glow is None:
-            seen_glow = set()
-            self._orb_glow_seen = seen_glow
+        # A dark read only marks an orb that GLOWED earlier this session: the
+        # 2026-11 Z4 placements carry `currentFx == 0` from the start, so a
+        # first-sight dark read is no opinion, not a collection.
+        seen_glow: set[str] = set()
         for oid, glow, ox, oy in self.model.world_orb_fx():
             orb = geo_orbs.resolve(oid, ox, oy)
             if orb is None:
@@ -464,29 +510,28 @@ class EntityGatherMixin:
                 continue
             if sid not in seen_glow:
                 continue        # fx never seen for it -> no opinion, not collected
-            if not glow:
-                newly_collected = sid not in done_list
-                if newly_collected:
-                    done_list.append(sid)
-                    changed = True
-                # Tracking hand-off: picked up the orb the compass is
-                # tracking -> clear it and auto-track the next nearest
-                # uncollected orb. Guarded by distance so a LOD-missing
-                # glow far away can't yank the needle across the map.
-                if (newly_collected and self._tracker is not None
-                        and self.s.track_kind == "orb"
-                        and self.s.track_id == sid):
-                    near_enough = orb.dist2d(xyz[0], xyz[1]) <= 30.0
-                    if near_enough:
-                        nxt = min(
-                            (o for o in geo_orbs.load_orbs()
-                             if o.orb_id != sid and o.orb_id not in done_list),
-                            key=lambda o: o.dist2d(xyz[0], xyz[1]),
-                            default=None)
-                        if nxt is not None:
-                            self._tracker.track("orb", nxt.orb_id)
-                        else:
-                            self._tracker.clear()
+            newly_collected = sid not in done_list
+            if newly_collected:
+                done_list.append(sid)
+                changed = True
+            # Tracking hand-off: picked up the orb the compass is
+            # tracking -> clear it and auto-track the next nearest
+            # uncollected orb. Guarded by distance so a LOD-missing
+            # glow far away can't yank the needle across the map.
+            if (newly_collected and self._tracker is not None
+                    and self.s.track_kind == "orb"
+                    and self.s.track_id == sid):
+                near_enough = orb.dist2d(xyz[0], xyz[1]) <= 30.0
+                if near_enough:
+                    nxt = min(
+                        (o for o in geo_orbs.load_orbs()
+                         if o.orb_id != sid and o.orb_id not in done_list),
+                        key=lambda o: o.dist2d(xyz[0], xyz[1]),
+                        default=None)
+                    if nxt is not None:
+                        self._tracker.track("orb", nxt.orb_id)
+                    else:
+                        self._tracker.clear()
             # Glow can be missing during load transitions or distance LOD, so
             # it is not sufficient evidence to remove a persisted collection
             # mark. Manual reset only.
@@ -539,6 +584,18 @@ class EntityGatherMixin:
                 done_list.append(e.elem_id)
                 changed = True
 
+        # 5. Respawn points and obelisks (fast travel): one activation each, so
+        #    one discovery rule (`is_discovered_beacon`). A discovered beacon is
+        #    the map's "done" (it drops the thick red ring). One-way like
+        #    chests: a just-loaded beacon can read "Closed" for a tick, and
+        #    un-discovering one the player has already used would be wrong.
+        for e in self.model.obelisks(max_dist=eff_max_dist, use_2d=True):
+            if not e.elem_id or not is_discovered_beacon(e):
+                continue
+            if e.elem_id not in done_list:
+                done_list.append(e.elem_id)
+                changed = True
+
         # Drop stale generic "FightStone" done entries (written by older builds
         # before live fight-chest ids were resolved) — they'd hide every fight
         # chest.  ⛔ ORB-CHEST ACTIVITY LOGIC — DO NOT EDIT.
@@ -556,6 +613,9 @@ class EntityGatherMixin:
     # --- 3) chest list + keep selection/tracker valid
     def _force_selection_targets(self, xyz, profile, done_list, eff_max_dist):
         done_lower = {str(done_id or "").casefold() for done_id in done_list}
+        # Read once: the tracked/selected re-add and the final pass use the
+        # same collection state the HUD list is filtered by.
+        comp_hidden = set(self.s.get_companion_hidden_units(profile))
         for d in done_list:
             b = chest_resolver.activity_base_id(d)
             if b:
@@ -640,8 +700,10 @@ class EntityGatherMixin:
                 ent = next((e for e in self.model.units() if str(getattr(e, "addr", None)) == str(skey)), None)
                 if ent:
                     self._group_members.append((ent, ent.dist2d(xyz[0], xyz[1])))
-            elif skind == "comp" and not any(str(getattr(e, "addr", None)) == str(skey) for e, _ in self._comps):
-                ent = next((e for e in self.model.units() if str(getattr(e, "addr", None)) == str(skey)), None)
+            elif skind == "comp" and not any(str(getattr(e, "addr", None)) == str(skey)
+                                              and e.unit_id not in comp_hidden for e, _ in self._comps):
+                ent = next((e for e in self.model.units() if str(getattr(e, "addr", None)) == str(skey)
+                            and e.unit_id not in comp_hidden), None)
                 if ent:
                     self._comps.append((ent, ent.dist2d(xyz[0], xyz[1])))
             elif skind == "enemy":
@@ -690,7 +752,11 @@ class EntityGatherMixin:
             return res
 
         self._enemies = _dedup_units(self._enemies)
-        self._comps = _dedup_units(self._comps)
+        # A hidden companion stays out of the list even when the tracked or
+        # selected re-adds above run past the gather's own hide filter - the
+        # collection entry is the only thing that decides it.
+        self._comps = [(e, d) for e, d in _dedup_units(self._comps)
+                       if e.unit_id not in comp_hidden]
         self._group_members = _dedup_units(self._group_members)
 
         # 2) keep selection valid (auto-flip to first available target)
@@ -699,8 +765,14 @@ class EntityGatherMixin:
             old_sel = self._sel
             self._sel = None
 
+            # A tracked waypoint is a world spot ("x,y,z|label|id"), not a row,
+            # so it can match no row key and look gone. Never retarget it; its
+            # own rule clears it - arrival, a done orb, or the goldorb chain.
+            if getattr(self.s, "track_kind", "") in WAYPOINT_KINDS:
+                self._sel = old_sel
+
             # Spark Mobs: Auto-select the next available spark mob ONLY if a spark mob was actively selected by user
-            if old_sel and old_sel[0] == "spark":
+            elif old_sel and old_sel[0] == "spark":
                 next_spark = next((t for t in targets if t[0] == "spark"), None)
                 if next_spark:
                     self._sel = next_spark

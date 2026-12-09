@@ -11,6 +11,7 @@ from ....core import game_state
 from ....core.updater import is_frozen
 from ....data import codex, units as udata
 from .map import CodexZoneMapCanvas
+from .page import CODEX_PANE_GAP
 
 # Secret-orb pins on the codex preview map plot red; everywhere else
 # (list icons, HUD, minimap) the orb stays its blue KIND_COLOR.
@@ -23,7 +24,9 @@ class CodexMapUiMixin:
         self._map_container = QtWidgets.QFrame()
         self._map_container.setObjectName("Cell")
         map_v = QtWidgets.QVBoxLayout(self._map_container)
-        map_v.setContentsMargins(6, 6, 6, 6)
+        # Left margin carries the pane gap, so the map stands off the splitter
+        # handle as far as the cards do on their side of it.
+        map_v.setContentsMargins(6 + CODEX_PANE_GAP, 6, 6, 6)
         map_v.setSpacing(6)
 
         map_header = QtWidgets.QHBoxLayout()
@@ -59,7 +62,15 @@ class CodexMapUiMixin:
         map_v.addLayout(map_header)
 
         self._codex_map_widget = CodexZoneMapCanvas(self.model, self.s, parent=self._map_container)
-        self._codex_map_widget.setMinimumWidth(320)
+        # A left click on a plotted pin tracks that spot as a waypoint; a
+        # right click on the tracked pin stops it. A left click never stops.
+        self._codex_map_widget.on_pin_clicked = self._track_codex_poi
+        self._codex_map_widget.on_pin_right_clicked = self._untrack_codex_poi
+        # Kept modest on purpose: at the panel's minimum window the grid's four
+        # card columns and this map share one row, and a 320px floor pushed
+        # that total past the pane (the splitter then clips instead of the
+        # cards shrinking).
+        self._codex_map_widget.setMinimumWidth(280)
         map_v.addWidget(self._codex_map_widget, 1)
 
         self._map_info_lbl = QtWidgets.QLabel("Left-click card to plot spawns")
@@ -230,8 +241,8 @@ class CodexMapUiMixin:
         Copies the coord dicts so callers can never mutate the shared cache."""
         hint = item.get("dungeon_name") or item.get("type") or None
         # The zone tab the CARD sits in (baked by the compiler), not the open
-        # tab: a mob listed under several tabs (the Z2 world spawn
-        # `Elemental_Z2W_Lava` is also in the Z4 dungeon Ismud's Hot Springs)
+        # tab: a mob listed under several tabs (`Swarowl_Bat_Z4W` spawns in
+        # Z4 and also guards the Gustwind Canyon dungeon)
         # must plot only its own tab's recorded spawns, and a cross-region
         # search result must keep its pins while another tab is open.
         zone = item.get("zone")
@@ -304,6 +315,7 @@ class CodexMapUiMixin:
             for c in coords:
                 all_pins.append({
                     "x": c.get("x", 0), "y": c.get("y", 0),
+                    "z": c.get("z", 0),
                     "color": m_col, "name": item.get("name") or card.uid,
                     # Per-coord: a mixed unit's entrance pin carries the flag,
                     # its world spawns do not, so the gate sprite appears once.
@@ -317,15 +329,68 @@ class CodexMapUiMixin:
         if lbl is not None:
             lbl.setText(f"Plotted {len(all_pins)} Pins ({mob_count} Mobs)" if all_pins else "No visible pins to plot")
 
-    # --- mob tracking ----------------------------------------------------
-    def _mob_is_unit(self, item: dict, uid: str) -> bool:
-        """True when this card is a MOB, not a pet/mount/glider or an item.
+    @staticmethod
+    def _codex_pin_key(pin: dict) -> str | None:
+        """The `pos` tracker key for a plotted pin, or None when it has no
+        place. The shape is the one a mob card, an NPC row and a minimap
+        marker build, so the needle and the WAYPOINT row resolve it."""
+        try:
+            x, y = float(pin.get("x")), float(pin.get("y"))
+        except (TypeError, ValueError):
+            return None
+        z = pin.get("z") or 0.0
+        label = pin.get("name") or "POI"
+        return f"{x:.1f},{y:.1f},{z:.1f}|{label}|poi{x:.1f},{y:.1f}"
 
-        Pets are companions (the Collection cards) and items are not in the
-        enemy table at all; both keep their plot-only click. Everything the
-        enemy table knows is a unit you can walk to and track.
+    def _track_codex_poi(self, pin: dict) -> None:
+        """Left click a pin on the Codex zone map: track that spot.
+
+        It uses the same `pos` target a mob card, an NPC row or a minimap
+        marker tracks, so the needle and the WAYPOINT row point at it.
+        A left click never STOPS a track: clicking the spot the needle
+        already points at, just to look at it, used to drop it. Right click
+        (`_untrack_codex_poi`) stops it.
         """
-        if item.get("is_critter") or udata.is_companion(uid):
+        tr = getattr(getattr(self, "overlay_mgr", None), "tracker", None)
+        if tr is None or not isinstance(pin, dict):
+            return
+        key = self._codex_pin_key(pin)
+        if key is None:
+            return
+        if not tr.is_tracked("pos", key):
+            tr.toggle("pos", key)
+        lbl = self._codex_info_label()
+        if lbl is not None:
+            lbl.setText(f"Tracking: {pin.get('name') or 'POI'} @ "
+                        f"{float(pin['x']):.1f}, {float(pin['y']):.1f}")
+
+    def _untrack_codex_poi(self, pin: dict) -> None:
+        """Right click a plotted pin: stop tracking it when it is the spot
+        the needle points at. Any other pin is left alone."""
+        tr = getattr(getattr(self, "overlay_mgr", None), "tracker", None)
+        if tr is None or not isinstance(pin, dict):
+            return
+        key = self._codex_pin_key(pin)
+        if key is None or not tr.is_tracked("pos", key):
+            return
+        tr.clear()
+        lbl = self._codex_info_label()
+        if lbl is not None:
+            lbl.setText(f"Stopped: {pin.get('name') or 'POI'} @ "
+                        f"{float(pin['x']):.1f}, {float(pin['y']):.1f}")
+
+    # --- mob tracking ----------------------------------------------------
+    def _mob_trackable(self, item: dict, uid: str) -> bool:
+        """True when this card has a place a waypoint can point at.
+
+        An enemy unit always has one, and so does a located pet: there is no
+        unit to walk to, but the wild spawns on its card are. A shop-only
+        pet (vendor coords, no spawns), a mount or glider, and anything that
+        is not a unit or a critter keep the plot-only click.
+        """
+        if item.get("is_critter"):
+            return bool(item.get("coords"))
+        if udata.is_companion(uid):
             return False
         return uid in codex.enemies_data()
 
@@ -338,6 +403,11 @@ class CodexMapUiMixin:
         'WAYPOINT ◈ TRACKING' row (`ui/overlays/entity_gather.py`). Nearest
         spawn rather than the first: a mob that lives in four corners of a
         zone should not point at the one three zones away.
+
+        A pet's label carries a '· Spawn' qualifier, because the needle marks
+        where the pet lives rather than a pet you can meet there; a mob
+        keeps the bare name. The id after the label is what untracking
+        matches, so the qualifier never affects the toggle.
         """
         if not coords:
             return None
@@ -359,7 +429,10 @@ class CodexMapUiMixin:
             x, y, z = min(pts, key=lambda p: (p[0] - px) ** 2 + (p[1] - py) ** 2)
         else:
             x, y, z = pts[0]
-        return f"{x:.1f},{y:.1f},{z:.1f}|{item.get('name') or uid}|{uid}"
+        name = item.get("name") or uid
+        if item.get("is_critter"):
+            name = f"{name} · Spawn"
+        return f"{x:.1f},{y:.1f},{z:.1f}|{name}|{uid}"
 
     def _track_mob(self, item: dict, uid: str, coords: list[dict]) -> bool:
         """Track / untrack this mob from its codex card, and say which.
@@ -389,11 +462,11 @@ class CodexMapUiMixin:
         coords, d_title, is_rift = self._find_item_coords(item, uid)
         self._last_codex_item = item  # right-click menu can dump the full data dict
 
-        # Mob cards track as well as plot (pets/mounts/items do not: they have
-        # no live unit to walk to). This is the missing half the click-to-track
-        # dungeon/soulstone/NPC lists already had.
+        # Mob cards track as well as plot, and so do located pets — a pet
+        # has no live unit, but its spawn is a place to walk to. This is the
+        # missing half the click-to-track dungeon/soulstone/NPC lists had.
         tracked = (self._track_mob(item, uid, coords)
-                   if self._mob_is_unit(item, uid) else False)
+                   if self._mob_trackable(item, uid) else False)
 
         # Update Right-Side Zone Spawn Map canvas
         canvas = self._codex_map_canvas()

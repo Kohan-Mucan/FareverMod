@@ -19,6 +19,7 @@ from PySide6 import QtCore, QtWidgets
 from ... import theme
 from ... import components as C
 from ...chips import ChoiceChips
+from ...layout import FlowLayout
 from ....data import items as idata
 from .enchants_rows import (EnchantsRowsMixin, EnchantsUpgradesMixin,
                             _AUG_SLOT, _AUG_SLOT_COLOR)
@@ -197,10 +198,12 @@ class EnchantsInfusionsMixin:
         self._ench_infusion_group = QtWidgets.QButtonGroup(host)
         self._ench_infusion_group.setExclusive(True)
         self._ench_infusion_fac = getattr(self, "_ench_infusion_fac", "")
+        # a WRAPPING chip row: the pool gains a faction every patch, and six
+        # chips on one line (Swarowl's is the sixth) would push the card past a
+        # 960px viewport — the flow drops the extra onto a second line instead
         fac_row = QtWidgets.QWidget()
-        fl = QtWidgets.QHBoxLayout(fac_row)
+        fl = FlowLayout(fac_row, spacing=6)
         fl.setContentsMargins(0, 0, 0, 0)
-        fl.setSpacing(6)
         for fac in sorted((p["faction"] for p in self._ench_infusions),
                           key=faction_rank):
             if fac in self._ench_infusion_chips:
@@ -216,7 +219,6 @@ class EnchantsInfusionsMixin:
                 lambda _=False, f=fac: self._ench_infusion_pick_faction(f))
             fl.addWidget(chip)
             self._ench_infusion_chips[fac] = chip
-        fl.addStretch(1)
         v.addWidget(fac_row)
 
         rows = _InfusionRowHost()
@@ -525,7 +527,8 @@ class EnchantsInfusionsMixin:
 
     def _ench_infusion_toggle_more(self) -> None:
         """Swap every tier between its two-line preview and the sheet's full
-        text (the flag rides the page)."""
+        text. The flag rides the page and is part of `_ench_filter_key`, so
+        the refilter rebuilds the rows instead of taking the tab fast path."""
         self._ench_infusion_expand = not getattr(
             self, "_ench_infusion_expand", False)
         self._ench_refilter()
@@ -558,43 +561,59 @@ class EnchantsPageBase(EnchantsUpgradesMixin, EnchantsRowsMixin,
                                    "database."))
             return page if standalone else None
 
+        # any data (re)load invalidates every rendered card: the
+        # tab-switch fast path compares `_ench_render_key`, and a stale key
+        # would keep the previous scan's rows on screen
+        self._ench_render_key = None
+        self._ench_live = None
+        self._ench_built = {}
         self._ench_scrolls = idata.enchant_scrolls()
         self._ench_corrupt = idata.corrupted_scrolls()
         # item id -> corrupted-scroll entry, for the augment rows' grant
         self._ench_corrupt_by_item = {c["item"]: c
                                       for c in self._ench_corrupt}
-        # stat -> item id for the +2 scrolls, so a row can open its recipe
-        # (Intellect's scroll isn't a stat concat: it's ScrollOfIntelligence)
-        self._ench_scroll_items: dict[str, str] = {}
-        for it in idata.items():
-            iid = it.get("id") or ""
-            if not iid.startswith("ScrollOf"):
-                continue
-            pos = next((s for s in (idata.own_stats(it) or [])
-                        if s["v"] > 0), None)
-            if pos:
-                self._ench_scroll_items[pos["n"]] = iid
+        # every enchant-scroll row carries its own item id (a stat has two
+        # plain tiers, so a stat -> id map would drop one of them)
         self._ench_gems = idata.gem_augments()
+        # both gift families and both gift sizes — Corrupted ±20 / ±40
+        # and the December scan's `_2` Blighted ±32 / ±64. The card lists
+        # all four gifts with their trades on the left and draws ONE
+        # marker grid for the twelve pairs they share: the pairs do not
+        # change with the gift, so there is no family to pick.
         self._ench_convs = idata.enchant_conversions()
-        # the gear-upgrade materials (Spark Dust / Shard / Crystal) with
-        # their live caps + sheet costs — the Upgrades tab's card
+        # the gear-upgrade materials at the game's cap (Frozen Spark Dust /
+        # Shard / Crystal past level 25) with their live caps + sheet costs —
+        # the Upgrades tab's card. Rebuilt per level in
+        # `_ench_upgrade_set_level`.
         self._ench_upgrade_mats = idata.upgrade_materials()
         # the gem table's fixed column set — every stat any gem grants, so
         # the columns never reflow when the stat/search filters narrow rows
         self._ench_gem_cols = sorted(
             {s for g in self._ench_gems for s in g["stats"]})
-        # the crafting consumables — crafted Elixirs (Alchemist) and cooked
-        # Food dishes (Cook); raw ingredients have no recipe, stay listable
+        # the crafting consumables — the crafted Elixirs (Alchemist), the
+        # cooked Food dishes (Cook) and the Alchemist Potions, which get a
+        # card of their own: an elixir's effect lasts the 1H the craft
+        # takes, while a potion's runs 10s…10M and half of them grant a
+        # status instead of a stat, so mixing them under the elixirs' '1H'
+        # title misread (see the one alchemist card). Raw ingredients have
+        # no
+        # recipe, stay listable. Potions are their own item type, so the
+        # type gate has to name them.
         self._ench_elixirs = [
             it for it in idata.items()
             if (it.get("type") or "") == "Elixir"
+            and idata.recipe(it.get("id") or "")]
+        self._ench_potions = [
+            it for it in idata.items()
+            if (it.get("type") or "") == "Potion"
             and idata.recipe(it.get("id") or "")]
         self._ench_foods = [
             it for it in idata.items()
             if (it.get("type") or "") == "Food"
             and idata.recipe(it.get("id") or "")]
-        # the Enchanter-crafted enchant items — the +2/corrupted scrolls
-        # plus the Magic Formula enchants (AugmentEnchant*). Raw Enchanter
+        # the Enchanter-crafted enchant items — every plain scroll tier
+        # plus the corrupted ones and the Magic Formula enchants
+        # (AugmentEnchant*). Raw Enchanter
         # materials have no enchant info and stay on the Items list.
         self._ench_enchanter = [
             it for it in idata.items()
@@ -633,13 +652,14 @@ class EnchantsPageBase(EnchantsUpgradesMixin, EnchantsRowsMixin,
         # the stat filter — one labeled chip row (the shared dimension:
         # every stat any scroll / gem / conversion / crafting consumable
         # touches), combo-like so the gear-page ENCHANTS jump pre-sets it
-        stats = sorted({s for s in self._ench_scrolls}
+        stats = sorted({r["stat"] for r in self._ench_scrolls}
                        | {s for c in self._ench_corrupt
                           for s in (c["stat"], c["penalty"])}
                        | {s for g in self._ench_gems for s in g["stats"]}
                        | {s for c in self._ench_convs
                           for s in (c["source"], c["target"])}
                        | {s["n"] for it in self._ench_elixirs
+                          + self._ench_potions
                           + self._ench_foods + self._ench_enchanter
                           + self._ench_outfitter + self._ench_blacksmith
                           for s in (idata.own_stats(it) or [])})
@@ -661,22 +681,23 @@ class EnchantsPageBase(EnchantsUpgradesMixin, EnchantsRowsMixin,
             "Gem Augments", header=False)
         # no legend under the gem table — the Cursed Eyes' danger-red −9
         # cells and accent +9s read from the signed values themselves
-        # every DemonGearUpgrade_* id shares the display name 'Corrupted Gift'
+        # the DemonGearUpgrade_* ids carry two display names now: the
+        # original 'Corrupted Gift' family and the `_2` 'Blighted Gift'
+        # twins the December scan added, so the heading names both
         ccard, self._ench_convs_lay, _ = self._ench_card(
-            "Corrupted Gift · Demon-Gear Conversions")
+            "Corrupted & Blighted Gifts · Demon-Gear Conversions")
         # the gear-upgrade cost table — one summary tile per upgradable rarity
         # over the per-step matrix (jewelry is hidden, it has no upgrades; armor
         # is hidden too, its upgrades are not in the game yet)
         ucard, self._ench_upgrades_lay, _ = self._ench_card(
             "Gear Upgrades", header=False)
         self._ench_upgrade_type = "Weapon"
-        # the cost level the Upgrades table prices at, and the chips that pick
-        # it. The levels are the ones the costs were actually MEASURED at (the
-        # anchor rarity's readings, capped at the game's max — 20 and 25 today),
-        # not a schedule: a level with no measurement behind it would show a
-        # table of extrapolated figures, so it is not offered. Adding a
-        # measured row in stats.py adds the chip here; see docs/UPGRADE_COSTS.md.
-        # The default is the highest, i.e. the cap the game actually allows.
+        # the cost levels the Upgrades table prices at, and the chips that pick
+        # one: the game's cap (35 — where the 26-35 tier's Frozen Spark is
+        # charged) and the anchor rarity's highest measured level (25 — the
+        # last level regular Spark still upgrades gear, and the exact reading
+        # the level curve is fitted on). The pair straddles the material
+        # switch, and the default is the highest, i.e. the cap the game allows.
         self._ench_upgrade_levels = idata.upgrade_cost_levels()
         self._ench_upgrade_level = self._ench_upgrade_levels[-1]
         # the last built table, as data (see EnchantsUpgradesMixin in
@@ -697,7 +718,7 @@ class EnchantsPageBase(EnchantsUpgradesMixin, EnchantsRowsMixin,
             lambda _=False: self._ench_upgrade_set_type("Weapon"))
         tl.addWidget(wb)
         self._ench_upgrade_btns["Weapon"] = wb
-        # the level chips, after the gear chips: LV 20 / LV 25 — which cost
+        # the level chips, after the gear chips: LV 25 / LV 35 — which cost
         # table the tab prices at (see _ench_upgrade_set_level)
         self._ench_upgrade_lvl_btns = {}
         for lv in self._ench_upgrade_levels:
@@ -709,11 +730,6 @@ class EnchantsPageBase(EnchantsUpgradesMixin, EnchantsRowsMixin,
             self._ench_upgrade_lvl_btns[lv] = lb
         tl.addStretch(1)
         ucard.layout().insertWidget(1, type_row)
-        # the matrix's rarity swap — the EPIC / RARE chips choose which
-        # rarity's item the marker cells open (the identical trade
-        # numbers live in the chips; exactly one rarity is active, Epic
-        # by default)
-        self._ench_conv_rar = "epic"
         # the merged augments card — the three profession recipe lists in
         # one table (profession order), each row badged with its job ·
         # slot. Its Slot chip row narrows the long table; the stat
@@ -731,10 +747,22 @@ class EnchantsPageBase(EnchantsUpgradesMixin, EnchantsRowsMixin,
         avl.addWidget(self._ench_aug_slot)
         self._ench_augments_lay = QtWidgets.QVBoxLayout()
         avl.addLayout(self._ench_augments_lay)
-        # job + craft duration ride the card title, so the rows drop the
-        # repeated job and duration
+        # ONE alchemist card: the Elixirs and the Potions are both
+        # Alchemist crafts and they sort together by level, so a potion
+        # sits beside the elixir of its tier instead of in a second card
+        # that restarts the list at LV 9. The job rides the title; the
+        # EFFECT LENGTH does not — an elixir runs the 1H its craft takes,
+        # a potion 10s to 10M — so every row carries its own time in the
+        # card's EFFECT column (named by the table's dim header row) and no
+        # title duration can lie about it
         ecard, self._ench_elixirs_lay, self._ench_elixirs_head = \
-            self._ench_card("Elixirs · Alchemist · 1H")
+            self._ench_card("Elixirs & Potions · Alchemist")
+        # the title keeps the COOK time (15M, the same quantity the
+        # scrolls' 30M is); the effect a dish grants lasts its own length
+        # (1H for every dish today), which rides the rows' EFFECT column —
+        # and the table's header row spells that word out, so the title's
+        # 15M (minutes to cook) and a row's 1H (hours the buff lasts) can
+        # never read as the same number twice
         fcard, self._ench_foods_lay, self._ench_foods_head = \
             self._ench_card("Food · Cook · 15M")
         # the heroic Infusion System's patterns — boss-loot recipes for
@@ -777,251 +805,293 @@ class EnchantsPageBase(EnchantsUpgradesMixin, EnchantsRowsMixin,
         v.addStretch(1)
 
         self._ench_refilter()
+        # the Augments table is this page's heaviest card; build it just
+        # after the first paint, so its first click never pays that (see
+        # _ench_warm)
+        QtCore.QTimer.singleShot(50, self._ench_warm)
         return page if standalone else None
 
     # --- filter ---------------------------------------------------------
-    def _ench_selected_stat(self) -> str:
-        """The active filter stat ("" = all)."""
-        return self._ench_stat.currentData() or ""
-
-    def _ench_stat_counts(self) -> dict[str, int]:
-        """How many rows on the ACTIVE tab touch each stat — the chips show
-        the count ('Strength · 10'); a stat with zero rows on the page is
-        hidden rather than shown as '· 0'."""
-        tab = self._ench_tabs.currentText()
-        out: dict[str, int] = {}
-
-        def _grants(it: dict, s: str) -> bool:
-            return any(x["n"] == s for x in (idata.own_stats(it) or []))
-
-        def _aug_grants(it: dict, s: str) -> bool:
-            if _grants(it, s):
-                return True
-            c = self._ench_corrupt_by_item.get(it.get("id") or "")
-            return c is not None and s in (c["stat"], c["penalty"])
-
-        for s in self._ench_stat_names:
-            if tab == "Scrolls":
-                n = sum(1 for ss in self._ench_scrolls if ss == s)
-                n += sum(1 for c in self._ench_corrupt
-                         if s in (c["stat"], c["penalty"]))
-            elif tab == "Gems":
-                n = sum(1 for g in self._ench_gems if s in g["stats"])
-            elif tab == "Conversions":
-                n = sum(1 for c in self._ench_convs
-                        if s in (c["source"], c["target"]))
-            elif tab == "Elixirs":
-                n = sum(1 for it in self._ench_elixirs if _grants(it, s))
-            elif tab == "Food":
-                n = sum(1 for it in self._ench_foods if _grants(it, s))
-            elif tab in ("Upgrades", "Soulwell"):
-                n = 0               # materials grant no stats, and the
-                                    # Soulwell tab is sheet rules; both
-                                    # leave the chips untouched (see
-                                    # _ench_refilter)
-            else:                                   # Augments
-                n = sum(1 for it in (self._ench_enchanter
-                                     + self._ench_outfitter
-                                     + self._ench_blacksmith)
-                        if _aug_grants(it, s))
-            out[s] = n
-        return out
+    def _ench_filter_key(self) -> tuple:
+        """Everything a card BODY depends on: the stat pick, the search,
+        the augment slot, the Infusions MORE state, the upgrade type + level
+        and the global stat-display mode. The active TAB is deliberately
+        absent — it only decides which card is visible."""
+        return (self._ench_selected_stat(),
+                self._ench_search.text().strip().lower(),
+                self._ench_aug_slot.currentData() or "",
+                getattr(self, "_ench_infusion_fac", ""),
+                getattr(self, "_ench_infusion_expand", False),
+                self._ench_upgrade_type, self._ench_upgrade_level,
+                idata.stat_display_mode())
 
     def _ench_refilter(self) -> None:
-        stat = self._ench_selected_stat()
-        q = self._ench_search.text().strip().lower()
-        slot = self._ench_aug_slot.currentData() or ""
-        scrolls = self._ench_scrolls if not stat else {
-            s: v for s, v in self._ench_scrolls.items() if s == stat}
-        corrupt = (list(self._ench_corrupt) if not stat
-                   else [c for c in self._ench_corrupt
-                         if stat in (c["stat"], c["penalty"])])
-        gems = self._ench_gems if not stat else [
-            g for g in self._ench_gems if stat in g["stats"]]
-        convs = self._ench_convs if not stat else [
-            c for c in self._ench_convs
-            if stat in (c["source"], c["target"])]
-        if q:
-            # the search narrows within the picked stat: scrolls by their
-            # stat name, gems/conversions by display name or stat text
-            scrolls = {s: v for s, v in scrolls.items() if q in s.lower()}
-            corrupt = [c for c in corrupt
-                       if self._ench_corrupt_matches(c, q)]
-            gems = [g for g in gems if self._ench_gem_matches(g, q)]
-            convs = [c for c in convs if self._ench_conv_matches(c, q)]
-        # the upgrade materials grant no stats, so the stat filter never
-        # narrows them — only the search does (name / item id / rarity).
-        # Inactive rarities (armor is Epic-only) stay visible as full-'—'
-        # columns so the lock reads at a glance.
-        active = {"Weapon": {"Rare", "Epic", "Legendary"},
-                  "Armor": {"Epic"}}[self._ench_upgrade_type]
-        upgrades = []
-        for m in self._ench_upgrade_mats:
-            if q and not self._ench_upgrade_matches(m, q):
-                continue
-            upgrades.append({**m, "active": m["rarity"] in active})
-        # the infusion patterns grant no stats (they are crucible
-        # recipes), so like the Upgrades materials only the search
-        # narrows them — name, faction, role, boss or dungeon
-        infusions = list(self._ench_infusions)
-        if q:
-            infusions = [p for p in infusions
-                         if self._ench_infusion_matches(p, q)]
-        # the crafting consumables joined the stat dimension once the
-        # compiler stamped their granted stats — a picked stat narrows
-        # them to the items that grant it, composing with the search
-        def _grants(it: dict, s: str) -> bool:
-            return any(x["n"] == s for x in (idata.own_stats(it) or []))
+        # a tab click changes no filter: build the tab being shown (it may
+        # have no body yet, see _ench_build_tab) and flip the visibility
+        key = self._ench_filter_key()
+        if key != getattr(self, "_ench_render_key", None):
+            stat = self._ench_selected_stat()
+            q = self._ench_search.text().strip().lower()
+            slot = self._ench_aug_slot.currentData() or ""
+            scrolls = [r for r in self._ench_scrolls
+                       if not stat or r["stat"] == stat]
+            corrupt = (list(self._ench_corrupt) if not stat
+                       else [c for c in self._ench_corrupt
+                             if stat in (c["stat"], c["penalty"])])
+            gems = self._ench_gems if not stat else [
+                g for g in self._ench_gems if stat in g["stats"]]
+            convs = self._ench_convs if not stat else [
+                c for c in self._ench_convs
+                if stat in (c["source"], c["target"])]
+            if q:
+                # the search narrows within the picked stat: scrolls by their
+                # stat name or sheet name, gems/conversions by display name
+                scrolls = [r for r in scrolls
+                           if self._ench_scroll_matches(r, q)]
+                corrupt = [c for c in corrupt
+                           if self._ench_corrupt_matches(c, q)]
+                gems = [g for g in gems if self._ench_gem_matches(g, q)]
+                convs = [c for c in convs if self._ench_conv_matches(c, q)]
+            # the upgrade materials grant no stats, so the stat filter never
+            # narrows them — only the search does (name / item id / rarity).
+            # Inactive rarities (armor is Epic-only) stay visible as full-'—'
+            # columns so the lock reads at a glance.
+            active = {"Weapon": {"Rare", "Epic", "Legendary"},
+                      "Armor": {"Epic"}}[self._ench_upgrade_type]
+            upgrades = []
+            for m in self._ench_upgrade_mats:
+                if q and not self._ench_upgrade_matches(m, q):
+                    continue
+                upgrades.append({**m, "active": m["rarity"] in active})
+            # the infusion patterns grant no stats (they are crucible
+            # recipes), so like the Upgrades materials only the search
+            # narrows them — name, faction, role, boss or dungeon
+            infusions = list(self._ench_infusions)
+            if q:
+                infusions = [p for p in infusions
+                             if self._ench_infusion_matches(p, q)]
+            # the crafting consumables joined the stat dimension once the
+            # compiler stamped their granted stats — a picked stat narrows
+            # them to the items that grant it, composing with the search
+            def _grants(it: dict, s: str) -> bool:
+                return any(x["n"] == s for x in (idata.own_stats(it) or []))
 
-        def _aug_grants(it: dict, s: str) -> bool:
-            """An augments row grants `s` via its own stats OR a corrupted
-            scroll's +N / −N trade (those carry none)."""
-            if _grants(it, s):
-                return True
-            c = self._ench_corrupt_by_item.get(it.get("id") or "")
-            return c is not None and s in (c["stat"], c["penalty"])
+            def _aug_grants(it: dict, s: str) -> bool:
+                """An augments row grants `s` via its own stats OR a corrupted
+                scroll's +N / −N trade (those carry none)."""
+                if _grants(it, s):
+                    return True
+                c = self._ench_corrupt_by_item.get(it.get("id") or "")
+                return c is not None and s in (c["stat"], c["penalty"])
 
-        def _aug_slot(it: dict) -> str:
-            """The slot an augment applies to — a gear slot for the
-            permanent augments, TEMP for the temp-buff scrolls (which
-            enchant any gear)."""
-            return _AUG_SLOT.get(it.get("type") or "", "")
-        augments = [it for it in (self._ench_enchanter
-                                  + self._ench_outfitter
-                                  + self._ench_blacksmith)
-                    if (not stat or _aug_grants(it, stat))
-                    and (not slot or _aug_slot(it) == slot)]
-        elixirs = [it for it in self._ench_elixirs
-                   if not stat or _grants(it, stat)]
-        foods = [it for it in self._ench_foods
-                 if not stat or _grants(it, stat)]
-        if q:
-            augments = [it for it in augments
-                        if self._ench_food_matches(it, q)]
-            elixirs = [it for it in elixirs
-                       if self._ench_food_matches(it, q)]
-            foods = [it for it in foods
-                     if self._ench_food_matches(it, q)]
+            def _aug_slot(it: dict) -> str:
+                """The slot an augment applies to — a gear slot for the
+                permanent augments, TEMP for the temp-buff scrolls (which
+                enchant any gear)."""
+                return _AUG_SLOT.get(it.get("type") or "", "")
+            augments = [it for it in (self._ench_enchanter
+                                      + self._ench_outfitter
+                                      + self._ench_blacksmith)
+                        if (not stat or _aug_grants(it, stat))
+                        and (not slot or _aug_slot(it) == slot)]
+            # one alchemist list (see the card above): the elixirs and the
+            # potions filter together so the level order never splits in two
+            alchemy = [it for it in self._ench_elixirs + self._ench_potions
+                       if not stat or _grants(it, stat)]
+            foods = [it for it in self._ench_foods
+                     if not stat or _grants(it, stat)]
+            if q:
+                augments = [it for it in augments
+                            if self._ench_food_matches(it, q)]
+                alchemy = [it for it in alchemy
+                           if self._ench_food_matches(it, q)]
+                foods = [it for it in foods
+                         if self._ench_food_matches(it, q)]
 
-        # rebuild the card bodies
-        self._clear_lay(self._ench_scrolls_lay)
-        self._clear_lay(self._ench_gems_lay)
-        self._clear_lay(self._ench_convs_lay)
-        self._clear_lay(self._ench_upgrades_lay)
-        self._clear_lay(self._ench_augments_lay)
-        self._clear_lay(self._ench_elixirs_lay)
-        self._clear_lay(self._ench_foods_lay)
-        # the infusions card clears itself: its faction / role chip rows are
-        # built once and kept, so a chip click never deletes the chip that
-        # fired it (see _ench_infusion_mount)
-        if scrolls or corrupt:
-            # highest level first — corrupted (LV 6) lead plain (LV 1)
-            rows = [(s, v) for s, v in scrolls.items()]
-            rows += [(c["stat"], c) for c in corrupt]
-
-            def _scroll_level(r: tuple) -> int:
-                v = r[1]
-                iid = (v["item"] if isinstance(v, dict)
-                       else self._ench_scroll_items[r[0]])
-                return (idata.recipe(iid) or {}).get("level") or 0
-            rows.sort(key=lambda r: (-_scroll_level(r), r[0].lower(),
-                                     isinstance(r[1], dict)))
-            self._ench_scrolls_lay.addLayout(
-                self._build_scroll_table(rows))
-        else:
-            self._empty_row(self._ench_scrolls_lay,
-                            "No enchant scroll matches the current filters.")
-        by_zone: dict[str, list[dict]] = {}
-        for g in gems:
-            by_zone.setdefault(g["zone"], []).append(g)
-        if by_zone:
-            self._ench_gems_lay.addLayout(self._build_gem_table(by_zone))
-        else:
-            self._empty_row(self._ench_gems_lay,
-                            "No gem augment matches the current filters.")
-        if convs:
-            self._ench_convs_lay.addLayout(self._build_conv_table(convs))
-        else:
-            self._empty_row(self._ench_convs_lay,
-                            "No demon-gear conversion matches the current "
-                            "filters.")
-        if upgrades:
-            lvl = self._ench_upgrade_level
-            # the whole table as data FIRST — the tiles and the matrix render
-            # from it and the tests assert on it, so a restyle cannot move a
-            # number. The tiles answer the total bill; the matrix keeps the
-            # per-step detail under them.
-            self._ench_upgrade_table = self._upgrade_matrix_data(upgrades, lvl)
-            # the tab fills the page width, and it scales there instead of
-            # stretching: the tiles share the width and flow their contents into
-            # it, while the matrix caps its data columns and sends the surplus to
-            # the gutters between the rarity blocks (see _build_upgrade_matrix)
-            body = QtWidgets.QVBoxLayout()
-            body.setContentsMargins(0, 0, 0, 0)
-            body.setSpacing(20)
-            body.addLayout(self._build_upgrade_tiles(self._ench_upgrade_table))
-            body.addLayout(self._build_upgrade_matrix(self._ench_upgrade_table))
-            self._ench_upgrades_lay.addLayout(body)
-        else:
-            self._ench_upgrade_table = None
-            self._empty_row(self._ench_upgrades_lay,
-                            "No upgrade material matches the current "
-                            "filters.")
+            # what the cards render, kept until their tab is picked
+            self._ench_live = {
+                "scrolls": scrolls, "corrupt": corrupt, "gems": gems,
+                "convs": convs, "upgrades": upgrades,
+                "infusions": infusions, "augments": augments,
+                "alchemy": alchemy, "foods": foods,
+            }
+            self._ench_built = {}
+            self._ench_counts = {
+                "SCROLLS": len(scrolls) + len(corrupt),
+                "GEMS": len(gems),
+                "CONVERSIONS": len({(c["source"], c["target"])
+                                    for c in convs}),
+                "UPGRADES": len(upgrades),
+                "INFUSIONS": len(infusions),
+            }
+            self._ench_render_key = key
         self._ench_upgrade_style_btns()
-        if elixirs:
-            # each card is ONE scrolls-style table — name · LV · grant,
-            # rows tinted like the scrolls (job + duration ride the
-            # title; a row whose duration differs shows its own tag)
-            self._ench_elixirs_lay.addLayout(self._build_consumable_table(
-                sorted(elixirs, key=self._ench_food_key), "1H"))
-        else:
-            self._empty_row(self._ench_elixirs_lay,
-                            "No crafting elixir matches the current filters.")
-        if foods:
-            self._ench_foods_lay.addLayout(self._build_consumable_table(
-                sorted(foods, key=self._ench_food_key), "15M"))
-        else:
-            self._empty_row(self._ench_foods_lay,
-                            "No crafted food matches the current filters.")
-        if infusions:
-            self._ench_infusion_mount(self._ench_infusions_lay, infusions)
-        else:
-            self._clear_lay(self._ench_infusions_lay)
-            self._empty_row(self._ench_infusions_lay,
-                            "No infusion pattern matches the current "
-                            "filters.")
-        # the augments card is ONE table — rows in the profession order
-        # (Enchanter → Outfitter → Blacksmith, highest level first); its
-        # STATS column takes the leftover width
-        if augments:
-            self._ench_augments_lay.addLayout(
-                self._build_aug_table(augments))
-        else:
-            self._empty_row(self._ench_augments_lay,
-                            "No craftable augment matches the current "
-                            "filters.")
+        self._ench_build_tab(self._ench_tabs.currentText())
+        # the Stat chips count the rows each stat touches ON THIS TAB; a
+        # stat with none is hidden, but the active pick always survives
+        # (a gear-page jump lands pre-filtered on the wrong tab's filter)
+        self._ench_sync_stat_chips()
+        # the active tab shows its card
+        self._ench_show_tab()
+        final = self._ench_filter_key()
+        if final != self._ench_render_key:
+            # the infusion refresh can move the picked faction on its own
+            self._ench_render_key = final
+            self._ench_built = {t: final for t in self._ench_built}
 
-        # the Stat chips show how many rows on the active tab touch each
-        # stat, so a pick always lands on something; a stat with nothing
-        # on the tab is HIDDEN (no '· 0' clutter). The active pick stays
-        # visible even at '· 0' — a gear page's ENCHANTS chip jumps here
-        # pre-filtered and the pick must survive landing on a tab with
-        # no rows for it (the user then flips to the right tab). The
-        # Upgrades tab grants no stats and the Soulwell tab is sheet rules
-        # with no stat rows, so both leave the chips exactly as the previous
-        # tab left them instead of hiding everything.
+    def _ench_warm(self) -> None:
+        """Build and lay out the Augments card after the page's first paint.
+
+        Its table is the page's heaviest (~100 ms to build, ~60 ms more for
+        the first layout of ~700 cells); paying both in the tick after the
+        paint leaves the first click at ~40 ms instead of ~160. Runs only
+        while the Enchants page is on screen, and never over a card the user
+        already built or is looking at.
+        """
+        try:
+            page = getattr(self, "_items_enchants", None)
+            if page is None or not page.isVisible():
+                return
+            if self._ench_tabs.currentText() == "Augments":
+                return
+            if getattr(self, "_ench_built", {}).get("Augments") == \
+                    getattr(self, "_ench_render_key", None):
+                return
+            self._ench_build_tab("Augments")
+            card = self._ench_augments_card
+            card.resize(page.width(), card.sizeHint().height())
+            card.layout().activate()
+        except RuntimeError:        # the page cache may have shed this tree
+            return
+
+    def _ench_build_tab(self, tab: str) -> None:
+        """Build the active tab's card body, once per filter state.
+
+        The first open used to build all nine tables (~310 ms offscreen)
+        where the tab in front needed one (Augments + Elixirs/Food alone
+        were ~150 ms). A body is built when its tab is shown, and rebuilt
+        only for the tab visible when a filter changes.
+        """
+        lay = {
+            "Scrolls": self._ench_scrolls_lay,
+            "Gems": self._ench_gems_lay,
+            "Conversions": self._ench_convs_lay,
+            "Upgrades": self._ench_upgrades_lay,
+            "Augments": self._ench_augments_lay,
+            "Elixirs": self._ench_elixirs_lay,
+            "Food": self._ench_foods_lay,
+            "Infusions": self._ench_infusions_lay,
+        }.get(tab)
+        if lay is None:                 # Soulwell is fixed furniture
+            return
+        if getattr(self, "_ench_built", {}).get(tab) == \
+                getattr(self, "_ench_render_key", None):
+            return
+        live = getattr(self, "_ench_live", None)
+        if live is None:
+            return
+        self._clear_lay(lay)
+        if tab == "Scrolls":
+            rows = list(live["scrolls"]) + list(live["corrupt"])
+            if rows:
+                # highest level first; at one level a corrupted row follows
+                # its plain twin
+                def _scroll_level(row: dict) -> int:
+                    return (idata.recipe(row["item"]) or {}).get("level") or 0
+                rows.sort(key=lambda row: (-_scroll_level(row),
+                                           row["stat"].lower(),
+                                           "penalty" in row))
+                lay.addLayout(self._build_scroll_table(rows))
+            else:
+                self._empty_row(
+                    lay, "No enchant scroll matches the current filters.")
+        elif tab == "Gems":
+            by_zone: dict[str, list[dict]] = {}
+            for g in live["gems"]:
+                by_zone.setdefault(g["zone"], []).append(g)
+            if by_zone:
+                lay.addLayout(self._build_gem_table(by_zone))
+            else:
+                self._empty_row(
+                    lay, "No gem augment matches the current filters.")
+        elif tab == "Conversions":
+            if live["convs"]:
+                lay.addLayout(self._build_conv_table(live["convs"]))
+            else:
+                self._empty_row(
+                    lay, "No demon-gear conversion matches the current "
+                    "filters.")
+        elif tab == "Upgrades":
+            upgrades = live["upgrades"]
+            if upgrades:
+                lvl = self._ench_upgrade_level
+                # data FIRST: the tiles and the matrix render from it and
+                # the tests assert on it (see _build_upgrade_matrix)
+                self._ench_upgrade_table = self._upgrade_matrix_data(
+                    upgrades, lvl)
+                body = QtWidgets.QVBoxLayout()
+                body.setContentsMargins(0, 0, 0, 0)
+                body.setSpacing(20)
+                body.addLayout(
+                    self._build_upgrade_tiles(self._ench_upgrade_table))
+                body.addLayout(
+                    self._build_upgrade_matrix(self._ench_upgrade_table))
+                lay.addLayout(body)
+            else:
+                self._ench_upgrade_table = None
+                self._empty_row(
+                    lay, "No upgrade material matches the current filters.")
+        elif tab in ("Elixirs", "Food"):
+            pool = live["alchemy" if tab == "Elixirs" else "foods"]
+            if pool:
+                # ONE scrolls-style table — name · EFFECT · LV · grant, rows
+                # tinted like the scrolls; each row states its own length
+                lay.addLayout(self._build_consumable_table(
+                    sorted(pool, key=self._ench_food_key)))
+            else:
+                self._empty_row(
+                    lay, "No alchemist elixir or potion matches the current "
+                    "filters." if tab == "Elixirs"
+                    else "No crafted food matches the current filters.")
+        elif tab == "Infusions":
+            if live["infusions"]:
+                self._ench_infusion_mount(lay, live["infusions"])
+            else:
+                self._clear_lay(lay)
+                self._empty_row(
+                    lay, "No infusion pattern matches the current filters.")
+        elif tab == "Augments":
+            # the augments card is ONE table — rows in the profession order
+            # (Enchanter → Outfitter → Blacksmith, highest level first); its
+            # STATS column takes the leftover width
+            if live["augments"]:
+                lay.addLayout(self._build_aug_table(live["augments"]))
+            else:
+                self._empty_row(
+                    lay, "No craftable augment matches the current filters.")
+        self._ench_built[tab] = self._ench_filter_key()
+
+    def _ench_sync_stat_chips(self) -> None:
+        """The Stat chips' per-tab counts: a stat with nothing on the
+        active tab is hidden, and the active pick always survives the hide
+        (a gear page's ENCHANTS chip lands here pre-filtered). Upgrades,
+        Infusions and Soulwell grant no stats, so they leave the chips as
+        the previous tab left them."""
         tab = self._ench_tabs.currentText()
-        if tab not in ("Upgrades", "Infusions", "Soulwell"):
-            counts = self._ench_stat_counts()
-            self._ench_stat.set_option_labels(
-                {s: f"{s} · {n}" for s, n in counts.items()})
-            sel = self._ench_selected_stat()
-            self._ench_stat.set_visible_options(
-                {s for s, n in counts.items() if n}
-                | ({sel} if sel else set()))
+        if tab in ("Upgrades", "Infusions", "Soulwell"):
+            return
+        counts = self._ench_stat_counts()
+        self._ench_stat.set_option_labels(
+            {s: f"{s} · {n}" for s, n in counts.items()})
+        sel = self._ench_selected_stat()
+        self._ench_stat.set_visible_options(
+            {s for s, n in counts.items() if n}
+            | ({sel} if sel else set()))
 
-        # the active tab shows its card — the stat filter applies
-        # everywhere except Upgrades (materials grant no stats)
+    def _ench_show_tab(self) -> None:
+        """Show the active tab's card and hide the rest — all a tab click
+        needs once the bodies are current."""
+        tab = self._ench_tabs.currentText()
         for key, card in (("Scrolls", self._ench_scrolls_card),
                           ("Gems", self._ench_gems_card),
                           ("Conversions", self._ench_convs_card),
@@ -1033,26 +1103,13 @@ class EnchantsPageBase(EnchantsUpgradesMixin, EnchantsRowsMixin,
                           ("Soulwell", self._ench_soulwell_card)):
             card.setVisible(tab == key)
 
-        # the filtered totals — the old top count tag ('OFFLINE · N
-        # SCROLLS …') is gone per the UI cleanup, but the numbers stay
-        # available on the page for tests and future UI
-        self._ench_counts = {
-            "SCROLLS": len(scrolls) + len(corrupt),
-            "GEMS": len(gems),
-            "CONVERSIONS": len(convs),
-            "UPGRADES": len(upgrades),
-            "INFUSIONS": len(infusions),
-        }
-
-    def _ench_conv_set_rar(self, key: str) -> None:
-        """An EPIC / RARE matrix chip was clicked — swap the matrix to
-        that rarity (exactly one is active at a time)."""
-        if self._ench_conv_rar == key:
-            return
-        self._ench_conv_rar = key
-        self._ench_refilter()
-
     # --- search matching ------------------------------------------------
+    def _ench_scroll_matches(self, row: dict, q: str) -> bool:
+        """Search-query match for one plain scroll: its stat or the sheet
+        name ('dexterity', 'scroll of dexterity ii')."""
+        name = ((idata.item(row["item"]) or {}).get("name") or "").lower()
+        return q in row["stat"].lower() or q in name
+
     def _ench_corrupt_matches(self, c: dict, q: str) -> bool:
         """Search-query match for one corrupted scroll: its name or the
         Vitality penalty it drains."""
@@ -1080,10 +1137,14 @@ class EnchantsPageBase(EnchantsUpgradesMixin, EnchantsRowsMixin,
         self._ench_refilter()
 
     def _ench_upgrade_set_level(self, lv: int) -> None:
-        """A LV chip was clicked — reprice the table at that level."""
+        """A LV chip was clicked — reprice the table at that level. The
+        material rows are rebuilt too: the 26-35 tier is billed in Frozen
+        Spark Dust / Shard / Crystal, so the tile names, the column icons
+        and the search all have to follow the level."""
         if self._ench_upgrade_level == lv:
             return
         self._ench_upgrade_level = lv
+        self._ench_upgrade_mats = idata.upgrade_materials(lv)
         self._ench_refilter()
 
     def _ench_upgrade_style_btns(self) -> None:
@@ -1094,22 +1155,16 @@ class EnchantsPageBase(EnchantsUpgradesMixin, EnchantsRowsMixin,
                                  (self._ench_upgrade_lvl_btns,
                                   self._ench_upgrade_level)):
             for key, b in btns.items():
-                if key == active_key:
-                    col = theme.ACCENT
-                    b.setStyleSheet(
-                        f"QPushButton{{color:{col};"
-                        f"background:{theme.with_alpha(col, 45)};"
-                        f"border:1px solid {theme.with_alpha(col, 90)};"
-                        f"border-radius:3px;padding:2px 8px;font-size:11px;"
-                        f"font-weight:700;letter-spacing:1px;{mono}}}"
-                        f"QPushButton:hover{{color:{theme.ACCENT};}}")
-                else:
-                    b.setStyleSheet(
-                        f"QPushButton{{color:{theme.DIM};background:transparent;"
-                        f"border:1px solid {theme.BORDER};border-radius:3px;"
-                        f"padding:2px 8px;font-size:11px;font-weight:700;"
-                        f"letter-spacing:1px;{mono}}}"
-                        f"QPushButton:hover{{color:{theme.ACCENT};}}")
+                on = key == active_key
+                col = theme.ACCENT if on else theme.DIM
+                bg = theme.with_alpha(col, 45) if on else "transparent"
+                edge = theme.with_alpha(col, 90) if on else theme.BORDER
+                b.setStyleSheet(
+                    f"QPushButton{{color:{col};background:{bg};"
+                    f"border:1px solid {edge};border-radius:3px;"
+                    f"padding:2px 8px;font-size:11px;font-weight:700;"
+                    f"letter-spacing:1px;{mono}}}"
+                    f"QPushButton:hover{{color:{theme.ACCENT};}}")
 
     def _ench_conv_matches(self, c: dict, q: str) -> bool:
         """Search-query match for one conversion: a traded stat, or the

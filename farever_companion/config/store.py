@@ -551,6 +551,7 @@ _PROP_MAP: dict[str, tuple[str, str]] = {
     "minimap_players": ("minimap_layers", "players"),
     "minimap_vendors": ("minimap_layers", "vendors"),
     "minimap_soulstones": ("minimap_layers", "soulstones"),
+    "minimap_last_death": ("minimap_layers", "last_death"),
     "minimap_texture": ("minimap_options", "texture"),
     "minimap_icons": ("minimap_options", "icons"),
     "minimap_rotate": ("minimap_options", "rotate"),

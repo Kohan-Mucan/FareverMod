@@ -9,7 +9,7 @@ from ... import components as C
 from ... import theme
 from ...layout import make_scroll
 from ....data import codex
-from .card import CodexUnitCard
+from .card import CARD_MIN_W, CodexUnitCard
 
 
 # Shared toggle style for the compact ('Grid / Outline') and dungeon view
@@ -21,6 +21,37 @@ _CODEX_TOGGLE_QSS = (
     f"QPushButton:checked, QPushButton:pressed{{background:{theme.with_alpha(theme.ACCENT, 42)}; "
     f"color:{theme.ACCENT}; border-color:{theme.ACCENT};}}"
 )
+
+
+# Breathing room between the card grid and the zone map. Both panes fill
+# their width now, so without this the last card column ran straight into the
+# splitter handle and the two halves read as one crowded block. Applied on
+# BOTH sides of the handle (the grid's right margin and the map's left one) so
+# the divider sits in the middle of an even gap.
+CODEX_PANE_GAP = 8
+
+
+class _MapColumn(QtWidgets.QWidget):
+    """The splitter column that carries the map pane.
+
+    It re-levels the map every time it is shown. A page can be built while it
+    is still hidden — the nav inserts a new page into the stack before making
+    it current — and a widget that has never been shown has no laid-out
+    geometry to measure, so the build-time sync has to give up. That give-up
+    used to be permanent until the next grid refresh put the map pane on the
+    cards' line; here the page catches up on the show itself.
+    """
+
+    def __init__(self, page: "CodexPageBase") -> None:
+        super().__init__()
+        self._page = page
+
+    def showEvent(self, event: QtGui.QEvent) -> None:
+        super().showEvent(event)
+        # The layout pass that sizes this column runs right after the show
+        # event, so measure once the event loop has caught up.
+        page = self._page
+        QtCore.QTimer.singleShot(0, page._sync_codex_map_top)
 
 
 class CodexPageBase:
@@ -59,7 +90,7 @@ class CodexPageBase:
         bar.addWidget(self._build_codex_last_hidden())
         bar.addSpacing(12)
         bar.addStretch(1)
-        bar.addLayout(self._build_codex_legends())
+        bar.addWidget(self._build_codex_legends())
         bar.addSpacing(12)
         bar.addWidget(self._build_codex_controls())
         v.addLayout(bar)
@@ -69,8 +100,16 @@ class CodexPageBase:
         content_splitter.setChildrenCollapsible(False)
 
         left_widget = QtWidgets.QWidget()
+        # Floor for the grid pane: four card columns at their minimum width
+        # (`CodexUnitCard`, plus the 4px grid spacing and the vertical
+        # scrollbar's strip). The scroll area has no horizontal bar, so a
+        # narrower pane would CLIP the fourth column instead of shrinking it —
+        # which is what the app's own minimum window size (1000x640) used to
+        # do once the cards stopped being a fixed 130px. The splitter honours
+        # this, giving the map whatever is left.
+        left_widget.setMinimumWidth(4 * (CARD_MIN_W + 4) + 24)
         left_v = QtWidgets.QVBoxLayout(left_widget)
-        left_v.setContentsMargins(0, 0, 0, 0)
+        left_v.setContentsMargins(0, 0, CODEX_PANE_GAP, 0)
         left_v.setSpacing(4)
         left_v.addLayout(self._build_codex_grid_header())
         left_v.addWidget(self._build_codex_group_sub_bar())
@@ -81,11 +120,61 @@ class CodexPageBase:
 
         content_splitter.addWidget(left_widget)
         self._map_container = self._build_codex_map_panel()
-        content_splitter.addWidget(self._map_container)
-        content_splitter.setSizes([600, 360])
+        # The map pane starts level with the FIRST CARD, not with the pane top
+        # the grid's header sits above. Left to itself the map's cell ran the
+        # splitter's full height and its top edge poked up beside the header
+        # strip, so the two halves read as offset. That header is one short row
+        # on a region tab and a taller strip on Dungeons/Collection, so the
+        # offset is measured from the live layout (`_sync_codex_map_top`)
+        # instead of hard-coded — both panes still end on the splitter's bottom.
+        self._map_column = _MapColumn(self)
+        map_col = QtWidgets.QVBoxLayout(self._map_column)
+        map_col.setContentsMargins(0, 0, 0, 0)
+        map_col.setSpacing(0)
+        self._map_top_gap = QtWidgets.QSpacerItem(
+            0, 0, QtWidgets.QSizePolicy.Minimum, QtWidgets.QSizePolicy.Fixed)
+        map_col.addSpacerItem(self._map_top_gap)
+        map_col.addWidget(self._map_container, 1)
+        content_splitter.addWidget(self._map_column)
+        # Both panes grow with the window (an equal stretch share), starting
+        # from an even split. The old 600/360 pin was absolute: the grid pane
+        # took all the extra width — where its fixed-size cards could not use
+        # it — and the map stayed a narrow column, which its square texture
+        # can only letterbox. A near-square map pane is what lets the map
+        # fill, in the card grid and the compact outline view alike.
+        content_splitter.setStretchFactor(0, 1)
+        content_splitter.setStretchFactor(1, 1)
+        content_splitter.setSizes([600, 600])
         v.addWidget(content_splitter, 1)
+        QtCore.QTimer.singleShot(0, self._sync_codex_map_top)
 
         return page
+
+    def _sync_codex_map_top(self) -> None:
+        """Drop the map pane to the card grid's first row.
+
+        The grid's header (count row, zone/family strip) sits above the scroll
+        area inside the left pane, so the map cell has to start lower than the
+        pane by exactly that header's height. Measured off the live widgets
+        rather than guessed, because the header changes height per tab.
+        """
+        scroll = getattr(self, "_codex_scroll", None)
+        column = getattr(self, "_map_column", None)
+        gap = getattr(self, "_map_top_gap", None)
+        if scroll is None or column is None or gap is None:
+            return
+        if not scroll.isVisible() or not column.isVisible():
+            return
+        offset = (scroll.mapToGlobal(QtCore.QPoint(0, 0)).y()
+                  - column.mapToGlobal(QtCore.QPoint(0, 0)).y())
+        if offset <= 0 or offset == gap.sizeHint().height():
+            return
+        gap.changeSize(0, offset, QtWidgets.QSizePolicy.Minimum,
+                       QtWidgets.QSizePolicy.Fixed)
+        lay = column.layout()
+        if lay is not None:
+            lay.invalidate()
+        column.updateGeometry()
 
     def _codex_current_region(self) -> tuple[str, str]:
         """(region_id, tab_label) for the active Codex tab; ("", "") if not built."""
@@ -125,7 +214,11 @@ class CodexPageBase:
         grid.setHorizontalSpacing(4)
         grid.setVerticalSpacing(4)
         grid.setContentsMargins(0, 0, 0, 0)
-        grid.setAlignment(QtCore.Qt.AlignTop | QtCore.Qt.AlignLeft)
+        # AlignTop only, never AlignLeft: Qt narrows the layout to its
+        # sizeHint when a left alignment is set, which pinned the whole grid
+        # to the left edge and left the spare width for nobody — the cards
+        # could not reach the splitter however wide the window got.
+        grid.setAlignment(QtCore.Qt.AlignTop)
         scroll = make_scroll(body)
         return scroll, grid
 
@@ -306,7 +399,7 @@ class CodexPageBase:
         self._collection_sub_bar.setVisible(False)
         return self._collection_sub_bar
 
-    def _build_codex_legends(self) -> QtWidgets.QVBoxLayout:
+    def _build_codex_legends(self) -> QtWidgets.QWidget:
         """Dungeon-mob and Spark-Dust clickable legend toggles."""
         legend_v = QtWidgets.QVBoxLayout()
         legend_v.setSpacing(2)
@@ -435,7 +528,17 @@ class CodexPageBase:
 
         self._source_legend_frame.setVisible(False)
         legend_v.addWidget(self._source_legend_frame)
-        return legend_v
+
+        # The two legend sets are mutually exclusive and NOT the same height:
+        # the zone pair is 30 + 30, the source-key grid is taller. Left to its
+        # own hint the cell above the splitter grew by whichever set the tab
+        # showed, so the grid and the map slid down on every switch. Reserve
+        # the taller set once, here, and the chrome keeps one height.
+        host = QtWidgets.QWidget()
+        host.setLayout(legend_v)
+        host.setFixedHeight(max(2 * 30 + 2,
+                                self._source_legend_frame.sizeHint().height()))
+        return host
 
     def _build_codex_controls(self) -> QtWidgets.QFrame:
         """Right-side cell: bulk actions + status filter buttons."""
@@ -508,6 +611,14 @@ class CodexPageBase:
         # _update_codex_chrome swaps them in on the Dungeons tab. Clicking a
         # zone key also plots that zone's dungeon entrance pins on the map;
         # 'All' clears them.
+        #
+        # THREE filter columns starting at column 1, not two: the keys are
+        # All + one per zone (five with Obral Summit), so a 2-wide block spilled
+        # 'Obral' onto a third row and the whole cell grew taller than the
+        # status block it replaces — the box read as 2 columns and knocked the
+        # grid and map down a row on that tab. Column 0 stays free for the
+        # Enable/Disable pair, which is hidden on the Dungeons tab but NOT on
+        # the Collection Chests/Orbs view that swaps these keys in as well.
         self._zone_btns = QtWidgets.QButtonGroup(self)
         self._zone_btns.setExclusive(True)
         self._zone_widgets = {}
@@ -516,7 +627,7 @@ class CodexPageBase:
         # realm (Z4 Obral Summit) filters its dungeons like the older zones
         # instead of having no key at all.
         for i, tag in enumerate(["All", *codex.zone_region_ids()]):
-            row, col = i // 2, 1 + i % 2
+            row, col = i // 3, 1 + i % 3
             full = zone_names.get(tag, tag) if tag != "All" else ""
             label = "All" if tag == "All" else (full.split()[0] if full else tag)
             btn = QtWidgets.QPushButton(label)
@@ -569,6 +680,12 @@ class CodexPageBase:
         # left spot on every tab.
         self._codex_count = QtWidgets.QLabel("")
         self._codex_count.setStyleSheet(f"color:{theme.DIM};font-family:'{theme.MONO_FONT}';font-size:11px;font-weight:bold;")
+        # The sub-view chips beside it come and go per tab, and a bare label is
+        # shorter than a chip row: without this the whole strip grew on the
+        # tabs that show chips and the card grid (and the map beside it) jumped
+        # down on every tab change. The label reserves the chip row's height on
+        # every tab so the grid starts at the same y everywhere.
+        self._codex_count.setMinimumHeight(24)
         grid_header.addWidget(self._codex_count)
         self._others_sub_bar = self._build_codex_others_sub_bar()
         grid_header.addWidget(self._others_sub_bar)

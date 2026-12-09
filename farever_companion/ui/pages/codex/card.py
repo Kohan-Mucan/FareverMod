@@ -6,7 +6,16 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from ... import components as C
 from ... import theme
 from ....data import codex
+from ....data import icons
 from ....data import units as udata
+
+
+#: The card's own minimum width: the 80px art tile plus its margins. The
+#: codex grid floors its four columns on it, so a narrow pane shrinks the cards
+#: instead of clipping the fourth column. `CARD_MIN_W_COMPACT` is the small
+#: style's.
+CARD_MIN_W = 100
+CARD_MIN_W_COMPACT = 92
 
 
 class CodexUnitCard(QtWidgets.QFrame):
@@ -29,11 +38,21 @@ class CodexUnitCard(QtWidgets.QFrame):
         self.progress = data.get("progress", 0)
         self.setObjectName("Cell")
         
+        # Width is a MINIMUM, never a fixed size: the codex grid hands each of
+        # its four columns an equal share of the splitter pane, and the card
+        # stretches to that column so the 4-per-row grid fills the panel at
+        # any window size (it used to hug the left edge and leave a dead gap
+        # before the map). The art tile stays its 80px, so a wider card just
+        # breathes around it. The minimum is what the tile + margins need, so
+        # a narrow pane shrinks the cards instead of clipping them.
         if self.compact:
-            self.setFixedWidth(110)
+            self.setMinimumWidth(CARD_MIN_W_COMPACT)
             self.setMinimumHeight(128)
         else:
-            self.setFixedSize(130, 155)
+            self.setMinimumWidth(CARD_MIN_W)
+            self.setFixedHeight(155)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding,
+                           self.sizePolicy().verticalPolicy())
         self.setCursor(QtCore.Qt.PointingHandCursor)
         
         lay = QtWidgets.QVBoxLayout(self)
@@ -77,6 +96,7 @@ class CodexUnitCard(QtWidgets.QFrame):
         self.name_lay.addWidget(self.name_lbl)
 
         lay.addWidget(self.name_container, 0, QtCore.Qt.AlignTop)
+
         lay.addStretch(1)
 
         # Use the icon from data if available, otherwise fallback to UID
@@ -92,11 +112,53 @@ class CodexUnitCard(QtWidgets.QFrame):
 
         self.icon_id = icon_val
         self.sheet = "collection" if data.get("is_critter") else "units"
+        # A card can name art the sheet does not carry under that name: the
+        # `Shop_Frostlet` card names `Shop_IceGem`, the `Beetle_Ice_01` card
+        # `Beetle_Cristal_Ice_01`, and the White Frostacean `Crab_IceCrystal01`
+        # where the sheet's default is bare. The card's OWN id is the sprite
+        # key then (the same fallback `data.codex.unit_icon` makes), so try it
+        # before drawing a bare tile.
+        if not icons.has_icon(self.sheet, self.icon_id):
+            # `dict.fromkeys` keeps the order but drops the first try's copy
+            # of the second when the card is already on the "units" sheet
+            for sheet, icon in dict.fromkeys(
+                    ((self.sheet, uid), ("units", uid), ("units", self.icon_id))):
+                if icons.has_icon(sheet, icon):
+                    self.sheet, self.icon_id = sheet, icon
+                    break
 
         # Tooltip with raw ID
         self.setToolTip(f"ID: {data['id']}\nClick to toggle visibility")
         
         self.set_active(active)
+
+    # Every badge whose x follows the card's width (all of them except the
+    # top-left hide eye, which is pinned at x=4). `set_active` places them for
+    # the width the card had when its state last changed — its 100/92px
+    # minimum at construction, before the grid gives the column its real
+    # share — so a resize has to move them to the anchored spots again.
+    _BADGE_ATTRS = ("_check_icon", "_mob_ico", "_soulstone_ico",
+                    "_achievement_ico", "_shop_ico", "_dungeon_ico",
+                    "_chest_ico", "_vendor_ico", "_spark_ico")
+
+    def _badge_x_off(self) -> int:
+        """The x `set_active` gives a source badge: just right of the 80px art
+        tile, so it travels with the card's width."""
+        icon_right = self.width() // 2 + 40
+        return icon_right - 12 if self.compact else icon_right + 2
+
+    def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
+        super().resizeEvent(event)
+        w = self.width()
+        if w == getattr(self, "_badge_w", None):
+            return
+        self._badge_w = w
+        x_off = self._badge_x_off()
+        for attr in self._BADGE_ATTRS:
+            b = getattr(self, attr, None)
+            if b is None:
+                continue
+            b.move(w - 24 if attr == "_check_icon" else x_off, b.y())
 
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
         # Sticker (compact) view: the cards sit close together, so a press on
@@ -263,10 +325,9 @@ class CodexUnitCard(QtWidgets.QFrame):
             self._hide_badge("_check_icon")
 
         # Update metadata badges
-        center_x = self.width() // 2
         icon_top = 4
-        icon_right = center_x + 40
-        x_off = icon_right - 12 if self.compact else icon_right + 2
+        x_off = self._badge_x_off()
+        self._badge_w = self.width()
 
         item_sources = codex.item_sources(self.data)
         is_achievement_item = "ach" in item_sources

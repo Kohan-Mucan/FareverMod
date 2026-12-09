@@ -107,6 +107,20 @@ def status_source_item(status_id: str | None) -> str | None:
     return _status_to_item().get(status_id)
 
 
+_PLACEHOLDER_NAME_RE = re.compile(r"::\w+::")
+
+
+def _is_placeholder_name(name: str | None) -> bool:
+    """A sheet `name` that is still an unfilled template slot.
+
+    skills.json carries 171 of them - `Mace_Ice_Combo_Status` is
+    literally `::ref_name::` - and a slot names nothing, so a resolver
+    must treat one as a MISS and keep walking (the parent skill, then
+    the words) instead of handing the template text to the UI.
+    """
+    return bool(name) and bool(_PLACEHOLDER_NAME_RE.search(name))
+
+
 def status_name(status_id: str | None,
                 source_item: str | None = None) -> str | None:
     """A live buff id (st.skill.Status.kind) -> readable text.
@@ -141,7 +155,7 @@ def status_name(status_id: str | None,
         if nm:
             return nm
     nm = _skills().get(status_id)
-    if nm and nm != status_id:
+    if nm and nm != status_id and not _is_placeholder_name(nm):
         return nm
     # A derived status row the sheet never named inherits its parent skill's
     # name, the same rule `skill_name` applies to the damage log: a passive's
@@ -294,7 +308,7 @@ def skill_name(skill_id: str | None) -> str | None:
     if not skill_id:
         return skill_id
     nm = _skills().get(skill_id)
-    if nm and nm != skill_id:
+    if nm and nm != skill_id and not _is_placeholder_name(nm):
         return nm
     parent = _parent_skill_name(skill_id)
     if parent:
@@ -409,6 +423,32 @@ def humanize(raw: str | None) -> str:
     s = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", s)     # ACRONYMWord boundary
     s = re.sub(r"(?<=[A-Za-z])(?=\d)", " ", s)          # letter|digit boundary
     return re.sub(r"\s+", " ", s).strip()
+
+
+def goldorb_label(raw: str | None) -> str:
+    """Name of a goldorb's event, with the underscores dropped:
+    'W1_Siagarta_TimerCollectRun_14_Orb_3' -> 'TimerCollectRun 14 Orb 3', and
+    a chain's start orb -> 'TimerCollectRun 14'.
+
+    These ids have no display name in the game data, so the id itself is the
+    name (a wording the user picked over a spaced-out rebuild). The event
+    token onward is kept; the zone/world prefix and the start marker are
+    dropped. A value that already reads as words is returned unchanged, so a
+    saved track keeps its label."""
+    if not raw:
+        return ""
+    text = str(raw)
+    parts = text.split("_")
+    idx = next((i for i, p in enumerate(parts)
+                if re.fullmatch(r"(?i)timercollectrun|chestorb", p)), None)
+    if idx is None:
+        return text
+    tail = parts[idx:]
+    for i in range(len(tail) - 1, -1, -1):
+        if re.fullmatch(r"(?i)startorb|start", tail[i]):
+            tail = tail[:i]
+            break
+    return " ".join(tail)
 
 
 def poi_label(raw: str | None) -> str:

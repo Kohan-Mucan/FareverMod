@@ -31,7 +31,7 @@ from PySide6 import QtCore, QtWidgets
 from .. import theme
 from ..dps_source_text import difficulty_label
 from ...data import icons, units as udata
-from ...core.dps_records import fight_failed, was_killed
+from ...core.dps_records import fight_failed, is_rift_boss, was_killed
 from ...config import dps_dir
 from .combat_fights_parts import (
     CombatFightsToolbarMixin,
@@ -229,7 +229,14 @@ class CombatFightsListMixin(CombatFightsToolbarMixin):
         from the FILE LIST (path/mtime/size) rather than the fights inside —
         measuring it from parsed sessions is exactly the read this view exists
         to avoid.
+
+        An evicted page's tree is deleted, so the render opens with
+        the same head guard the Records board uses: no body layout,
+        nothing to draw into.
         """
+        content = getattr(self, "cp_content_lay", None)
+        if content is None:
+            return
         # DAY WINDOW, decided BEFORE the scan: the list opens on the newest
         # `recent` days (a user setting, falling back to `_FIGHTS_RECENT_DAYS`),
         # and a log outside that window is never described — no stat, no
@@ -277,7 +284,7 @@ class CombatFightsListMixin(CombatFightsToolbarMixin):
                        "fight and it is saved here automatically (per "
                        "character).")
                 self.cp_empty_lbl.setVisible(True)
-            self.cp_content_lay.addWidget(QtWidgets.QLabel(msg))
+            content.addWidget(QtWidgets.QLabel(msg))
             self._pin_rows_to_top()
             return
         self.cp_empty_lbl.setVisible(False)
@@ -548,7 +555,12 @@ class CombatFightsListMixin(CombatFightsToolbarMixin):
         # token comes from the FILE NAME, the word shown is the game's own.
         mode = r.get("mode") or ""
         label = difficulty_label(mode)
-        if label:
+        # A rift has one version, so it has no difficulty to name and nothing
+        # is missing when none was recorded. It gets no chip at all - not
+        # UNKNOWN, which would read as a failed read on a fight that cannot
+        # have one.
+        rift = kind == "boss" and is_rift_boss(r.get("boss") or name)
+        if label and not rift:
             mode_lbl = QtWidgets.QLabel(label.upper())
             mode_col = _MODE_STYLE.get(mode.strip().lower(), theme.MUTED)
             mode_lbl.setToolTip(
@@ -556,6 +568,21 @@ class CombatFightsListMixin(CombatFightsToolbarMixin):
             mode_lbl.setStyleSheet(
                 f"font-size: 9px; font-weight: 800; color: {mode_col}; "
                 f"background: {theme.with_alpha(mode_col, 24)}; "
+                f"border-radius: 3px; padding: 1px 5px;")
+            h.addWidget(mode_lbl)
+        elif not rift:
+            # A saved fight with no difficulty is UNKNOWN, not Normal. The
+            # usual cause is the app starting after the dungeon did: the
+            # difficulty is read at zone-in, so a later attach has nothing to
+            # read. Saying so keeps the row honest without claiming a rung.
+            mode_lbl = QtWidgets.QLabel("UNKNOWN")
+            mode_lbl.setToolTip(
+                "No difficulty was recorded for this fight. The app may have "
+                "opened after the dungeon started, so it missed the zone-in "
+                "read. The fight is kept as unknown, never as Normal.")
+            mode_lbl.setStyleSheet(
+                f"font-size: 9px; font-weight: 800; color: {theme.MUTED}; "
+                f"background: {theme.with_alpha(theme.MUTED, 24)}; "
                 f"border-radius: 3px; padding: 1px 5px;")
             h.addWidget(mode_lbl)
         # Who was PRESENT, off the sidecar (a count; the names are on the
@@ -678,8 +705,10 @@ class CombatFightsListMixin(CombatFightsToolbarMixin):
         # badges and the character tag used to be missing, so the hover text
         # disagreed with the row it belonged to.
         tip_parts = [name, k_txt]
-        if label:
-            tip_parts.append(label.upper())     # the chip's own text
+        # The chip's own text, including UNKNOWN: the row draws it, so the
+        # hover text has to repeat it. A rift draws no chip, so it adds none.
+        if not rift:
+            tip_parts.append(label.upper() if label else "UNKNOWN")
         if party_txt:
             tip_parts.append(party_txt)
         if verdict_txt:

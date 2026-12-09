@@ -9,14 +9,16 @@ from __future__ import annotations
 
 from .. import theme
 from ...data import icons
-from .entity_rows import RowSpec
+from .entity_rows import (
+    RowSpec, dist_text, hud_view_phi, level_dz, side_bearing)
 
 _RARITY_RANK = {"Legendary": 4, "Epic": 3, "Rare": 2, "Uncommon": 1,
                 "Common": 0}
 
 
 def build_loot_specs(drops, xyz, floor: str, is_tracked, track,
-                     accent=None, copy_id=None) -> list[RowSpec]:  # noqa: E501
+                     accent=None, copy_id=None,
+                     phi=None) -> list[RowSpec]:  # noqa: E501
     """Rows for a LOOT section: grouped by item, best rarity first then
     nearest, honoring `floor` (Off/All/Common+/Uncommon+/Rare+/Epic+). Empty
     list when nothing qualifies (caller hides the section). `accent` is the
@@ -66,10 +68,13 @@ def build_loot_specs(drops, xyz, floor: str, is_tracked, track,
         pos_key = f"{nd.x:.1f},{nd.y:.1f},{nd.z:.1f}|{label}"
         tracked = is_tracked("pos", pos_key)
         icon_sheet = icons.map_icon_sheet(iid)
+        dz = level_dz(nd.z, xyz[2])
         specs.append(RowSpec(
             icon_sheet, iid, col, label,
             acc if tracked else col,
-            value=f"{_drop_dist(nd):>6.0f}m",
+            value=dist_text(_drop_dist(nd),
+                            side_bearing(phi, xyz[0], xyz[1], nd.x, nd.y)),
+            level_dz=dz,
             bold=tracked, highlight=tracked,
             border_color=col,
             # Legendary rows get the gold background fill; every other
@@ -99,10 +104,11 @@ class DungeonLootMixin:
         drops = self._dg_loot
         if not drops:
             return None
-        xyz = self._dg_xyz or (0.0, 0.0, 0.0)
+        xyz = getattr(self, "_dg_xyz", None) or (0.0, 0.0, 0.0)
         floor = getattr(self.s, "dungeon_loot_filter", "Off")
         specs = build_loot_specs(
             drops, xyz, floor,
             is_tracked=self._is_tracked, track=self._track,
-            accent=self.s.hud_accent, copy_id=self._dg_copy_id)
+            accent=self.s.hud_accent, copy_id=self._dg_copy_id,
+            phi=hud_view_phi(self, xyz))
         return specs or None

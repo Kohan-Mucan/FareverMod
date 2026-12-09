@@ -160,9 +160,22 @@ def find_entry(category: str | None, entry_id: str):
         clean_id = clean_id.split("]", 1)[1].strip()
     clean_nodash = clean_id.replace("_", "").replace("-", "").replace(" ", "")
 
+    # The game spells a sprite's DEFAULT variant `…01`, and the atlas lists
+    # that default as the bare key: `Crab_IceCrystal01` is the sheet's
+    # `Crab_IceCrystal`, while a real second variant (`Crab_IceCrystal02`)
+    # keeps its own key. Only an exact miss tries the bare default, so a card
+    # whose icon names the default variant draws its sprite instead of a blank
+    # tile — it used to (`Beetle_Cristal_Dark_01`, `Crab_Ice01`… are the same
+    # shape), and the icon field only later started carrying the `01`.
+    variants = ([clean_id[:-2]] if clean_id.endswith("01") and len(clean_id) > 2
+                else [])
+    variant_nodash = [v.replace("_", "").replace("-", "").replace(" ", "")
+                      for v in variants]
+
     def _lookup(d):
         if not d: return None
-        for k in (clean_id, entry_id, clean_nodash):
+        for k in (clean_id, entry_id, clean_nodash,
+                  *variants, *variant_nodash):
             if k in d: return d[k]
         return None
     

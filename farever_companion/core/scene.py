@@ -253,6 +253,39 @@ def is_picked(el) -> bool:
     return el.harvest_hp is not None and el.harvest_hp <= 0.0
 
 
+_ASCENSION_POINT_TOKENS = ("checkpoint", "start_", "finish_")
+# The two element classes that are a beacon worth discovering: the spot you
+# revive at, and the obelisk you fast-travel to. Both open once and stay open.
+_BEACON_CLASSES = ("ent.interactible.RespawnPoint", "ent.interactible.Obelisk")
+
+
+def is_beacon_point(el) -> bool:
+    """A respawn point or fast-travel obelisk - not an Ascension course point.
+
+    Ascension checkpoints/start/finish are `RespawnPoint` instances too and
+    carry their own completed/teleporter rules, so they are excluded by id.
+    A plain `ent.Element` proxy is recognised by its id.
+    """
+    eid = str(getattr(el, "elem_id", "") or "").casefold()
+    if any(tok in eid for tok in _ASCENSION_POINT_TOKENS):
+        return False
+    if getattr(el, "cls", None) in _BEACON_CLASSES:
+        return True
+    return "respawn" in eid or "obelisk" in eid
+
+
+def is_discovered_beacon(el) -> bool:
+    """True once the player has activated the beacon at `el`.
+
+    The game's own element state says it: an activated beacon reads "Opened",
+    an untouched one "Closed" (live read, 6 Dec 2026). A discovered beacon is
+    what the map calls "done", so its pin drops the thick red undiscovered
+    ring (`minimap_render.needs_discovered_ring`) and the Entity HUD marks it.
+    """
+    state = str(getattr(el, "state", "") or "").casefold()
+    return state in ("opened", "open") and is_beacon_point(el)
+
+
 @dataclass
 class Element:
     addr: int
@@ -724,23 +757,28 @@ class Scene:
         if not cfg:
             return None
 
-        # Refuse a WORLD config's number: the difficulty slot only exists in an
-        # instance config, so outside one the same offset is another field and
-        # any 0/1/2 it holds is not a rung (live 2026-12-04: NORMAL run read
-        # VETERAN). When the config's map id cannot be read the old behaviour
-        # stays, so this gate cannot blank a working instance read.
+        # The number is only a difficulty when we know WHICH config supplied
+        # it. A WORLD config reads VETERAN on a NORMAL run (live 2026-12-04),
+        # and a config whose id cannot be read at all is just as wrong: on a
+        # cold start the reflected fields may not be laid out yet, so the
+        # calibrated 0x08 slot of some other object read 1 and the badge said
+        # VETERAN in a NORMAL dungeon (live 2026-12-09, app reopened in a
+        # dungeon). The calibrated map-id offsets are tried too, so an
+        # unreadable id now hides the rung instead of guessing it.
         mapped = None
-        for off in self._config_field_offsets(ctip, self.CONFIG_MAPID_FIELDS):
+        mid_offsets = (*self._config_field_offsets(ctip, self.CONFIG_MAPID_FIELDS),
+                       *OFF_CONFIG_MAPID_CANDIDATES, OFF_CONFIG_MAPID)
+        for off in mid_offsets:
             try:
                 sp = self.hl.ptr(cfg + off)
                 if is_ptr(sp) and self.hl.class_of(sp) == "String":
                     cand = self.hl.hl_string(sp)
-                    if _looks_like_config_id(cand):
+                    if _looks_like_config_id(cand) or _is_instance_map(cand):
                         mapped = cand
                         break
             except Exception:
                 pass
-        if mapped is not None and _is_world_map(mapped):
+        if mapped is None or _is_world_map(mapped):
             return None
 
         reflected = self._config_field_offsets(ctip, self.CONFIG_DIFF_FIELDS)

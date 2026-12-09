@@ -139,8 +139,9 @@ def test_the_station_takes_one_type_and_one_offering_per_gift():
     `EReason.WrongItem`, and an id already sitting in the station comes back
     `EReason.Soulwell_SameItem` (one offering per gift). The second half is a
     rule, not data, so what can be pinned is the half the type gate decides: the
-    station's menu is EXACTLY the `AugmentDemon` rows the sheet ships — 24 gifts,
-    twelve conversions with a Rare and an Epic half each. This is the assertion
+    station's menu is EXACTLY the `AugmentDemon` rows the sheet ships — 48
+    gifts: twelve conversions with a Rare and an Epic half each, in the
+    Corrupted and the Blighted gift families alike. This is the assertion
     that goes red when the type is re-authored or the constant is retyped.
 
     The derivation lives HERE, not in the app: nothing consumes the pool any more
@@ -154,11 +155,14 @@ def test_the_station_takes_one_type_and_one_offering_per_gift():
     typed = [it for it in catalog.items()
              if str(it.get("type") or "").lower() == "augmentdemon"]
     assert typed, "the item sheet no longer ships a single AugmentDemon item"
-    assert len(typed) == 24, "the sheet's gift family changed size"
+    assert len(typed) == 48, "the sheet's gift family changed size"
     assert {str(it.get("rarity")) for it in typed} == {"Rare", "Epic"}
-    # every one of them converts one stat into another, and the 24 come in 12
-    # pairs, each carrying both rarities — the shape the rule implies
+    # every one of them converts one stat into another, and the 48 come in 12
+    # pairs, each carrying both rarities in both gift families (a `_2`
+    # 'Blighted Gift' row sits beside its 'Corrupted Gift' half) — the shape
+    # the rule implies
     halves: dict[tuple[str, str], set[str]] = {}
+    sizes: dict[tuple[str, str], int] = {}
     for it in typed:
         stats = it.get("stats") or []
         adds = [s for s in stats if int(s.get("v") or 0) > 0]
@@ -166,9 +170,12 @@ def test_the_station_takes_one_type_and_one_offering_per_gift():
         assert adds and drains, f"{it.get('id')} is not a conversion pair"
         pair = (str(drains[0].get("n")), str(adds[0].get("n")))
         halves.setdefault(pair, set()).add(str(it.get("rarity")))
+        sizes[pair] = sizes.get(pair, 0) + 1
     assert len(halves) == 12, f"the sheet's conversions changed: {sorted(halves)}"
     assert all(len(r) == 2 for r in halves.values()), (
         f"a conversion lost a rarity half: {[p for p, r in halves.items() if len(r) != 2]}")
+    assert set(sizes.values()) == {4}, (
+        f"a conversion lost a gift family: {sorted(sizes.items())}")
 
 
 def test_luck_buffs_are_the_five_sheet_buffs_with_the_games_labels():

@@ -69,11 +69,15 @@ class _PlayerRowWidget(QtWidgets.QFrame):
                                     QtWidgets.QSizePolicy.Preferred)
         name_row.addWidget(self.name_lbl, 1)
 
-        # Death indicator: a skull shown while this player is dead/down.
-        self.dead_lbl = QtWidgets.QLabel("☠")
+        # Death indicator: a skull shown while this player is dead/down. The
+        # atlas skull, NOT the U+2620 glyph: no installed font carries that
+        # character (measured false for Roboto Condensed, Segoe UI Symbol and
+        # Segoe UI), so the typed skull painted a missing-glyph box.
+        self.dead_lbl = IconTile(14)
+        # no accent ring: the sprite is already the red bone, and the ring
+        # behind it filled the sockets at this size (a solid red blob)
+        self.dead_lbl.set_marker("skull", None, outlined=True)
         self.dead_lbl.setVisible(False)
-        self.dead_lbl.setStyleSheet(
-            f"font-size: 11px; font-weight: 800; color: {theme.DANGER};")
         name_row.addWidget(self.dead_lbl, 0)
 
         self.cls_lbl = QtWidgets.QLabel("")

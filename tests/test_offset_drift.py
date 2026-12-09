@@ -409,13 +409,13 @@ def test_config_falls_back_to_constants_without_a_type_layout():
     player = hb.make_instance("ent.Hero")
     proc.put_u64(player + OFF_GAMELAYER, gl)
     cfg = hb.make_instance("st.Config")
-    proc.put_u64(cfg + OFF_CONFIG_MAPID, hb.make_string("POI_Forest_Z1"))
+    proc.put_u64(cfg + OFF_CONFIG_MAPID, hb.make_string("R1_POI_ManfishRuins_Z1"))
     box = hb.alloc(0x10)
     proc.put_i32(box + OFF_BOX_VALUE, 0)
     proc.put_u64(cfg + OFF_CONFIG_DIFFICULTY, box)
     proc.put_u64(gl + OFF_CONFIG_CANDIDATES[0], cfg)
     scene = Scene(proc, Hl(proc))
-    assert scene.map_id(player) == "POI_Forest_Z1"
+    assert scene.map_id(player) == "R1_POI_ManfishRuins_Z1"
     assert scene.difficulty(player) == 0
     assert scene._cfg_off == OFF_CONFIG_CANDIDATES[0]
 

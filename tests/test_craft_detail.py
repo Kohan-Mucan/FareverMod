@@ -104,11 +104,11 @@ def test_recipe_card_button_stylesheets_are_balanced():
 
 
 def test_heavy_raw_material_gets_collapsible_groups():
-    """A raw material with many drop sources (Strange Spores in Vessel
-    Potion, 27 sources) renders the same one-line-vs-collapsible kind
+    """A raw material with many drop sources (the Strange Spores in
+    Vessel Potion) renders the same one-line-vs-collapsible kind
     groups as the items Drops From — but farmability-first: CHEST sources
     are dropped from the craft hints (one-time RNG opens aren't a
-    repeatable farm), so only the 'GATHER · 19 ▾' block remains, collapsed
+    repeatable farm), so only the GATHER block remains, collapsed
     by default so the card stays compact; short-list materials (Vial,
     Veiled Wing) keep the compact '← source · spots' line instead."""
     r = idata.recipe("VesselPotion")
@@ -122,14 +122,27 @@ def test_heavy_raw_material_gets_collapsible_groups():
                                   opener=lambda i: None)
     host.show()
     try:
+        from farever_companion.ui.pages.craft.queue import (
+            _craft_material_sources)
+        from farever_companion.ui.pages.items.drops import _deduped_drops
+
+        def source_rows(item_id: str, kind: str) -> list[dict]:
+            """A material's drop rows of one kind, as the card reads
+            them (chest sources dropped, no name dedupe)."""
+            return [d for d in
+                    _craft_material_sources(idata.shown_drops(item_id))
+                    if d["kind"] == kind]
+
         lbls = [l.text() for l in host.findChildren(QtWidgets.QLabel)
                 if l.text()]
         btns = [b.text() for b in host.findChildren(QtWidgets.QPushButton)
                 if b.text()]
-        # the heavy material's sources are a collapsible GATHER group —
-        # chests are gone from the hints
+        # the heavy material's sources are a collapsible GATHER group
+        # (chests are gone from the hints), counted from its own rows
         assert not any(b.startswith("CHESTS") for b in btns), btns
-        assert any(b.startswith("GATHER · 19") and b.endswith("▾")
+        gather_n = len(source_rows("StrangeSpores", "gatherable"))
+        assert gather_n > 1, gather_n
+        assert any(b.startswith(f"GATHER · {gather_n}") and b.endswith("▾")
                    for b in btns), btns
         # the short-list material (Vial) keeps the compact summary line
         inline = [t for t in lbls if t.startswith("← ")]
@@ -137,14 +150,8 @@ def test_heavy_raw_material_gets_collapsible_groups():
         # Veiled Wing is no longer boss-only: its farmable mobs render in
         # a collapsible MOBS group (the faction groups + the boss + the
         # Nightmare units are all in there, hidden until the header is
-        # clicked). The count is derived from the drop table rather than
-        # hardcoded — the Phrixes/Nightmare sources joined it since this
-        # hint was written, and they'll keep moving
-        from farever_companion.ui.pages.craft.queue import _craft_material_sources
-        from farever_companion.ui.pages.items.drops import _deduped_drops
-        mob_rows = [d for d in _deduped_drops(
-            _craft_material_sources(idata.shown_drops("VeiledWing")))
-            if d["kind"] == "unit"]
+        # clicked)
+        mob_rows = _deduped_drops(source_rows("VeiledWing", "unit"))
         assert mob_rows, "Veiled Wing should still carry mob sources"
         assert any(b.startswith(f"MOBS · {len(mob_rows)}") and b.endswith("▾")
                    for b in btns), (len(mob_rows), btns)
@@ -152,7 +159,7 @@ def test_heavy_raw_material_gets_collapsible_groups():
         # the collapsible group starts collapsed (names hidden) and a
         # header click reveals it
         head = next(b for b in host.findChildren(QtWidgets.QPushButton)
-                    if b.text().startswith("GATHER · 19"))
+                    if b.text().startswith(f"GATHER · {gather_n}"))
         flow = head.parentWidget().layout().itemAt(1).widget()
         assert not flow.isVisible()
         head.click()
@@ -898,6 +905,8 @@ def test_queue_is_own_tab_and_job_chips_filter():
             v.setSpacing(16)
             return page, v
 
+    n_all = len(idata.recipes())
+    n_bs = sum(1 for r in idata.recipes() if r["job"] == "Blacksmith")
     d = _Dummy()
     page = d._page_craft()
     win = QtWidgets.QMainWindow()
@@ -922,12 +931,12 @@ def test_queue_is_own_tab_and_job_chips_filter():
         # every recipe tile is in the list; the browse view is flat — the
         # per-job group bars exist but stay hidden until a search runs
         rows = [d._craft_list.item(i) for i in range(d._craft_list.count())]
-        assert sum(1 for li in rows if li.data(cdetail.DATA_ROLE)) == 190
+        assert sum(1 for li in rows if li.data(cdetail.DATA_ROLE)) == n_all
         assert any(li.data(cdetail.HEADER_ROLE) for li in rows)
         # only the default job's recipes are visible
         vis = [li for li in rows if not li.isHidden()
                and li.data(cdetail.DATA_ROLE)]
-        assert len(vis) == 22
+        assert len(vis) == n_bs
         assert all(li.data(cdetail.DATA_ROLE)["job"] == "Blacksmith"
                    for li in vis)
         vis_headers = [li for li in rows
@@ -939,7 +948,7 @@ def test_queue_is_own_tab_and_job_chips_filter():
             QtWidgets.QApplication.processEvents()
         vis = [li for li in rows if not li.isHidden()
                and li.data(cdetail.DATA_ROLE)]
-        assert len(vis) == 190
+        assert len(vis) == n_all
         assert d._craft_job == ""
         assert not any(c.isChecked() for c in d._craft_chip_btns.values())
         # clicking the chip again re-applies the Blacksmith filter
@@ -948,7 +957,7 @@ def test_queue_is_own_tab_and_job_chips_filter():
             QtWidgets.QApplication.processEvents()
         vis = [li for li in rows if not li.isHidden()
                and li.data(cdetail.DATA_ROLE)]
-        assert len(vis) == 22
+        assert len(vis) == n_bs
         assert d._craft_job == "Blacksmith"
         # back to ALL for the per-job sort + header-order checks below
         d._craft_chip_btns["Blacksmith"].click()
@@ -956,7 +965,7 @@ def test_queue_is_own_tab_and_job_chips_filter():
             QtWidgets.QApplication.processEvents()
         vis = [li for li in rows if not li.isHidden()
                and li.data(cdetail.DATA_ROLE)]
-        assert len(vis) == 190
+        assert len(vis) == n_all
         # no level chips — the grid auto-sorts highest level first within
         # each job (the data layer sorts), so a job filter keeps that order
         assert not hasattr(d, "_craft_level_btns")
@@ -1028,13 +1037,15 @@ def test_recipe_list_is_the_default_view():
     try:
         for _ in range(6):
             QtWidgets.QApplication.processEvents()
+        n_all = len(idata.recipes())
+        n_bs = sum(1 for r in idata.recipes() if r["job"] == "Blacksmith")
         assert d._craft_list.viewMode() == QtWidgets.QListView.ListMode
         assert not d._craft_list.isWrapping()
         assert d._craft_list.iconSize().width() == cdetail.LIST_ICON
         assert not hasattr(d, "_btn_craft_grid")
         assert not hasattr(d, "_btn_craft_list")
         rows = [d._craft_list.item(i) for i in range(d._craft_list.count())]
-        assert sum(1 for li in rows if li.data(cdetail.DATA_ROLE)) == 190
+        assert sum(1 for li in rows if li.data(cdetail.DATA_ROLE)) == n_all
         assert any(li.data(cdetail.HEADER_ROLE) for li in rows)
         assert all(li.isHidden() for li in rows
                    if li.data(cdetail.HEADER_ROLE))
@@ -1045,7 +1056,7 @@ def test_recipe_list_is_the_default_view():
         # job chip), and the chip toggles back to ALL
         vis = [li for li in rows if not li.isHidden()
                and li.data(cdetail.DATA_ROLE)]
-        assert len(vis) == 22
+        assert len(vis) == n_bs
         assert all(li.data(cdetail.DATA_ROLE)["job"] == "Blacksmith"
                    for li in vis)
         d._craft_chip_btns["Blacksmith"].click()
@@ -1053,7 +1064,7 @@ def test_recipe_list_is_the_default_view():
             QtWidgets.QApplication.processEvents()
         vis = [li for li in rows if not li.isHidden()
                and li.data(cdetail.DATA_ROLE)]
-        assert len(vis) == 190
+        assert len(vis) == n_all
     finally:
         win.close()
 
@@ -1086,12 +1097,13 @@ def test_search_shows_job_group_headers():
         for _ in range(6):
             QtWidgets.QApplication.processEvents()
         rows = [d._craft_list.item(i) for i in range(d._craft_list.count())]
+        n_bs = sum(1 for r in idata.recipes() if r["job"] == "Blacksmith")
         # the default Blacksmith filter is a flat list — no visible bars
         assert all(li.isHidden() for li in rows
                    if li.data(cdetail.HEADER_ROLE))
         vis = [li for li in rows if not li.isHidden()
                and li.data(cdetail.DATA_ROLE)]
-        assert len(vis) == 22
+        assert len(vis) == n_bs
         # searching brings the group split back, the selected job leading
         d._craft_search.setText("copper")
         for _ in range(6):
@@ -1117,7 +1129,7 @@ def test_search_shows_job_group_headers():
                    if li.data(cdetail.HEADER_ROLE))
         vis = [li for li in rows if not li.isHidden()
                and li.data(cdetail.DATA_ROLE)]
-        assert len(vis) == 22
+        assert len(vis) == n_bs
     finally:
         win.close()
 
@@ -1147,6 +1159,8 @@ def test_search_bypasses_job_filter_and_leads_selected_group():
     try:
         for _ in range(6):
             QtWidgets.QApplication.processEvents()
+        n_all = len(idata.recipes())
+        n_jw = sum(1 for r in idata.recipes() if r["job"] == "Jeweller")
         # select Jeweller, then search 'copper' — Blacksmith (8) +
         # Jeweller (2): the query escapes the chip and finds both jobs
         d._craft_chip_btns["Jeweller"].click()
@@ -1175,7 +1189,7 @@ def test_search_bypasses_job_filter_and_leads_selected_group():
         rows = [d._craft_list.item(i) for i in range(d._craft_list.count())]
         vis = [li for li in rows if not li.isHidden()
                and li.data(cdetail.DATA_ROLE)]
-        assert len(vis) == 40        # the full Jeweller job, filter back
+        assert len(vis) == n_jw      # the full Jeweller job, filter back
         assert all(li.data(cdetail.DATA_ROLE)["job"] == "Jeweller"
                    for li in vis)
         headers = [li for li in rows if li.data(cdetail.HEADER_ROLE)]
@@ -1188,7 +1202,7 @@ def test_search_bypasses_job_filter_and_leads_selected_group():
             QtWidgets.QApplication.processEvents()
         vis = [li for li in rows if not li.isHidden()
                and li.data(cdetail.DATA_ROLE)]
-        assert len(vis) == 190
+        assert len(vis) == n_all
     finally:
         win.close()
 

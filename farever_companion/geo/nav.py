@@ -64,6 +64,26 @@ def ground_view_phi(M, px: float, py: float, pz: float) -> float | None:
     return math.pi / 2 - alpha
 
 
+def live_view_phi(M=None, xyz=None, cam_yaw=None,
+                  heading=None) -> float:
+    """The live view rotation for this frame — the ONE phi call.
+
+    Prefer the camera matrix's exact ground view (`ground_view_phi`) when the
+    matrix and the player position both read; fall back to the free-look
+    camera yaw / movement heading (`view_phi`). The tracker's needle, the
+    minimap's rotation and the HUDs' «/» row cues all call this, instead of
+    each spelling the matrix-or-fallback choice out itself — the tracker used
+    to skip the matrix entirely, so its needle could turn differently from
+    the map under the same camera.
+    """
+    phi = None
+    if M is not None and xyz is not None and None not in xyz:
+        phi = ground_view_phi(M, *xyz)
+    if phi is not None:
+        return phi
+    return view_phi(cam_yaw, heading)
+
+
 GROUND_SQUASH_DEFAULT = 0.55    # when the camera pitch can't be read
 GROUND_SQUASH_MIN = 0.20        # never collapse to a line near the horizon
 GROUND_SQUASH_MAX = 0.98

@@ -1956,3 +1956,29 @@ def test_the_meter_timer_ticks_on_the_wall_clock_but_rates_do_not(ov):
     row = ov._row_widgets["Me (You)"]
     assert row.total_lbl.text().startswith("100"), row.total_lbl.text()
     assert "DPS" in row.total_lbl.text()
+
+
+def test_the_death_skull_is_drawn_not_a_typed_glyph(_qapp):
+    """The dead row's skull must be drawn art, not the U+2620 character.
+
+    No installed font carries U+2620 (measured False for Roboto Condensed,
+    Segoe UI Symbol and Segoe UI), so the old typed skull painted a
+    missing-glyph box. The row now draws the minimap atlas's skull sprite,
+    the same art the map uses for the local corpse.
+    """
+    from PySide6 import QtGui
+
+    from farever_companion.data import icons
+    from farever_companion.ui.overlays.dps.rows import _PlayerRowWidget
+
+    assert icons.has_icon("minimap", "skull"), "the atlas must carry the skull"
+    row = _PlayerRowWidget("Brit", False)
+    try:
+        row.set_dead(True)
+        img = row.dead_lbl.grab().toImage().convertToFormat(
+            QtGui.QImage.Format_ARGB32)
+        n = sum(1 for y in range(img.height()) for x in range(img.width())
+                if img.pixelColor(x, y).alpha() > 60)
+        assert n > 20, f"the skull painted {n} px"
+    finally:
+        row.deleteLater()

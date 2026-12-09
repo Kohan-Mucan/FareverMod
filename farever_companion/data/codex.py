@@ -723,9 +723,9 @@ def resolve_locations(uid: str, dungeon_hint: str | None = None,
     card's own compiled entry — never the currently open tab, so a cross-region
     search result keeps its own region). `enemies_data()`
     also collapses a mob the game lists under several zone tabs into one row, so
-    a shared mob (`Elemental_Z2W_Lava`: a Z2 world spawn, and a member of the
-    Z4 dungeon Ismud's Hot Springs) refilled its Z4 card from the world scan
-    with its 29 Z2 cave spawns. The tab's own order entry keeps only its
+    a shared mob (`Swarowl_Bat_Z4W`: a Z4 world spawn, and a member of the
+    Gustwind Canyon dungeon) refilled its dungeon card from the world scan
+    with those open-world spawns. The tab's own order entry keeps only its
     zone's rows, so a card reads that and stays empty when its zone has no
     recorded spawn rather than borrowing another region's.
     """
@@ -867,6 +867,20 @@ def resolve_locations(uid: str, dungeon_hint: str | None = None,
         # The per-dungeon entry (selected by the click hint) is the source of
         # truth for the name — unit_to_dungeon_map is last-wins for shared mobs.
         d_name = item.get("dungeon_name") or item.get("type") or ""
+
+        # ...and it is the source of truth for the DUNGEON as well. A boss two
+        # dungeons share (`Yetina` heads BOTH Yetina's Den and Crystalline
+        # Galleries) collapses to whichever row loaded last, so this map's id
+        # and in-game name belonged to the SIBLING dungeon — and those are
+        # entrance-POI search keys below. The Yetina's Den row therefore
+        # matched Crystalline Galleries' gate, and the Dungeon List showed two
+        # rows tracking one entrance. Resolve the clicked dungeon by its own
+        # name so only ITS POI can match; a dungeon the world scan has no
+        # entrance for then resolves to no location instead of borrowing one.
+        if dungeon_hint:
+            hinted = dungeons.get_dungeon_info(dungeon_hint)
+            if hinted is not None:
+                d_info = hinted
 
         d_loc = item.get("dungeon_loc")
         if isinstance(d_loc, dict) and "x" in d_loc and "y" in d_loc:
@@ -1093,7 +1107,7 @@ def _dungeon_rosters() -> list[tuple[dict, list[str], str]]:
                 owner = rifts[0]
                 dname = owner.get("name")
             else:
-                dname = names.humanize(re.sub(r"^POI_", "", d.get("id") or ""))
+                dname = names.poi_label(d.get("id") or "")
                 if not dname:
                     continue
         # A row that also lists its own boss as a mob (the game-file

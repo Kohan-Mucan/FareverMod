@@ -88,6 +88,18 @@ def boss_of(session: CombatSession) -> str:
 #: The difficulties the game actually reports (see `_session_from_dict`).
 _DIFFICULTIES = ("normal", "hard", "heroic")
 
+#: Boss names that belong to a Rift. A rift ships ONE version, so it has no
+#: Normal/Veteran/Heroic to record: a saved rift log with no difficulty must
+#: not be badged UNKNOWN, because nothing is missing. The two rift bosses are
+#: the only names that carry these words.
+_RIFT_NAME_KEYS = ("maat", "shaarlize")
+
+
+def is_rift_boss(name: str) -> bool:
+    """True for a Rift boss name or file label (underscored or spaced)."""
+    low = (name or "").replace("_", " ").lower()
+    return any(key in low for key in _RIFT_NAME_KEYS)
+
 #: Separator inside a rollup key. A JSON key must be a string, and a boss name
 #: can hold spaces, punctuation and the crown emblem, so the join has to use a
 #: character no name can contain - a control character.

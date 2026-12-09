@@ -109,7 +109,10 @@ def summary_line(summary: dict | None) -> str:
     if duration > 0.0:
         parts.append(f"{int(duration // 60):02d}:{duration % 60:02.0f}")
     if summary.get("has_failure"):
-        parts.append("\u2620")
+        # `×`, not the U+2620 skull: no installed font carries that glyph
+        # (measured False for Roboto Condensed, Segoe UI Symbol and Segoe UI),
+        # so the row painted a missing-glyph box instead of a mark.
+        parts.append("\u00d7")
     return " \u00b7 ".join(parts)
 
 

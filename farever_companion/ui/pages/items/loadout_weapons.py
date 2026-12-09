@@ -496,7 +496,9 @@ class LoadoutWeaponsMixin:
 
     def _update_weapon_ench_line(self, box: QtWidgets.QFrame, iid: str, slot_idx: int) -> None:
         """Show DemonGearUpgrade conversions matching the weapon's ratings
-        (Enchants tab data). Arsenal applies augments at 50% like stats."""
+        (Enchants tab data). Every trade exists in both gift families, so
+        its Corrupted and Blighted Rare gains print side by side.
+        Arsenal applies augments at 50% like stats."""
         lbl = getattr(box, "_ench_lbl", None)
         if lbl is None:
             return
@@ -506,25 +508,49 @@ class LoadoutWeaponsMixin:
                      if (c.get("source") or "") in ratings]
         except Exception:
             convs = []
-        if not convs:
-            lbl.hide()
-            return
-        parts = []
-        for c in convs[:3]:
-            try:
-                val = (c.get("rare") or {}).get("value", 20)
-                parts.append(f"{c['source']}→{c['target']} +{val}")
-            except Exception:
-                continue
-        if not parts:
-            lbl.hide()
-            return
-        extra = f" +{len(convs) - 3} more" if len(convs) > 3 else ""
         half = " · 50% on Arsenal" if slot_idx == 3 else ""
+        text = ench_hint_text(convs, half)
+        if not text:
+            lbl.hide()
+            return
         # set_full, not setText: ElideLabel re-elides from its cached full
         # text on resize, so a plain setText would be wiped on the next pass
-        lbl.set_full(f"🔄 {' · '.join(parts)}{extra}{half}")
+        lbl.set_full(text)
         lbl.show()
+
+
+_FAMILY_ORDER = {"corrupted": 0, "blighted": 1}
+
+
+def ench_hint_text(convs, suffix: str = "", limit: int = 3) -> str:
+    """The weapon card's 🔄 line, one entry per TRADE.
+
+    A trade ships in both gift families — the Corrupted ids and the
+    `_2` Blighted twins — at different sizes, so the entry states the
+    Rare gain of each (`Fervor→Critical +20/+32`, Corrupted first).
+    Repeating the trade once per family would push the rest off the
+    210 px elided label; quoting one family would hide the size the
+    player may actually own. `suffix` carries the Arsenal note.
+    Returns "" when no conversion matches.
+    """
+    trades: dict[tuple[str, str], list[dict]] = {}
+    for c in convs or ():
+        try:
+            key = (c["source"], c["target"])
+        except (KeyError, TypeError):
+            continue
+        trades.setdefault(key, []).append(c)
+    parts = []
+    for (src, tgt), fams in list(trades.items())[:limit]:
+        fams = sorted(fams, key=lambda c: _FAMILY_ORDER.get(
+            c.get("family"), 9))
+        vals = "/".join(
+            f"+{(c.get('rare') or {}).get('value', 20)}" for c in fams)
+        parts.append(f"{src}→{tgt} {vals}")
+    if not parts:
+        return ""
+    extra = f" +{len(trades) - limit} more" if len(trades) > limit else ""
+    return f"🔄 {' · '.join(parts)}{extra}{suffix}"
 
 
 _GEAR_SLOT_NAMES = (

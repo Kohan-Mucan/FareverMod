@@ -5,6 +5,7 @@ database page (scrolls / gems / conversions). Covers the category tabs,
 the Stat chip filter, and the card visibility rules.
 """
 import os
+import re
 
 import pytest
 
@@ -18,6 +19,7 @@ from farever_companion.ui import components as C  # noqa: E402
 from farever_companion.ui import theme  # noqa: E402
 from farever_companion.ui.pages.craft.detail import CraftDetailMixin  # noqa: E402
 from farever_companion.ui.pages.items import ItemPageMixin, support  # noqa: E402
+from farever_companion.ui.pages.items import enchants_rows  # noqa: E402
 
 
 def _data_present() -> bool:
@@ -66,7 +68,64 @@ def _page():
     page = p._page_gear()
     QtWidgets.QVBoxLayout(p).addWidget(page)
     p.show()
+    # the page builds one tab's table at a time; these tests read across
+    # all of them, so show each tab once here (which builds its card)
+    p._items_ensure_enchants()
+    for tab in ("Scrolls", "Conversions", "Elixirs", "Food", "Infusions",
+                "Augments", "Upgrades", "Gems"):
+        p._ench_tabs._btns[tab].click()
     return p
+
+
+def _granting(pool: list[dict], stat: str) -> list[dict]:
+    """The pool's items whose authored stats name `stat` — the page's own
+    stat-filter rule for the crafting cards."""
+    return [it for it in pool
+            if any(s["n"] == stat for s in (idata.own_stats(it) or []))]
+
+
+def _matching(pool: list[dict], q: str) -> list[dict]:
+    """The pool's items the card's search keeps for `q`: name, job,
+    materials or granted stat, built the way `_ench_food_matches` does."""
+    out = []
+    for it in pool:
+        r = idata.recipe(it["id"]) or {}
+        hay = " ".join([it.get("name") or "", r.get("job_name") or "",
+                        *[m["name"] for m in r.get("materials") or []],
+                        *[s["n"] for s in (idata.own_stats(it) or [])]])
+        if q in hay.lower():
+            out.append(it)
+    return out
+
+
+def _stat_chips(pool: list[dict]) -> int:
+    """Positive stat chips the Augments card renders: one per positive
+    authored stat. The corrupted scrolls now carry their stamped affixes
+    too (a positive and a negative one), so their + trade counts the same
+    way as any other row's."""
+    corrupt = {c["item"] for c in idata.corrupted_scrolls()}
+    n = 0
+    for it in pool:
+        own = idata.own_stats(it) or []
+        n += (sum(1 for s in own if s["v"] > 0) if own
+              else int(it["id"] in corrupt))
+    return n
+
+
+def _crafted(item_type: str = "", prefixes: tuple = ()) -> list[dict]:
+    """The compiled recipe pool behind an Enchants card: the items a
+    compiled recipe crafts, of `item_type` or with an id starting with one
+    of `prefixes`. Read from the data so a refresh moves the pool and the
+    card assertions below it keep describing the same card."""
+    out = []
+    for it in idata.items():
+        iid = it.get("id") or ""
+        if not idata.recipe(iid):
+            continue
+        if (item_type and (it.get("type") or "") == item_type) or \
+                (prefixes and iid.startswith(prefixes)):
+            out.append(it)
+    return out
 
 
 def test_items_page_has_enchants_tab():
@@ -77,6 +136,39 @@ def test_items_page_has_enchants_tab():
     # the body stack holds one page per tab: Gear + Loadout + Enchants + Farm
     assert p._items_body.currentWidget() is p._items_browse
     assert p._items_body.count() == 4
+
+
+def test_enchants_builds_only_the_tab_in_front():
+    """First open pays for the visible card only: the other eight tables
+    build when their tab is picked, not up front."""
+    p = _Page()
+    page = p._page_gear()
+    QtWidgets.QVBoxLayout(p).addWidget(page)
+    p.show()
+    p._items_set_mode("Enchants")
+    assert p._ench_tabs.currentText() == "Gems"
+    assert p._ench_gems_lay.count()             # the visible card is built
+    assert not p._ench_scrolls_lay.count()
+    assert not p._ench_augments_lay.count()
+    p._ench_tabs._btns["Scrolls"].click()
+    assert p._ench_scrolls_lay.count()          # built on first show
+    assert not p._ench_augments_lay.count()
+
+
+def test_enchants_warms_the_augments_card_without_switching_tabs():
+    """The heaviest card is built in the tick after the first paint, so its
+    first click does not pay the table build — and the page stays on Gems."""
+    p = _Page()
+    page = p._page_gear()
+    QtWidgets.QVBoxLayout(p).addWidget(page)
+    p.show()
+    p._items_set_mode("Enchants")
+    assert not p._ench_augments_lay.count()      # lazy until warmed/shown
+    assert p._ench_augments_card.isHidden()
+    p._ench_warm()
+    assert p._ench_augments_lay.count()
+    assert p._ench_tabs.currentText() == "Gems"
+    assert p._ench_augments_card.isHidden()      # warmed, not displayed
 
 
 def test_enchants_mode_swaps_body_and_renders_database():
@@ -93,7 +185,7 @@ def test_enchants_mode_swaps_body_and_renders_database():
     assert scrolls and gems and convs
     assert _counts(p)["SCROLLS"] == len(scrolls) + len(p._ench_corrupt)
     assert _counts(p)["GEMS"] == len(gems)
-    assert _counts(p)["CONVERSIONS"] == len(convs)
+    assert _counts(p)["CONVERSIONS"] == len(_conv_trades(p))
 
     stats = _filter_stats(p)
     assert stats, "no stats to filter by"
@@ -107,14 +199,14 @@ def test_enchants_stat_filter_narrows_and_reclick_clears():
     p = _page()
     p._items_set_mode("Enchants")
     stats = _filter_stats(p)
-    stat = next(s for s in stats if s in p._ench_scrolls)
+    stat = next(s for s in stats
+                if any(r["stat"] == s for r in p._ench_scrolls))
     idx = stats.index(stat) + 1                 # +1 for the All stats chip
     p._ench_stat.setCurrentIndex(idx)
     assert p._ench_stat.currentData() == stat
 
-    if stat in p._ench_scrolls:
-        assert len(p._ench_scrolls) > 0         # unfiltered set intact
-    scrolls = {s for s in p._ench_scrolls if s == stat}
+    assert p._ench_scrolls                   # unfiltered set intact
+    scrolls = [r for r in p._ench_scrolls if r["stat"] == stat]
     corrupt = [c for c in p._ench_corrupt
                if stat in (c["stat"], c["penalty"])]
     assert _counts(p)["SCROLLS"] == len(scrolls) + len(corrupt)
@@ -125,12 +217,12 @@ def test_enchants_stat_filter_narrows_and_reclick_clears():
     assert _counts(p)["SCROLLS"] == \
         len(p._ench_scrolls) + len(p._ench_corrupt)
     assert _counts(p)["GEMS"] == len(p._ench_gems)
-    assert _counts(p)["CONVERSIONS"] == len(p._ench_convs)
+    assert _counts(p)["CONVERSIONS"] == len(_conv_trades(p))
 
 
 def test_enchants_stat_chips_show_tab_counts():
     """The Stat chips carry the matching-row count for the ACTIVE tab —
-    'Strength · 10' on Augments — and a stat with nothing on the tab is
+    'Strength · 18' on Augments — and a stat with nothing on the tab is
     HIDDEN ('· 0' chips drop out instead of cluttering the row). The
     chip DATA stays the bare stat name, so filtering is untouched;
     switching tabs relabels and re-hides the chips."""
@@ -142,9 +234,9 @@ def test_enchants_stat_chips_show_tab_counts():
         return next(b for b in p._ench_stat.findChildren(
             QtWidgets.QPushButton) if b.text().startswith(stat))
 
-    # Augments: ten rows grant Strength (the +2 scroll, the corrupted
-    # +4 trade, the HANDS formulas, the plates and embroideries)
-    assert _chip("Strength").text() == "Strength · 10"
+    # Augments: eighteen rows grant Strength (the +7 scroll, the corrupted
+    # +7 trade, the HANDS formulas, the plates and embroideries)
+    assert _chip("Strength").text() == "Strength · 18"
     assert _chip("Strength").isVisible()
     assert p._ench_stat.currentData() == ""   # data still the bare name
     # the Gems tab shows what's actually there — gems grant only the
@@ -152,7 +244,7 @@ def test_enchants_stat_chips_show_tab_counts():
     # chip is hidden rather than reading '· 0'
     p._ench_tabs._btns["Gems"].click()
     assert not _chip("Strength").isVisible()
-    assert _chip("Critical").text() == "Critical · 10"
+    assert _chip("Critical").text() == "Critical · 13"
     assert _chip("Critical").isVisible()
     # an ACTIVE pick stays visible even at '· 0' — the gear page's
     # ENCHANTS chip jumps here pre-filtered, and the pick must survive
@@ -168,6 +260,12 @@ def test_enchants_stat_chips_show_tab_counts():
     assert not _chip("Strength").isVisible()         # then it hides
 
 
+def _conv_trades(p) -> set:
+    """The conversion card's TRADES: one per stat pair, however many
+    gifts the scan sells for it (both families, both sizes)."""
+    return {(c["source"], c["target"]) for c in p._ench_convs}
+
+
 def _counts(p) -> dict:
     """The filtered totals the refilter stores — {'SCROLLS': n, 'GEMS':
     n, 'CONVERSIONS': n} (the old top count tag is gone, but the page
@@ -181,9 +279,10 @@ def test_enchants_search_filters_scrolls_by_stat():
     restores the full database."""
     p = _page()
     p._items_set_mode("Enchants")
-    stat = next(iter(sorted(p._ench_scrolls)))     # Dexterity
+    stat = sorted({r["stat"] for r in p._ench_scrolls})[0]     # Dexterity
     p._ench_search.setText(stat)
-    assert _counts(p)["SCROLLS"] == 1 + sum(
+    # both plain tiers match the stat, plus its corrupted trade
+    assert _counts(p)["SCROLLS"] == 2 + sum(
         1 for c in p._ench_corrupt if c["stat"] == stat)
     p._ench_search.clear()
     assert _counts(p)["SCROLLS"] == len(p._ench_scrolls) + len(p._ench_corrupt)
@@ -205,105 +304,112 @@ def test_conversion_matrix_splits_rows_and_columns_by_stat():
     """The conversion card is a DEDUPLICATED MATRIX: rows are the stat
     given up, the four columns the stat gained (short names, no repeated
     numbers), and each stat pair is ONE marker cell — '↘' that the
-    conversion exists, '↑' on the diagonal (no self-trade). Every trade
-    is identical, so the numbers appear exactly once — in the corner
-    line, which names the axes AND shows the active rarity's gain /
-    loss. The markers are inert (no click-through), and the top line is
-    closed: the WEAPON badge and the EPIC / RARE swap chips sit
-    together on the left."""
+    conversion exists, '↑' on the diagonal (no self-trade). The
+    markers are inert (no click-through).
+
+    The left column is the gift list, not a control: the twelve pairs are
+    the same in every gift, so the card states each gift's trade once
+    instead of flipping a family whose matrix would redraw identically."""
     p = _page()
     p._items_set_mode("Enchants")
     c = p._ench_convs[0]
     assert c["source"] == "Critical" and c["target"] == "Armor Penetration"
     grid = _grid(p._ench_convs_lay)
-    # the axes: the given-up stat column + the 4 gained-stat columns
-    assert grid.columnCount() == 5
-    assert grid.rowCount() == 6      # closed top line + header + 4 stats
-    # the closed top line spans the full width — nothing spread right
-    top = grid.itemAtPosition(0, 0).widget()
-    assert grid.itemAtPosition(0, 4).widget() is top
-    assert any(lb.text() == "WEAPON" for lb in top.findChildren(
-        QtWidgets.QLabel))           # the badge, not a text label
-    cht = top.findChildren(QtWidgets.QPushButton)
-    assert [ch.text() for ch in cht] == ["EPIC", "RARE"]
-    assert theme.rarity_color("Epic") in cht[0].styleSheet()   # live
-    assert theme.rarity_color("Rare") not in cht[1].styleSheet()  # dim
-    # the header row: the corner names the axes AND carries the active
-    # rarity's trade; each column carries its short stat name
+    # the WEAPON badge row, the header row and the four stat rows; the
+    # gift list, the given-up stat column, the 4 gained-stat columns and
+    # one empty column that takes the card's spare width
+    assert grid.rowCount() == 6
+    assert grid.columnCount() == 7
+    badge = grid.itemAtPosition(0, 0).widget()
+    assert badge.text() == "WEAPON"      # the slot badge above the list
+    # no family chips: the whole card holds no button
+    assert not p._ench_convs_card.findChildren(QtWidgets.QPushButton)
+    # the list runs down the left, under the badge
+    legend = grid.itemAtPosition(1, 0).widget()
+    assert grid.itemAtPosition(5, 0).widget() is legend
     targets = sorted({c["target"] for c in p._ench_convs})
     assert targets == ["Armor Penetration", "Critical", "Fervor",
                        "Magic Penetration"]
-    corner = grid.itemAtPosition(1, 0).widget()
-    assert [lb.text() for lb in corner.findChildren(QtWidgets.QLabel)] \
-        == ["GIVE UP ↓ / GAIN →", "+40", "−40"]
     for ci, (t, s) in enumerate(zip(
             targets, ["ARMOR PEN", "CRITICAL", "FERVOR", "MAGIC PEN"]),
-            start=1):
+            start=2):
         head = grid.itemAtPosition(1, ci).widget()
-        lbs = head.findChildren(QtWidgets.QLabel)
-        # plain names — the identical trade numbers live once in the
-        # corner line, not repeated beside every column
-        assert [lb.text() for lb in lbs] == [s], t
-    # row headers are the given-up stats; the diagonal is an '↑'
+        # plain names — the trade numbers live once in the gift list
+        assert head.text() == s, t
+    # row labels are the given-up stats under the SAME short names as
+    # the columns, one column in from the list; the diagonal is an '↑'
     rows = sorted({c["source"] for c in p._ench_convs})
     assert rows == targets
-    for ri, s in enumerate(rows, start=2):
-        assert grid.itemAtPosition(ri, 0).widget().text() == s
-        diag = grid.itemAtPosition(ri, ri - 1).widget()   # col == row
-        dl = diag.findChildren(QtWidgets.QLabel)
-        assert [lb.text() for lb in dl] == ["↑"]
+    heads = [grid.itemAtPosition(1, ci).widget().text()
+             for ci in range(2, 6)]
+    assert [grid.itemAtPosition(ri, 1).widget().text()
+            for ri in range(2, 6)] == heads
+    for ri in range(2, 6):
+        diag = grid.itemAtPosition(ri, ri).widget()   # col == row
+        assert diag.text() == "↑"
         # the diagonal reads blue, apart from the muted ↘ markers
-        assert theme.BLUE in dl[0].styleSheet()
+        assert theme.BLUE in diag.styleSheet()
     # every off-diagonal cell is ONE marker — the trade is identical
     # everywhere, so the numbers aren't repeated; the cell is inert
-    cell = grid.itemAtPosition(2, 2).widget()     # A.Pen → Critical
-    labels = cell.findChildren(QtWidgets.QLabel)
-    assert [lb.text() for lb in labels] == ["↘"]
+    cell = grid.itemAtPosition(2, 3).widget()     # A.Pen → Critical
+    assert cell.text() == "↘"
     assert cell.toolTip() == ""   # no mouse-over tooltips on the Items page
 
 
-def test_conversion_rarity_chips_swap_the_matrix():
-    """The EPIC / RARE chips are a swap — exactly one is live (Epic by
-    default), and clicking the other moves the highlight and switches
-    which rarity's gain / loss the corner line shows. The matrix's
-    markers stay put (every trade is identical, so the cells carry no
-    numbers to switch)."""
+def test_conversion_gift_list_states_each_gifts_trade():
+    """The left column lists every gift and the trade it buys: both
+    families, each with its Lesser (Rare) and Major (Epic) gift — the
+    December scan's Corrupted ±20 / ±40 and Blighted ±32 / ±64 — with
+    the numbers read from the rows themselves. The family is named once,
+    by its heading; the gift lines carry only what the heading does not
+    (Lesser / Major). The matrix is one grid of twelve pairs for all four
+    gifts, so the card carries no family state and no chip to set it."""
     p = _page()
     p._items_set_mode("Enchants")
-
-    def _marker():
-        return [lb.text() for lb in _grid(p._ench_convs_lay)
-                .itemAtPosition(2, 2).widget()
-                .findChildren(QtWidgets.QLabel)]
-
-    def _corner():
-        return [lb.text() for lb in _grid(p._ench_convs_lay)
-                .itemAtPosition(1, 0).widget()
-                .findChildren(QtWidgets.QLabel)]
-
-    def _chips():
-        top = _grid(p._ench_convs_lay).itemAtPosition(0, 0).widget()
-        return top.findChildren(QtWidgets.QPushButton)
-
-    # Epic is the default — its chip is live, the corner shows +40 −40
-    epic, rare = _chips()
-    assert theme.rarity_color("Epic") in epic.styleSheet()
-    assert theme.rarity_color("Rare") not in rare.styleSheet()
-    assert _marker() == ["↘"]
-    assert _corner() == ["GIVE UP ↓ / GAIN →", "+40", "−40"]
-    # clicking RARE moves the live highlight AND the corner's trade
-    rare.click()
-    epic, rare = _chips()
-    assert theme.rarity_color("Rare") in rare.styleSheet()
-    assert theme.rarity_color("Epic") not in epic.styleSheet()
-    assert _marker() == ["↘"]
-    assert _corner() == ["GIVE UP ↓ / GAIN →", "+20", "−20"]
-    # clicking EPIC swaps back
-    epic.click()
-    epic, rare = _chips()
-    assert theme.rarity_color("Epic") in epic.styleSheet()
-    assert theme.rarity_color("Rare") not in rare.styleSheet()
-    assert _corner() == ["GIVE UP ↓ / GAIN →", "+40", "−40"]
+    assert not hasattr(p, "_ench_conv_fam")
+    # both families and both sizes are in the pool: 24 gift rows, 12
+    # trades
+    assert len(p._ench_convs) == 24          # four gifts × twelve pairs
+    assert len(_conv_trades(p)) == 12
+    grid = _grid(p._ench_convs_lay)
+    legend = grid.itemAtPosition(1, 0).widget()
+    labels = legend.findChildren(QtWidgets.QLabel)
+    want, vals = [], []
+    for key in ("corrupted", "blighted"):
+        fam = [c for c in p._ench_convs if c["family"] == key]
+        v = [fam[0][s]["value"] for s in ("rare", "epic")]
+        vals += v
+        want += [key.upper(), "LESSER GIFT", f"+{v[0]}", f"−{v[0]}",
+                 "MAJOR GIFT", f"+{v[1]}", f"−{v[1]}"]
+    assert [lb.text() for lb in labels] == want
+    # the family word belongs to the heading, not to every line
+    for fam_key in ("CORRUPTED", "BLIGHTED"):
+        assert sum(1 for lb in labels if fam_key in lb.text()) == 1
+    # the Lesser gift is the brighter line, the Major one a step down
+    gift = {lb.text(): lb.styleSheet() for lb in labels
+            if lb.text().endswith("GIFT")}
+    assert theme.TEXT in gift["LESSER GIFT"]
+    assert theme.DIM not in gift["LESSER GIFT"]
+    assert theme.DIM in gift["MAJOR GIFT"]
+    assert theme.TEXT not in gift["MAJOR GIFT"]
+    # the numbers are their OWN columns at one size — the + and the −
+    # read straight down the block instead of trailing each name at its
+    # own width
+    gl = legend.layout()
+    assert isinstance(gl, QtWidgets.QGridLayout)
+    cols = {1: [], 2: []}
+    for i in range(gl.count()):
+        item = gl.itemAt(i)
+        if item is None or not isinstance(item.widget(), QtWidgets.QLabel):
+            continue
+        got = gl.getItemPosition(i)[1]
+        if got == 0:                 # a name, not a number
+            continue
+        cols.setdefault(got, []).append(item.widget().text())
+    assert cols[1] == [f"+{v}" for v in vals], cols[1]
+    assert cols[2] == [f"−{v}" for v in vals], cols[2]
+    # the markers did not move with the list: one per pair, still inert
+    assert grid.itemAtPosition(2, 3).widget().text() == "↘"
 
 
 def test_tables_stripe_alternate_rows():
@@ -337,7 +443,7 @@ def test_enchants_search_filters_conversions_by_stat():
     p._items_set_mode("Enchants")
     c = p._ench_convs[0]
     p._ench_search.setText(c["target"])
-    assert 0 < _counts(p)["CONVERSIONS"] <= len(p._ench_convs)
+    assert 0 < _counts(p)["CONVERSIONS"] <= len(_conv_trades(p))
 
 
 def test_enchants_search_filters_conversions_by_item_id():
@@ -352,9 +458,9 @@ def test_enchants_search_filters_conversions_by_item_id():
     p._ench_search.setText("rare_crittoap")
     assert _counts(p)["CONVERSIONS"] == 1
     p._ench_search.setText("demongearupgrade")
-    assert _counts(p)["CONVERSIONS"] == len(p._ench_convs)
+    assert _counts(p)["CONVERSIONS"] == len(_conv_trades(p))
     p._ench_search.clear()
-    assert _counts(p)["CONVERSIONS"] == len(p._ench_convs)
+    assert _counts(p)["CONVERSIONS"] == len(_conv_trades(p))
 
 
 def _gem_table_rows(p) -> list:
@@ -415,12 +521,25 @@ def _grid(lay) -> QtWidgets.QGridLayout:
     return got
 
 
+def _data_rows(grid: QtWidgets.QGridLayout) -> range:
+    """Row indices of a one-table card body's DATA rows.
+
+    The scrolls / elixirs / food tables open with a dim column header row
+    (NAME / LV / STATS or NAME / EFFECT / LV / STATS), flagged on the grid
+    as `headerRow`; the augments table has none, so it starts at 0.
+    """
+    return range(1 if grid.property("headerRow") else 0, grid.rowCount())
+
+
 def _grid_rows(lay) -> int:
-    """Row count of a card body that's ONE table (the augments card has no
-    column-header row, and neither do elixirs / food / the scrolls table)
-    - 0 when the body holds no table at all (an empty 'no rows match' card)."""
+    """Data-row count of a card body that's ONE table (the scrolls /
+    elixirs / food tables carry a dim column header row, which is not a
+    row of data; the augments table has none) - 0 when the body holds no table
+    at all (an empty 'no rows match' card)."""
     got = _find_grid(lay)
-    return got.rowCount() if got is not None else 0
+    if got is None:
+        return 0
+    return len(_data_rows(got))
 
 
 def _row_name(grid: QtWidgets.QGridLayout, r: int) -> str:
@@ -439,20 +558,29 @@ def _table_names(lay) -> list:
     """The clickable names of a one-table card body (elixirs / food) —
     the col-0 button texts, in row order."""
     grid = _grid(lay)
-    return [_row_name(grid, r) for r in range(grid.rowCount())]
+    return [_row_name(grid, r) for r in _data_rows(grid)]
+
+
+def _grant_text(w) -> str:
+    """A STATS cell's visible text — the grant is one rich-text label
+    ('+2 Vitality', '−4 Vitality'), '' when the row grants nothing."""
+    if not isinstance(w, QtWidgets.QLabel):
+        return ""
+    return re.sub(r"<[^>]+>", "", w.text())
 
 
 def _filter_stats(p) -> list:
     """Every stat the stat chips offer — the union of what the scrolls,
     gems, conversions and crafting consumables touch (mirrors the page's
     chip-set construction)."""
-    return sorted({s for s in p._ench_scrolls}
+    return sorted({r["stat"] for r in p._ench_scrolls}
                   | {s for c in p._ench_corrupt
                      for s in (c["stat"], c["penalty"])}
                   | {s for g in p._ench_gems for s in g["stats"]}
                   | {s for c in p._ench_convs
                      for s in (c["source"], c["target"])}
-                  | {s["n"] for it in p._ench_elixirs + p._ench_foods
+                  | {s["n"] for it in p._ench_elixirs + p._ench_potions
+                     + p._ench_foods
                      + p._ench_enchanter + p._ench_outfitter
                      + p._ench_blacksmith
                      for s in (idata.own_stats(it) or [])})
@@ -478,80 +606,157 @@ def _row_names(lay) -> list:
 
 
 def test_crafting_elixirs_and_food_cards():
-    """The Enchants tab adds the crafting Elixirs (Alchemist) and Food
-    dishes (Cook), both as serving rows showing the stat they grant
-    ('+6 Strength', '+2 Vitality +2 Strength'); the job AND the craft
-    duration ride the card title (elixirs 1H, food 15M), and the rows
-    carry no craft meta (no MAT / GOLD); every row is craftable, a
-    picked stat narrows them by the stat they grant (no jump off the
-    tab), and the search narrows them by name, job, material and
-    granted stat."""
+    """The Enchants tab adds the crafting Elixirs and Potions (both
+    Alchemist) plus the Food dishes (Cook), as serving rows showing the
+    stats they grant ('+20 Strength', '+3 Vitality +3 Strength'),
+    penalties and percentages included ('−4 Vitality +10% Move Speed' —
+    Eye Salad); the job AND the craft duration ride the card title
+    (elixirs 1H, food 15M), a potion's shorter effect rides its own
+    gold pill, and the rows carry no craft meta (no MAT / GOLD);
+    every row is craftable, a picked stat narrows them by the stat
+    they grant (no jump off the tab), and the search narrows them by
+    name, job, material and granted stat."""
     p = _page()
     p._items_set_mode("Enchants")
-    assert len(p._ench_elixirs) == 12
-    assert len(p._ench_foods) == 24
+    elixirs = _crafted("Elixir")
+    potions = _crafted("Potion")
+    foods = _crafted("Food")
+    assert len(p._ench_elixirs) == len(elixirs)
+    assert len(p._ench_potions) == len(potions)
+    assert len(p._ench_foods) == len(foods)
     assert all(idata.recipe(it["id"]) for it in p._ench_elixirs)
+    assert all(idata.recipe(it["id"]) for it in p._ench_potions)
     assert all(idata.recipe(it["id"]) for it in p._ench_foods)
-    # each card is ONE scrolls-style table: name · LV · grant
-    assert len(_table_names(p._ench_elixirs_lay)) == 12
-    assert len(_table_names(p._ench_foods_lay)) == 24
-    assert _grid_rows(p._ench_elixirs_lay) == 12
-    assert _grid_rows(p._ench_foods_lay) == 24
-    # the durations ride the card titles — no repeated per-row tags; the
-    # timer reads gold against the accent category/job text
+    # ONE alchemist table: the elixirs and the potions sort together by
+    # level (name · EFFECT · LV · grant), plus the food table
+    assert len(_table_names(p._ench_elixirs_lay)) == len(elixirs) + len(potions)
+    assert len(_table_names(p._ench_foods_lay)) == len(foods)
+    assert _grid_rows(p._ench_elixirs_lay) == len(elixirs) + len(potions)
+    assert _grid_rows(p._ench_foods_lay) == len(foods)
+    # the job rides the title and NO duration does: the rows' effects run
+    # 10s (a velocity potion) to 1H (every elixir), so the length lives in
+    # the card's TIME column instead of a title that could only lie
     assert p._ench_elixirs_head._label.text() == \
-        f"ELIXIRS · ALCHEMIST · <span style=\"color:{theme.GOLD};\">1H</span>"
+        "ELIXIRS & POTIONS · ALCHEMIST"
+    assert not hasattr(p, "_ench_potions_card")
     assert p._ench_foods_head._label.text() == \
         f"FOOD · COOK · <span style=\"color:{theme.GOLD};\">15M</span>"
-    # each elixir row shows its granted stat in accent (11 of 12 grant
-    # one — Abundance grants none); each food row shows its granted
-    # stats too (23 of 24 — 'Eye Salad' has only the −4 Vitality
-    # penalty). No row carries craft meta — duration, MAT, or GOLD
-    elabels = [lb.text() for lb in p._ench_elixirs_card.findChildren(
-        QtWidgets.QLabel) if lb.text()]
-    assert "+6 Strength" in elabels and "+3 Dexterity" in elabels
-    assert sum(1 for t in elabels if t.startswith("+")) == 11
-    assert not any("MAT" in t or "GOLD" in t for t in elabels), elabels
-    flabels = [lb.text() for lb in p._ench_foods_card.findChildren(
-        QtWidgets.QLabel) if lb.text()]
-    assert "+2 Vitality + +2 Strength" in flabels    # Flavored Candies
-    # the Feast grants all five stats in one label (multi-stat joins)
-    assert any("+15 Armor Penetration" in t for t in flabels)
-    assert sum(1 for t in flabels if t.startswith("+")) == 23
-    assert not any("MAT" in t or "GOLD" in t for t in flabels), flabels
-    # durations come from the real item data: every elixir is 1H and
-    # every dish 15M except the Plainswalker Feast (1H) — the Feast
-    # carries a gold 1H pill beside its level; the 15M norm rides the
-    # card title, so no other row repeats it
+    egrid = _grid(p._ench_elixirs_lay)
+    # both consumable tables name their columns, so the title's 15M
+    # (minutes to cook) and a row's own effect length (1H for every dish in
+    # December's sheet) can never read as the same quantity
+    for g in (egrid, _grid(p._ench_foods_lay)):
+        assert g.property("headerRow") is True
+        assert [g.itemAtPosition(0, c).widget().text() for c in range(4)] ==             ["NAME", "EFFECT", "LV", "STATS"]
+    # a row states its grant in accent, or - when it grants nothing - the
+    # sheet's own effect prose, muted, or a dim dash where the sheet says
+    # nothing at all (the Elixir of Abundance). No row reads blank.
+    etext = [_grant_text(egrid.itemAtPosition(r, 3).widget())
+             if egrid.itemAtPosition(r, 3) is not None else ""
+             for r in _data_rows(egrid)]
+    assert all(etext), [n for n, t in zip(_table_names(p._ench_elixirs_lay),
+                                          etext) if not t]
+    assert "+20 Strength" in etext and "+7 Dexterity" in etext
+    assert "+37 Strength" in etext and "+18 Strength" in etext
+    grants = sum(1 for it in elixirs + potions if idata.own_stats(it))
+    assert sum(1 for t in etext if t.startswith(("+", "−"))) == grants
+    assert not any("MAT" in t or "GOLD" in t for t in etext), etext
+    # the prose is the compiled item data's own, with the sheet's one
+    # ::status_dur:: template slot filled from the effect's duration
+    want_desc = set()
+    dashes = []
+    for it in elixirs + potions:
+        if idata.own_stats(it):
+            continue
+        desc = idata.item_desc(it["id"])
+        if not desc:
+            dashes.append(it["name"])
+            continue
+        own = idata.item_effect_duration(it["id"])
+        if own and "::status_dur::" in desc:
+            desc = desc.replace("::status_dur::",
+                                enchants_rows._fmt_duration(own))
+        want_desc.add(desc)
+    assert want_desc <= set(etext), want_desc - set(etext)
+    assert "You gain a [Shield] absorbing 250 damage for 20s." in etext
+    assert "Summon an imp every 3s for 20s." in etext
+    assert dashes == ["Elixir of Abundance"], dashes
+    assert sum(1 for t in etext if t == "—") == len(dashes)
+    # the prose reads muted, not in the accent a rolled number wears
+    prose_row = next(r for r in _data_rows(egrid)
+                     if _row_name(egrid, r) == "Invisibility Potion")
+    prose = egrid.itemAtPosition(prose_row, 3).widget()
+    assert theme.MUTED in prose.styleSheet()
+    assert theme.ACCENT not in prose.styleSheet()
+    # the TIME column sits right after the name and carries each row's own
+    # effect length from the item data - the 1H elixirs beside the 10s ...
+    # 10M potions in one list
+    times = [_grant_text(egrid.itemAtPosition(r, 1).widget())
+             if egrid.itemAtPosition(r, 1) is not None else ""
+             for r in _data_rows(egrid)]
+    e0 = _data_rows(egrid).start    # grid rows start past the header
+    assert all(times), [n for n, t in zip(_table_names(p._ench_elixirs_lay),
+                                          times) if not t]
+    assert {"1H", "20s", "5M", "10M"} <= set(times)
+    armor_row = next(r for r in _data_rows(egrid)
+                     if _row_name(egrid, r) == "Elixir of Armor")
+    assert times[armor_row - e0] == "1H"
+    assert theme.GOLD in egrid.itemAtPosition(
+        armor_row, 1).widget().styleSheet()
+    invis = next(r for r in _data_rows(egrid)
+                 if _row_name(egrid, r) == "Invisibility Potion")
+    assert times[invis - e0] == "—"      # the sheet records no duration
     fgrid = _grid(p._ench_foods_lay)
-    feast = next(r for r in range(fgrid.rowCount())
+    ftext = [_grant_text(fgrid.itemAtPosition(r, 3).widget())
+             if fgrid.itemAtPosition(r, 3) is not None else ""
+             for r in _data_rows(fgrid)]
+    assert "+3 Vitality +3 Strength" in ftext    # Flavored Candies
+    # the Feast grants all five stats on its one line (multi-stat joins)
+    assert any("+34 Armor Penetration" in t for t in ftext)
+    assert all(ftext), ftext          # no dish leaves the cell blank
+    assert "−4 Vitality +10% Move Speed" in ftext   # drain + ratio
+    assert not any("MAT" in t or "GOLD" in t for t in ftext), ftext
+    # the food card states each dish's EFFECT length the same way: a TIME
+    # column right after the name, no pill trailing the name. The title
+    # keeps the shared 15M COOK time, a different quantity — item_effect_
+    # duration is the buff the dish grants
+    ftimes = [_grant_text(fgrid.itemAtPosition(r, 1).widget())
+              if fgrid.itemAtPosition(r, 1) is not None else ""
+              for r in _data_rows(fgrid)]
+    f0 = _data_rows(fgrid).start    # grid rows start past the header
+    assert all(ftimes), [n for n, t in zip(_table_names(p._ench_foods_lay),
+                                           ftimes) if not t]
+    want_food = {enchants_rows._fmt_duration(
+        idata.item_effect_duration(it["id"]))
+        for it in foods if idata.item_effect_duration(it["id"])}
+    assert set(ftimes) == want_food, (sorted(want_food), sorted(set(ftimes)))
+    feast = next(r for r in _data_rows(fgrid)
                  if _row_name(fgrid, r) == "Plainswalker Feast")
-    # the 1H gold pill rides next to the item name, inside its cell
+    assert ftimes[feast - f0] == enchants_rows._fmt_duration(
+        idata.item_effect_duration("Feast"))
+    assert theme.GOLD in fgrid.itemAtPosition(
+        feast, 1).widget().styleSheet()
     name_cell = fgrid.itemAtPosition(feast, 0).widget()
-    pill = next(lb for lb in name_cell.findChildren(QtWidgets.QLabel)
-                if lb.text() == "1H")
-    assert theme.GOLD in pill.styleSheet()
+    assert not [lb for lb in name_cell.findChildren(QtWidgets.QLabel)
+                if lb.text() == "1H"]
     # the five-stat grant stays in the STATS column with the others —
     # wrapped accent, same column as every food row, no shifted cells
-    feast_val = fgrid.itemAtPosition(feast, 2).widget()
+    feast_val = fgrid.itemAtPosition(feast, 3).widget()
     assert isinstance(feast_val, QtWidgets.QLabel)
-    assert feast_val.text().startswith("+2 Vitality")
-    assert theme.ACCENT in feast_val.styleSheet()
-    assert all(fgrid.itemAtPosition(r, 3) is None
-               for r in range(fgrid.rowCount()))
+    assert _grant_text(feast_val).startswith("+6 Vitality")
+    assert theme.ACCENT in feast_val.text()
     # the Cauldron's four-stat grant wraps in the stats column too;
     # short grants stay as single-line accent value cells beside the level
-    egrid = _grid(p._ench_elixirs_lay)
-    cauldron = next(r for r in range(egrid.rowCount())
+    cauldron = next(r for r in _data_rows(egrid)
                     if _row_name(egrid, r) == "Minor Alchemist Cauldron")
-    cval = egrid.itemAtPosition(cauldron, 2).widget()
+    cval = egrid.itemAtPosition(cauldron, 3).widget()
     assert isinstance(cval, QtWidgets.QLabel)
-    assert cval.text().startswith("+10 Strength")
-    assert theme.ACCENT in cval.styleSheet()
-    armor = next(r for r in range(egrid.rowCount())
+    assert _grant_text(cval).startswith("+7 Strength")
+    assert theme.ACCENT in cval.text()
+    armor = next(r for r in _data_rows(egrid)
                  if _row_name(egrid, r) == "Elixir of Armor")
-    val = egrid.itemAtPosition(armor, 2).widget()
-    assert val is not None and val.text() == "+400 Armor"
+    val = egrid.itemAtPosition(armor, 3).widget()
+    assert val is not None and _grant_text(val) == "+240 Armor"
     # a stat filter now narrows the consumables by their granted stats
     # (the compiler stamped them) — the card stays put, filtered, and
     # clearing it restores the full set
@@ -560,25 +765,33 @@ def test_crafting_elixirs_and_food_cards():
     assert p._ench_elixirs_card.isVisible()
     p._ench_stat.setCurrentIndex(stats.index("Strength") + 1)
     assert p._ench_elixirs_card.isVisible()          # no jump off
-    assert _grid_rows(p._ench_elixirs_lay) == 3      # the Strength elixirs
+    assert _grid_rows(p._ench_elixirs_lay) == len(
+        _granting(elixirs + potions, "Strength"))    # every +Strength row
     p._ench_stat.setCurrentIndex(0)   # back to All stats
-    assert _grid_rows(p._ench_elixirs_lay) == 12
+    assert _grid_rows(p._ench_elixirs_lay) == len(elixirs) + len(potions)
     p._ench_tabs._btns["Food"].click()
     assert p._ench_foods_card.isVisible()
     # the search matches materials ('sauce'), the job ('alchemist'), and
     # names — and clears back to the full set
     p._ench_search.setText("sauce")
-    assert 0 < _grid_rows(p._ench_foods_lay) < 24
+    assert 0 < _grid_rows(p._ench_foods_lay) < len(foods)
+    # a card is built when its own tab is shown, so each search result is
+    # read on the tab it belongs to
+    p._ench_tabs._btns["Elixirs"].click()
     p._ench_search.setText("alchemist")
-    assert _grid_rows(p._ench_elixirs_lay) == 12
+    assert _grid_rows(p._ench_elixirs_lay) == len(elixirs) + len(potions)
+    p._ench_tabs._btns["Food"].click()
     assert _grid_rows(p._ench_foods_lay) == 0
+    p._ench_tabs._btns["Elixirs"].click()
     p._ench_search.setText("abundance")
     assert _grid_rows(p._ench_elixirs_lay) == 1
     p._ench_search.setText("intellect")
-    assert _grid_rows(p._ench_elixirs_lay) == 3
-    assert _grid_rows(p._ench_foods_lay) == 5
+    assert _grid_rows(p._ench_elixirs_lay) == len(_matching(
+        elixirs + potions, "intellect"))
+    p._ench_tabs._btns["Food"].click()
+    assert _grid_rows(p._ench_foods_lay) == len(_matching(foods, "intellect"))
     p._ench_search.clear()
-    assert _grid_rows(p._ench_foods_lay) == 24
+    assert _grid_rows(p._ench_foods_lay) == len(foods)
 
 
 def test_gem_card_renders_stat_columns():
@@ -590,27 +803,58 @@ def test_gem_card_renders_stat_columns():
     rows = _gem_table_rows(p)
     assert rows[0][0] == "GEM"
     heads = rows[0]
-    for full in ("CRITICAL", "FERVOR", "ARMOR PENETRATION",
-                 "MAGIC PENETRATION", "VITALITY"):
+    for full in ("CRITICAL", "FERVOR", "ARMOR PEN", "MAGIC PEN",
+                 "VITALITY"):
         assert any(h.startswith(full) for h in heads), full
+    # the long word is abbreviated, not carried: no header prints
+    # PENETRATION
+    assert not any("PENETRATION" in h for h in heads), heads
     # a gem row has its name, then its socket-slot badge (RING · NECK),
-    # then one cell per stat column — the granted stat reads '+4' instead
+    # then one cell per stat column — the granted stat reads '+3' instead
     # of a chip
     gem_row = next(row for row in rows[1:] if "Cut Beryl" in row[0])
     assert len(gem_row) == 2 + len(p._ench_gem_cols)
     assert "RING · NECK" in gem_row
-    assert "+4" in gem_row
+    assert "+3" in gem_row
     assert "·" in gem_row
-    # no legend under the table — the −9 cells and +9s read from their
+    # no legend under the table — the −5 cells and +5s read from their
     # signed values, and the row tooltips spell out the drain
     gl = [lb.text() for lb in p._ench_gems_card.findChildren(
         QtWidgets.QLabel) if lb.text()]
-    assert "−9 DRAINS" not in gl and "+9 GRANTS" not in gl
+    assert "−5 DRAINS" not in gl and "+5 GRANTS" not in gl
+
+
+def test_gem_stat_headers_render_their_whole_name():
+    """No stat header is clipped: each one carries the short name on
+    one line, has no maximum-width cap, and its laid-out width covers
+    the text as the STYLED font (12px, 1px tracking) paints it. That
+    is the property the old cap broke — measured against the widget's
+    default font it cut the last glyph — and it holds for whatever
+    font or tracking the sheet later uses."""
+    p = _page()
+    p._items_set_mode("Enchants")
+    grid = _grid(p._ench_gems_lay)
+    heads = [grid.itemAtPosition(0, c) for c in
+             range(grid.columnCount())]
+    heads = [it.widget() for it in heads if it is not None]
+    texts = [h.text() for h in heads]
+    assert "ARMOR PEN" in texts and "MAGIC PEN" in texts, texts
+    assert not any("PENETRATION" in t for t in texts), texts
+    uncapped = QtWidgets.QLabel().maximumWidth()   # Qt's default
+    for h in heads:
+        assert not h.wordWrap(), h.text()
+        assert h.maximumWidth() == uncapped, h.text()
+        h.ensurePolished()          # measure the font the sheet paints
+        fm = h.fontMetrics()
+        assert (h.sizeHint().width()
+                >= fm.horizontalAdvance(h.text()) + 8), (
+            h.text(), h.sizeHint().width(),
+            fm.horizontalAdvance(h.text()))
 
 
 def test_gem_groups_highest_tier_first():
-    """The gem groups read highest-tier first — Cursed (Lv 6) above Z2
-    (Jeweller Lv 4) above Z1 (Jeweller Lv 2), since the higher tier
+    """The gem groups read highest-tier first — Z4 (Jeweller Lv 8) above
+    Cursed (Lv 6) above Z2 (Lv 4) above Z1 (Lv 2), since the higher tier
     grants the better stats — and each zone's gems sort strongest-first
     by their top stat value. The group order is asserted as the rule
     (tiers non-increasing), not the current zone names, so a future
@@ -619,12 +863,13 @@ def test_gem_groups_highest_tier_first():
     p._items_set_mode("Enchants")
     rows = _gem_table_rows(p)
     heads = [row[0] for row in rows if row and "JEWELLER LV" in row[0]]
-    assert [h.split(" · ")[0] for h in heads] == ["CURSED", "Z2", "Z1"]
+    assert [h.split(" · ")[0] for h in heads] == ["Z4", "CURSED", "Z2",
+                                                  "Z1"]
     # the ordering rule: group tiers descend (highest first) — parsed
     # from the 'ZONE · JEWELLER LV N' headers, not hardcoded
     tiers = [int(h.split("LV ")[1].split(" ")[0]) for h in heads]
     assert tiers == sorted(tiers, reverse=True), tiers
-    # within Z1 the +4/+4 gems read before Strong (Vitality +2)
+    # within Z1 the +3/+3 gems read before Strong (Vitality +1)
     z1 = next(i for i, row in enumerate(rows)
               if row and row[0].startswith("Z1 · JEWELLER LV 2"))
     z1_names = [row[0] for row in rows[z1 + 1:] if row]
@@ -678,16 +923,19 @@ def test_gem_rows_show_tier_when_zone_is_mixed():
 
 
 def test_gem_table_headers_have_no_counts():
-    """The gem table's stat headers carry their full names in identity
-    colors (no live counts), and the zone headers name the zone and tier
-    without their gem count."""
+    """The gem table's stat headers carry their names in identity
+    colors (no live counts) — PENETRATION abbreviated to PEN so the two
+    long ones match the rest — and the zone headers name the zone and
+    tier without their gem count."""
     p = _page()
     p._items_set_mode("Enchants")
     rows = _gem_table_rows(p)
     heads = rows[0]
     assert heads[0] == "GEM"
     for c, stat in enumerate(p._ench_gem_cols, start=1):
-        assert heads[c] == stat.upper(), (stat, heads[c])
+        # the short form the sheet's header rule uses (ARMOR PEN)
+        assert heads[c] == stat.upper().replace("PENETRATION", "PEN"), (
+            stat, heads[c])
     # each stat header is painted in its identity color
     crit = next(lb for lb in p._ench_gems_card.findChildren(
         QtWidgets.QLabel) if lb.text() == "CRITICAL")
@@ -697,7 +945,8 @@ def test_gem_table_headers_have_no_counts():
     assert theme.GOOD in vit.styleSheet()
     # zone headers carry the zone and tier only — no '· N GEMS' count
     zheads = [row[0] for row in rows if row and "JEWELLER LV" in row[0]]
-    assert zheads == ["CURSED · JEWELLER LV 6",
+    assert zheads == ["Z4 · JEWELLER LV 8",
+                      "CURSED · JEWELLER LV 6",
                       "Z2 · JEWELLER LV 4",
                       "Z1 · JEWELLER LV 2"]
 
@@ -709,7 +958,7 @@ def test_enchants_search_composes_with_stat_chip():
     p = _page()
     p._items_set_mode("Enchants")
     stat = "Vitality"
-    assert stat in p._ench_scrolls
+    assert any(r["stat"] == stat for r in p._ench_scrolls)
     stats = _filter_stats(p)
     p._ench_stat.setCurrentIndex(stats.index(stat) + 1)
 
@@ -762,25 +1011,34 @@ def test_enchant_items_not_indexed_in_list():
 
 def test_scroll_rows_jump_to_recipe():
     """The scrolls card rows share the Enchanter card's recipe affordance:
-    clicking a scroll name opens its recipe on the Craft page — the plain
-    +2 scroll by stat, the corrupted one by item id. Each row also
-    carries its ENCHANTER · LV tag (LV 1 plain, LV 6 corrupted) like the
-    crafted Food/Elixir rows."""
+    clicking a scroll name opens its recipe on the Craft page — each plain
+    tier to its own item, the corrupted one by item id. Each row also
+    carries its ENCHANTER · LV tag (LV 1 / 7 plain, LV 6 corrupted) like
+    the crafted Food/Elixir rows."""
     p = _page()
     p._items_set_mode("Enchants")
     calls = []
     p._items_open_in_craft = lambda iid: calls.append(iid)
     btns = {b.text(): b for b in p.findChildren(QtWidgets.QPushButton)
             if b.text().startswith("Scroll of ")}
-    btns["Scroll of Dexterity"].click()
+    btns["Scroll of Dexterity I"].click()
+    btns["Scroll of Dexterity II"].click()
     btns["Scroll of Corrupted Dexterity"].click()
-    assert calls == ["ScrollOfDexterity", "ScrollOfCorruptedDexterity"]
-    # the ENCHANTER · LV tag column sits beside each name
+    assert calls == ["ScrollOfDexterity", "ScrollOfDexterity_2",
+                     "ScrollOfCorruptedDexterity"]
+    # the ENCHANTER · LV tag column sits beside each name, under the
+    # dim NAME / LV / STATS header the other crafted tables carry: the
+    # header names the columns and is not one of the scroll rows
     grid = _grid(p._ench_scrolls_lay)
+    assert [grid.itemAtPosition(0, c).widget().text()
+            for c in range(3)] == ["NAME", "LV", "STATS"]
+    assert _row_name(grid, 0) == ""
     lv_by_row = {_row_name(grid, r):
                  grid.itemAtPosition(r, 1).widget().text()
-                 for r in range(grid.rowCount())}
-    assert lv_by_row["Scroll of Dexterity"] == "ENCHANTER · LV 1"
+                 for r in _data_rows(grid)}
+    assert len(lv_by_row) == len(p._ench_scrolls) + len(p._ench_corrupt)
+    assert lv_by_row["Scroll of Dexterity II"] == "ENCHANTER · LV 7"
+    assert lv_by_row["Scroll of Dexterity I"] == "ENCHANTER · LV 1"
     assert lv_by_row["Scroll of Corrupted Dexterity"] == "ENCHANTER · LV 6"
 
 
@@ -807,6 +1065,7 @@ def test_category_tabs_switch_one_full_width_group():
     place, including the consumables by the stat they grant."""
     p = _page()
     p._items_set_mode("Enchants")
+    foods = _crafted("Food")
     tabs = p._ench_tabs
     assert tabs.currentText() == "Gems"
     assert p._ench_gems_card.isVisible()
@@ -815,15 +1074,15 @@ def test_category_tabs_switch_one_full_width_group():
                                 "Elixirs", "Food", "Scrolls", "Infusions",
                                 "Upgrades", "Soulwell"]
     # the card titles carry what the rows share — the scrolls' 30M
-    # duration, the job names (only Alchemists craft elixirs, only
-    # Cooks the dishes) — and no count tags (every row is visible). The
+    # duration, the job names (Alchemists craft the elixirs and
+    # potions, Cooks the dishes) — no count tags (every row is visible). The
     # durations read GOLD (the timer is the point), the category/job text
     # keeps the accent title color
     assert p._ench_scrolls_head._label.text() == \
         f"ENCHANT SCROLLS · <span style=\"color:{theme.GOLD};\">30M</span>"
     assert p._ench_scrolls_head._tag.text() == ""
     assert p._ench_elixirs_head._label.text() == \
-        f"ELIXIRS · ALCHEMIST · <span style=\"color:{theme.GOLD};\">1H</span>"
+        "ELIXIRS & POTIONS · ALCHEMIST"
     assert p._ench_elixirs_head._tag.text() == ""
     assert p._ench_foods_head._label.text() == \
         f"FOOD · COOK · <span style=\"color:{theme.GOLD};\">15M</span>"
@@ -847,16 +1106,20 @@ def test_category_tabs_switch_one_full_width_group():
                                            p._ench_foods_card,
                                            p._ench_infusions_card,
                                            p._ench_augments_card)) == 1, key
-    # a stat filter narrows the consumables in place — no jump off
+    # a stat filter narrows the consumables in place — no jump off: the
+    # one alchemist card shows alone on its tab and hides with the rest
+    tabs._btns["Elixirs"].click()
+    assert p._ench_elixirs_card.isVisible()
     tabs._btns["Food"].click()
+    assert not p._ench_elixirs_card.isVisible()
     stats = _filter_stats(p)
     p._ench_stat.setCurrentIndex(stats.index("Vitality") + 1)
     assert tabs.currentText() == "Food"              # stays on the tab
     assert p._ench_foods_card.isVisible()            # filtered in place
-    assert _grid_rows(p._ench_foods_lay) == 24       # all dishes grant Vitality
+    assert _grid_rows(p._ench_foods_lay) == len(foods)   # all dishes grant Vitality
     # clearing the stat restores the full set
     p._ench_stat.setCurrentIndex(0)
-    assert _grid_rows(p._ench_foods_lay) == 24
+    assert _grid_rows(p._ench_foods_lay) == len(foods)
 
 
 def _upgrade_cells(p):
@@ -952,13 +1215,13 @@ def test_upgrades_tab_totals_over_matrix():
     # never charges shown as a dim 0 (Rare has no Spark Crystal), so the three
     # tiles' lines line up row for row instead of Rare's card ending early
     assert "RARE" in tile_text[0] and "→ +3" in tile_text[0]
-    assert "341" in tile_text[0] and "57" in tile_text[0]
+    assert "496" in tile_text[0] and "84" in tile_text[0]
     assert "0" in tile_text[0]
-    assert tile_text[0].index("341") < tile_text[0].index("57") < tile_text[0].index("0")
+    assert tile_text[0].index("496") < tile_text[0].index("84") < tile_text[0].index("0")
     assert "EPIC" in tile_text[1] and "→ +4" in tile_text[1]
-    assert "714" in tile_text[1] and "144" in tile_text[1] and "3" in tile_text[1]
+    assert "1016" in tile_text[1] and "204" in tile_text[1] and "3" in tile_text[1]
     assert "LEGENDARY" in tile_text[2] and "→ +5" in tile_text[2]
-    assert "1221" in tile_text[2] and "274" in tile_text[2] and "18" in tile_text[2]
+    assert "1767" in tile_text[2] and "397" in tile_text[2] and "18" in tile_text[2]
     # every tile shows the material art, not just a coloured number
     assert all(t.findChildren(C.IconTile) for t in tiles)
     # ...as THREE COLUMNS, one per material, each an icon over a figure over a
@@ -986,7 +1249,7 @@ def test_upgrades_tab_totals_over_matrix():
     assert table["level"] == (idata.gear_scaling().get("max_level") or 25)
     assert [round(sum(c["count"] or 0 for c in table["cells"]
                       if c["rarity"] == r)) for r in
-            ("Rare", "Epic", "Legendary")] == [398, 861, 1513]
+            ("Rare", "Epic", "Legendary")] == [580, 1223, 2182]
     # the matrix: one OUTLINED LADDER per rarity, aligned under its tile — a
     # plain 1px border around the rows (no card chrome: the tile above carries
     # the name, cap and top rule). The ladders sit in their own grid, three
@@ -1018,7 +1281,8 @@ def test_upgrades_tab_totals_over_matrix():
     assert f"color:{theme.ACCENT}" in rank.styleSheet()
     assert theme.rarity_color("Rare") not in rank.styleSheet()
     assert "background:transparent" in rank.styleSheet()
-    assert _cell_widget(inner, 0, 1).text() == '<img src="icon://UpgradeAll">'
+    # the cap's tier icon: Frozen Spark Dust (`UpgradeAll_2`)
+    assert _cell_widget(inner, 0, 1).text() == '<img src="icon://UpgradeAll_2">'
     # ...and NO tooltip anywhere in the card, the rest of the Items page's rule:
     # the heads only repeat the names the tile columns already print, and the
     # cells' provenance explanation belongs in docs/UPGRADE_COSTS.md, not behind
@@ -1028,14 +1292,14 @@ def test_upgrades_tab_totals_over_matrix():
     assert tippy == [], [w.toolTip() for w in tippy]
     # the cells carry the figures: Rare +1 Dust measured (accent), Epic +2 Dust
     # derived from Rare x the rarity multiplier, Rare +4 '—' past the cap
-    assert _cell(inner, 1, 1) == "53"
+    assert _cell(inner, 1, 1) == "78"
     assert theme.ACCENT in _cell_widget(inner, 1, 1).styleSheet()
     assert ("border-bottom:1px solid "
             f"{theme.with_alpha(theme.rarity_color('Rare'), 50)}"
             in _cell_widget(inner, 1, 1).styleSheet())
     epic_inner = ladders[1].layout()
-    assert _cell(epic_inner, 2, 1) == "136"
-    # Epic +2 at 25 is DERIVED (Rare's 112 x 1.2117) and still wears the same
+    assert _cell(epic_inner, 2, 1) == "199"
+    # Epic +2 at 35 is DERIVED (Rare's 164 x 1.2117) and still wears the same
     # accent as the measured cells beside it: a derived figure is an amount you
     # pay, and with no tooltips in the tab a dim number was a lesser number for
     # a reason the reader could not see.
@@ -1047,15 +1311,15 @@ def test_upgrades_tab_totals_over_matrix():
     # every material in its own cell: Rare +2 = Dust 112 + Shard 18,
     # Epic +4 = Dust 300 + Shard 75 + Crystal 3, Legendary +5 = Dust 434
     # + Shard 115 + Crystal 15 (measured level-25 costs, not the formula)
-    assert cells[(2, "Rare", "Dust")] == "112"
-    assert cells[(2, "Rare", "Shard")] == "18"
-    assert cells[(4, "Epic", "Dust")] == "300"
-    assert cells[(4, "Epic", "Shard")] == "75"
+    assert cells[(2, "Rare", "Dust")] == "164"
+    assert cells[(2, "Rare", "Shard")] == "26"
+    assert cells[(4, "Epic", "Dust")] == "421"
+    assert cells[(4, "Epic", "Shard")] == "106"
     assert cells[(4, "Epic", "Crystal")] == "3"
-    assert cells[(5, "Legendary", "Dust")] == "434"
-    assert cells[(5, "Legendary", "Shard")] == "115"
+    assert cells[(5, "Legendary", "Dust")] == "626"
+    assert cells[(5, "Legendary", "Shard")] == "166"
     assert cells[(5, "Legendary", "Crystal")] == "15"
-    assert cells[(1, "Rare", "Dust")] == "53"
+    assert cells[(1, "Rare", "Dust")] == "78"
     # an uncharged material reads an explicit 0, never a missing cell:
     # Crystal costs nothing until Epic +4, Shard nothing at +1
     assert cells[(1, "Rare", "Crystal")] == "0"
@@ -1080,21 +1344,23 @@ def test_upgrades_tab_totals_over_matrix():
     p._ench_search.setText("shard")
     assert _counts(p)["UPGRADES"] == 1
     shcells = _upgrade_cells(p)
-    assert shcells[(2, "Rare", "Shard")] == "18"
+    assert shcells[(2, "Rare", "Shard")] == "26"
     assert {r for (_, r, _) in shcells} == {"Rare"}
     grids = _upgrade_grids(p)
     assert len(_tiles(grids[0])) == 1
     # the material roster follows the LIVE columns: with only Rare left nothing
     # charges a Spark Crystal, so the group is two columns wide, not three
-    assert p._ench_upgrade_table["roster"] == ["Spark Dust", "Spark Shard"]
+    assert p._ench_upgrade_table["roster"] == ["Frozen Spark Dust",
+                                               "Frozen Spark Shard"]
     # the narrowed table keeps the panels' three-slot layout: one ladder panel
     # plus two empty stretch columns, the same way the tile row behaves
     assert grids[1].columnCount() == 3
     p._ench_search.setText("")
     assert _counts(p)["UPGRADES"] == 3
     assert len(_tiles(_upgrade_grids(p)[0])) == 3
-    assert p._ench_upgrade_table["roster"] == ["Spark Dust", "Spark Shard",
-                                               "Spark Crystal"]
+    assert p._ench_upgrade_table["roster"] == ["Frozen Spark Dust",
+                                               "Frozen Spark Shard",
+                                               "Frozen Spark Crystal"]
     # nothing matches -> the table is gone and the card says so
     p._ench_search.setText("no-such-material")
     assert p._ench_upgrade_table is None
@@ -1103,34 +1369,39 @@ def test_upgrades_tab_totals_over_matrix():
                for lb in p._ench_upgrades_card.findChildren(QtWidgets.QLabel))
 
 
-def test_upgrades_tab_offers_the_measured_levels_only():
-    """The LV chips are the levels the costs were MEASURED at, not a schedule.
+def test_upgrades_tab_offers_the_cap_and_the_anchor_reading():
+    """The LV chips are the game's cap and the anchor rarity's exact reading.
 
-    The tab used to offer `max_level` and `max_level + 5` — a level the game
-    has no tier for yet, priced by extending the measured curve. Offering a
-    level nothing was read at is exactly the thing the provenance chain exists
-    to avoid, so the chips read `stats.upgrade_cost_levels()`: the anchor
-    rarity's own measured levels, capped at the game's max (20 and 25), with
-    the highest as the default. Measure Rare at a new level in
-    `_MEASURED_UPGRADES` and the chip appears with no change here.
+    Level 20 is not offered (once the cap moved past 25 the level players
+    actually price at is the top one, and between two measured anchor levels
+    nothing changes but scale). The two chips straddle the material switch:
+    the cap (35) is past the base Spark rows' `maxLvl` 25, so it is billed in
+    Frozen Spark Dust / Shard / Crystal, while the level-25 reading keeps the
+    Spark family — switching chips shows what the game changes at the tier
+    boundary as well as the scale.
     """
     p = _page()
     p._items_set_mode("Enchants")
     p._ench_tabs._btns["Upgrades"].click()
+    from farever_companion.data.items import stats as istats
     levels = idata.upgrade_cost_levels()
-    assert levels == sorted(set(levels)) and levels
-    assert max(levels) <= (idata.gear_scaling().get("max_level") or 25)
+    cap = idata.gear_scaling().get("max_level") or 25
+    assert levels == [max(istats.measured_levels_for("Rare", 1)), cap]
+    assert 20 not in levels
     assert [b.text() for b in p._ench_upgrade_lvl_btns.values()] == [
         f"LV {lv}" for lv in levels]
-    # the tab opens on the highest offered level — the cap the game allows
-    assert p._ench_upgrade_level == max(levels)
-    assert p._ench_upgrade_table["level"] == max(levels)
+    # the tab opens on the cap — the level endgame gear is worn at
+    assert p._ench_upgrade_level == cap
+    assert p._ench_upgrade_table["level"] == cap
+    assert p._ench_upgrade_table["roster"] == [
+        "Frozen Spark Dust", "Frozen Spark Shard", "Frozen Spark Crystal"]
 
 
-def test_upgrades_tab_reprices_at_the_other_measured_level():
+def test_upgrades_tab_reprices_at_the_measured_level():
     """Clicking the lower chip really re-reads the table at that level, and
-    the figures are the ones measured there — 20 is a full Rare reading, so
-    Rare's column is exact and Epic/Legendary derive from it."""
+    the figures are the ones measured there — 25 is a full Rare reading, so
+    Rare's column is exact and Epic/Legendary derive from it. The materials
+    are the base Spark family: 25 is the last level it upgrades gear at."""
     p = _page()
     p._items_set_mode("Enchants")
     p._ench_tabs._btns["Upgrades"].click()
@@ -1139,18 +1410,21 @@ def test_upgrades_tab_reprices_at_the_other_measured_level():
     assert p._ench_upgrade_level == low
     assert p._ench_upgrade_table["level"] == low
     cells = _upgrade_cells(p)
-    # the measured level-20 rows, not the level-25 ones scaled down
-    assert cells[(1, "Rare", "Dust")] == "41"
-    assert cells[(2, "Rare", "Dust")] == "87"
-    assert cells[(2, "Rare", "Shard")] == "14"
-    assert cells[(3, "Rare", "Shard")] == "30"
+    # the measured level-25 rows, not the cap's extended ones scaled down
+    assert cells[(1, "Rare", "Dust")] == "53"
+    assert cells[(2, "Rare", "Dust")] == "112"
+    assert cells[(2, "Rare", "Shard")] == "18"
+    assert cells[(3, "Rare", "Shard")] == "39"
+    # the chip re-reads the MATERIAL tier too: base Spark, not Frozen
+    assert p._ench_upgrade_table["roster"] == [
+        "Spark Dust", "Spark Shard", "Spark Crystal"]
     # nothing on an offered level is a guess: every live cell is measured,
     # interpolated or derived (never the sheet's unverified formula)
     live = [c for c in p._ench_upgrade_table["cells"] if c["live"]]
     assert {c["source"] for c in live} <= {"measured", "interpolated", "derived"}
-    # ...and NONE of them is painted dim for it. Level 20 is where this bites:
-    # Epic +1/+2 and all five Legendary steps are derived there, so a
-    # provenance-coloured tab showed eight of its fifteen real figures dim.
+    # ...and NONE of them is painted dim for it. Level 25 bites here too:
+    # Epic +2 and every Legendary step are derived there, so a
+    # provenance-coloured tab showed real figures dim.
     for c in live:
         if not c["count"]:
             continue        # an uncharged 0 is dim by design — it is not a price
@@ -1228,7 +1502,7 @@ def test_refilter_keeps_card_headers_alive():
     p._ench_search.setText("vitality")
     drain_deleted()
     p._ench_search.setText("")
-    assert _counts(p)["SCROLLS"] == 9
+    assert _counts(p)["SCROLLS"] == len(p._ench_scrolls) + len(p._ench_corrupt)
     # a direct set_tag would raise if the refilter had deleted the header
     p._ench_scrolls_head.set_tag("9 SCROLLS · 30M")
     assert p._ench_scrolls_head._tag.text() == "9 SCROLLS · 30M"
@@ -1236,13 +1510,14 @@ def test_refilter_keeps_card_headers_alive():
 
 def test_enchant_depth_counts_database_items_per_stat():
     """support.enchant_depth totals every scroll / gem / conversion that
-    touches a stat — Vitality is the plain +2 scroll, the four corrupted
-    drains and the two Strong gems; Strength and Faith are just the plain
-    + corrupted scrolls."""
-    assert support.enchant_depth("Vitality") == 1 + len(
-        idata.corrupted_scrolls()) + 2
-    assert support.enchant_depth("Strength") == 2
-    assert support.enchant_depth("Faith") == 2
+    touches a stat — Vitality is the two plain scrolls (I and II), the
+    four corrupted drains and the three Strong gems
+    (Amber/Agate/Obsidian); Strength and Faith are the two plain tiers
+    plus the corrupted scroll."""
+    assert support.enchant_depth("Vitality") == 2 + len(
+        idata.corrupted_scrolls()) + 3
+    assert support.enchant_depth("Strength") == 3
+    assert support.enchant_depth("Faith") == 3
 
 
 
@@ -1293,10 +1568,11 @@ def test_leaving_enchants_restores_browse_mode():
 
 def test_corrupted_scrolls_show_signed_trade():
     """The corrupted scrolls join the scrolls table with the FULL trade in
-    their value column — the +4 stat they enchant AND the −4 Vitality they
-    drain ('+4 Dex → −4 Vit'), the same two-value treatment as the
+    their value column — the +7 stat they enchant AND the −4 Vitality they
+    drain ('+7 Dex → −4 Vit'), the same two-value treatment as the
     conversions — so the − side of a scroll reads in the columns, not
-    hidden (the bundled scan records these scrolls with no stats at all)."""
+    hidden (the bundled scan records these scrolls with no stats at all).
+    The plain rows are both shipped tiers: +2 at LV 1 and +7 at LV 7."""
     p = _page()
     p._items_set_mode("Enchants")
     assert _counts(p)["SCROLLS"] == len(p._ench_scrolls) + len(p._ench_corrupt)
@@ -1304,7 +1580,7 @@ def test_corrupted_scrolls_show_signed_trade():
     nm = f"Scroll of Corrupted {corrupt['stat']}"
     grid = _grid(p._ench_scrolls_lay)
     row_texts = []
-    plain = None
+    plain: dict[str, list] = {}
     for r in range(grid.rowCount()):
         texts = [_row_name(grid, r)]
         # col 1 is the ENCHANTER · LV tag, col 2 the value cell
@@ -1317,13 +1593,14 @@ def test_corrupted_scrolls_show_signed_trade():
                     QtWidgets.QLabel) if lb.text()]
         if texts[0] == nm:
             row_texts = texts
-        elif texts[0] == "Scroll of Dexterity":
-            plain = texts
+        elif texts[0].startswith("Scroll of Dexterity "):
+            plain[texts[0]] = texts
     assert row_texts, "corrupted Dexterity row not found"
-    assert "+4 Dex" in row_texts and "−4 Vit" in row_texts \
+    assert "+7 Dex" in row_texts and "−4 Vit" in row_texts \
         and "→" in row_texts
-    # the plain +2 scroll still reads as a single + value
-    assert plain and "+2" in plain
+    # BOTH plain tiers are listed, each reading as a single + value
+    assert "+7" in plain["Scroll of Dexterity II"]
+    assert "+2" in plain["Scroll of Dexterity I"]
     # the search finds the corrupted family by their name word
     p._ench_search.setText("corrupted")
     assert _counts(p)["SCROLLS"] == len(p._ench_corrupt)
@@ -1331,7 +1608,7 @@ def test_corrupted_scrolls_show_signed_trade():
 
 def test_cursed_eye_gems_show_penalty_in_columns():
     """The Cursed Eye gems read their +/− in the stat columns: the three
-    +9s in accent and the one −9 penalty in danger red — not tucked into a
+    +5s in accent and the one −5 penalty in danger red — not tucked into a
     tooltip."""
     p = _page()
     p._items_set_mode("Enchants")
@@ -1352,8 +1629,8 @@ def test_cursed_eye_gems_show_penalty_in_columns():
         pos = grid.itemAtPosition(r, 1).widget()
         pen = grid.itemAtPosition(r, 4).widget()
         dash = grid.itemAtPosition(r, 5).widget()
-        assert pos.text() == "+9" and theme.ACCENT in pos.styleSheet()
-        assert pen.text() == "−9" and theme.DANGER in pen.styleSheet()
+        assert pos.text() == "+5" and theme.ACCENT in pos.styleSheet()
+        assert pen.text() == "−5" and theme.DANGER in pen.styleSheet()
         assert dash.text() == "·"
         break
     assert found, "Cursed Eye of Brutality row not found"
@@ -1361,7 +1638,7 @@ def test_cursed_eye_gems_show_penalty_in_columns():
 
 def test_header_has_no_legend_labels():
     """The page header carries no legend — the +/− signed-value coloring
-    is read from the rows themselves (+4 → −4, the −9 penalties), so both
+    is read from the rows themselves (+5 → −5, the Cursed Eyes), so both
     the '+ gained' and '− drained' labels are gone."""
     p = _page()
     p._items_set_mode("Enchants")
@@ -1382,28 +1659,39 @@ def test_augments_card_merges_the_profession_recipes():
     p = _page()
     p._items_set_mode("Enchants")
     p._ench_tabs._btns["Augments"].click()
-    assert len(p._ench_enchanter) == 34
-    assert len(p._ench_outfitter) == 7
-    assert len(p._ench_blacksmith) == 7
+    enchanter = _crafted(prefixes=("ScrollOf", "Formula"))
+    outfitter = _crafted("AugmentOutfitter")
+    blacksmith = _crafted("AugmentBlacksmith")
+    augments = enchanter + outfitter + blacksmith
+    assert len(p._ench_enchanter) == len(enchanter)
+    assert len(p._ench_outfitter) == len(outfitter)
+    assert len(p._ench_blacksmith) == len(blacksmith)
     rows = p._ench_enchanter + p._ench_outfitter + p._ench_blacksmith
     assert all(idata.recipe(it["id"]) for it in rows)
-    assert _grid_rows(p._ench_augments_lay) == 48
+    assert _grid_rows(p._ench_augments_lay) == len(augments)
     # no card header — the job sub-headers already say what's inside
     assert not any(lb.text().startswith("CRAFTABLE") for lb in
                    p._ench_augments_card.findChildren(QtWidgets.QLabel))
-    # every row shows the stats it grants (43 of 48 — only the five
-    # weapon formulas carry no flat stats; the corrupted scrolls now
-    # read their +4 grant AND −4 Vitality drain)
+    # every row shows the stats it grants (a chip per positive stat — only
+    # the seven weapon formulas carry no flat stats, their resolved effect
+    # reads in the STATS column instead; the corrupted scrolls read their
+    # +7 grant AND −4 Vitality drain)
     glabels = [lb.text() for lb in p._ench_augments_card.findChildren(
         QtWidgets.QLabel) if lb.text().startswith("+")]
-    assert "+2 Strength + +2 Dexterity" in glabels  # Honed Bronze Plate
-    assert "+2 Intellect + +2 Faith" in glabels     # Divine Embroidery
-    assert "+15 Critical" in glabels                # Formula: Critical
-    assert "+4 Strength" in glabels                 # corrupted scroll
+    # the chips are the SHIPPED values, so read a few rows' stats out of
+    # the item data rather than pinning numbers that move with a rebalance
+    for pool, name in ((p._ench_blacksmith, "Honed Bronze Plate"),
+                       (p._ench_outfitter, "Divine Iced Embroidery"),
+                       (p._ench_enchanter,
+                        "Magic Formula: Superior Critical Chance")):
+        it = next(x for x in pool if x["name"] == name)
+        assert all(f"+{s['v']} {s['n']}" in glabels
+                   for s in (idata.own_stats(it) or [])), name
+    assert "+7 Strength" in glabels                 # corrupted scroll
     drain = next(lb for lb in p._ench_augments_card.findChildren(
         QtWidgets.QLabel) if lb.text() == "−4 Vitality")
     assert theme.DANGER in drain.styleSheet()
-    assert sum(1 for t in glabels if t.startswith("+")) == 43
+    assert sum(1 for t in glabels if t.startswith("+")) == _stat_chips(augments)
     # the five weapon Magic Formulas carry no flat stats — each row
     # shows its resolved enchant effect IN THE STATS column instead, so
     # a weapon enchant compares against the stat rows without opening
@@ -1413,7 +1701,7 @@ def test_augments_card_merges_the_profession_recipes():
         QtWidgets.QLabel)
         if lb.text().startswith(("Your Attacks", "Your Combo Attack",
                                  "Participating"))]
-    assert len(notes) == 5
+    assert len(notes) == 7
     assert any("Fervor" in t and "stacking" in t for t in notes)     # Devote
     assert any("Critical Chance" in t and "stacking" in t
                for t in notes)                                         # Zealot
@@ -1443,7 +1731,7 @@ def test_augments_card_merges_the_profession_recipes():
         QtWidgets.QLabel)
         if lb.text().startswith(("ENCHANTER", "OUTFITTER", "BLACKSMITH"))
         and not lb.text().endswith("AUGMENTS")]
-    assert len(badges) == 48
+    assert len(badges) == len(augments)
     assert all("LV" not in b.text() for b in badges)
     # each badge names the slot the augment applies to — the Outfitter
     # embroideries go on the Back, the Blacksmith plates on the Chest,
@@ -1451,18 +1739,18 @@ def test_augments_card_merges_the_profession_recipes():
     # +2/corrupted scrolls enchant any gear, so their badge names the
     # TEMP slot with the buff's timer as the gold accent
     texts = [b.text() for b in badges]
-    assert texts.count("OUTFITTER · BACK") == 7
-    assert texts.count("BLACKSMITH · CHEST") == 7
-    assert texts.count("ENCHANTER · FEET") == 10
-    assert texts.count("ENCHANTER · HANDS") == 10
-    assert texts.count("ENCHANTER · WEAPON") == 5
+    assert texts.count("OUTFITTER · BACK") == 14
+    assert texts.count("BLACKSMITH · CHEST") == 14
+    assert texts.count("ENCHANTER · FEET") == 15
+    assert texts.count("ENCHANTER · HANDS") == 15
+    assert texts.count("ENCHANTER · WEAPON") == 9
     # the TEMP badges carry the embedded clock + gold timer as rich text,
     # so they never equal the bare string — match the segments (a
-    # duplicated 'ENCHANTER · TEMP · 30M · 30M' would fail below)
+    # duplicated 'ENCHANTER · TEMP · 1H · 1H' would fail below)
     temp_txts = [t for t in texts
                  if t.startswith("ENCHANTER") and "TEMP" in t]
-    assert len(temp_txts) == 9
-    assert all(t.count("30M") == 1 for t in temp_txts)
+    assert len(temp_txts) == 14
+    assert all(t.count("1H") == 1 for t in temp_txts)
     # each badge wears its SLOT's color, matching the slot chips —
     # the three Enchanter slots each their own (FEET orange, HANDS
     # green, WEAPON gold), BACK epic-purple, CHEST rare-blue; the
@@ -1509,24 +1797,25 @@ def test_augments_card_merges_the_profession_recipes():
     assert "Blank Page ×1" in detail.text()
     # the search narrows by job (each family by name), a material
     p._ench_search.setText("enchanter")
-    assert _grid_rows(p._ench_augments_lay) == 34
+    assert _grid_rows(p._ench_augments_lay) == len(enchanter)
     p._ench_search.setText("outfitter")
-    assert _grid_rows(p._ench_augments_lay) == 7
+    assert _grid_rows(p._ench_augments_lay) == len(outfitter)
     p._ench_search.setText("blacksmith")
-    assert _grid_rows(p._ench_augments_lay) == 7
+    assert _grid_rows(p._ench_augments_lay) == len(blacksmith)
     p._ench_search.setText("paper")
-    assert _grid_rows(p._ench_augments_lay) == 25   # all formulas
+    assert _grid_rows(p._ench_augments_lay) == 39   # all formulas
     p._ench_search.setText("scroll")
-    assert _grid_rows(p._ench_augments_lay) == 9    # the nine scrolls
+    assert _grid_rows(p._ench_augments_lay) == 14   # the scrolls and their tiers
     p._ench_search.clear()
     # a stat filter narrows the card in place — no jump off
     stats = _filter_stats(p)
     p._ench_stat.setCurrentIndex(stats.index("Strength") + 1)
     assert p._ench_augments_card.isVisible()         # stays put
     assert p._ench_tabs.currentText() == "Augments"
-    assert 0 < _grid_rows(p._ench_augments_lay) < 48   # Strength-granting only
+    assert 0 < _grid_rows(p._ench_augments_lay) < len(augments), \
+        "Strength-granting only"
     p._ench_stat.setCurrentIndex(0)   # back to All stats
-    assert _grid_rows(p._ench_augments_lay) == 48
+    assert _grid_rows(p._ench_augments_lay) == len(augments)
 
 
 def test_augments_slot_chips_and_shared_stat_filter():
@@ -1578,7 +1867,7 @@ def test_augments_slot_chips_and_shared_stat_filter():
     # the embedded clock + gold timer as rich text, so match the segments)
     p._ench_aug_slot.setCurrentIndex(p._ench_aug_slot.findData("TEMP"))
     badges = _badges()
-    assert len(badges) == 9, badges
+    assert len(badges) == 14, badges
     assert all(b.startswith("ENCHANTER") and "TEMP" in b
                for b in badges), badges
     # All slots restores the full table
@@ -1586,7 +1875,7 @@ def test_augments_slot_chips_and_shared_stat_filter():
     assert len(_row_names(p._ench_augments_lay)) == all_n
     # the SHARED page-wide Stat chips narrow the augments rows to those
     # granting the stat — the corrupted Strength scroll matches via its
-    # +4 trade, the plain Strength scroll via its +2 own stat
+    # +7 trade, the plain Strength scroll via its +2 own stat
     p._ench_stat.setCurrentIndex(
         _filter_stats(p).index("Strength") + 1)
     names = _row_names(p._ench_augments_lay)
@@ -1601,7 +1890,7 @@ def test_augments_slot_chips_and_shared_stat_filter():
         c = p._ench_corrupt_by_item.get(it["id"])
         corrupt = c is not None and "Strength" in (c["stat"], c["penalty"])
         assert grants or corrupt, n
-    # composing: slot + shared stat narrow within the slot (the two
+    # composing: slot + shared stat narrow within the slot (only the
     # HANDS Strength formulas remain)
     p._ench_aug_slot.setCurrentIndex(p._ench_aug_slot.findData("HANDS"))
     joined = _row_names(p._ench_augments_lay)
@@ -1621,14 +1910,23 @@ def test_craft_lists_order_highest_level_first():
     lead the plain LV 1) — alphabetical names within a level."""
     p = _page()
     p._items_set_mode("Enchants")
-    # elixirs + food: level descending, names alphabetical within a level
-    for items, lay in ((p._ench_elixirs, p._ench_elixirs_lay),
+    # elixirs + potions + food: level descending, names alphabetical within
+    # a level. Two potions share a display name ('Shield Potion' is both
+    # the LV 5 and the LV 8 craft), so each rendered row takes its level
+    # from a descending pool per name — a name-keyed dict would collapse
+    # the pair and read the wrong tier.
+    for items, lay in ((p._ench_elixirs + p._ench_potions,
+                        p._ench_elixirs_lay),
                        (p._ench_foods, p._ench_foods_lay)):
-        lv = {it["name"]: (idata.recipe(it["id"]) or {}).get("level") or 0
-              for it in items}
+        pool: dict[str, list[int]] = {}
+        for it in items:
+            lev = (idata.recipe(it["id"]) or {}).get("level") or 0
+            pool.setdefault(it["name"], []).append(lev)
+        for levs in pool.values():
+            levs.sort(reverse=True)
         names = _table_names(lay)   # the cards are one table each
         assert len(names) == len(items)
-        levels = [lv[n] for n in names]
+        levels = [pool[n].pop(0) for n in names]
         assert levels == sorted(levels, reverse=True), names
         for lev in sorted(set(levels), reverse=True):
             grp = [n for n, l in zip(names, levels) if l == lev]
@@ -1646,19 +1944,24 @@ def test_craft_lists_order_highest_level_first():
     for job in ("Enchanter", "Outfitter", "Blacksmith"):
         grp = [l for n, j, l in zip(names, jobs, levels) if j == job]
         assert grp == sorted(grp, reverse=True), (job, grp)
-    # scrolls: corrupted LV 6 lead the plain LV 1, alphabetical within
     lvl = {}
-    for s in p._ench_scrolls:
-        lvl[f"Scroll of {s}"] = (
-            (idata.recipe(p._ench_scroll_items[s]) or {}).get("level") or 0)
+    for r in p._ench_scrolls:
+        nm = ((idata.item(r["item"]) or {}).get("name")
+              or "").replace(" Of ", " of ")
+        lvl[nm] = (idata.recipe(r["item"]) or {}).get("level") or 0
     for c in p._ench_corrupt:
         lvl[f"Scroll of Corrupted {c['stat']}"] = (
             (idata.recipe(c["item"]) or {}).get("level") or 0)
+    # scrolls: the +7 tier-II rows (LV 7) lead the corrupted LV 6, which
+    # lead the +2 tier-I rows (LV 1), alphabetical within a level — the
+    # dim NAME / LV / STATS header is not one of those rows
     grid = _grid(p._ench_scrolls_lay)
-    names = [_row_name(grid, r) for r in range(grid.rowCount())]
+    names = [_row_name(grid, r) for r in _data_rows(grid)]
     levels = [lvl[n] for n in names]
     assert levels == sorted(levels, reverse=True), names
-    assert names == sorted(names, key=str.lower), names
+    for lev in sorted(set(levels), reverse=True):
+        grp = [n for n, l in zip(names, levels) if l == lev]
+        assert grp == sorted(grp, key=str.lower), (lev, grp)
 
 
 def _infusion_chips(p) -> dict:
@@ -1695,10 +1998,12 @@ def test_infusions_tab_lists_heroic_patterns():
     p._ench_tabs._btns["Infusions"].click()
     assert p._ench_infusions_card.isVisible()
     pool = p._ench_infusions
-    # Nightling is the 2026 patch's Demon faction: the pool derives straight
-    # from the item sheet, so it appears on its own (no code change needed)
+    # Nightling (Demon) and Swarowl are the 2026 patch's new factions: the pool
+    # derives straight from the item sheet, so they appear on their own (no
+    # code change needed)
     assert {(x["faction"], x["role"]) for x in pool} == {
-        (f, r) for f in ("Bee", "Kobold", "Manfish", "Crimson", "Nightling")
+        (f, r) for f in ("Bee", "Kobold", "Manfish", "Crimson", "Nightling",
+                         "Swarowl")
         for r in ("DPS", "Tank", "Support")}
     # wiring rides the pool, so the next faction can't break this test
     assert len(pool) == len({x["item"] for x in pool})
@@ -1706,7 +2011,7 @@ def test_infusions_tab_lists_heroic_patterns():
     # sorts alphabetically, so this pins the DISPLAY order), exactly one lit
     chips = _infusion_chips(p)
     assert list(chips) == ["Bee", "Kobold", "Manfish", "Crimson",
-                           "Nightling"], list(chips)
+                           "Nightling", "Swarowl"], list(chips)
     assert [c.isChecked() for c in chips.values()].count(True) == 1
     assert not any("filter" in c.text().lower() for c in chips.values())
     # there is no role chooser any more: the roles survive as the row ORDER
@@ -1726,7 +2031,7 @@ def test_infusions_tab_lists_heroic_patterns():
     assert len([w for w in p._ench_infusion_rows.findChildren(
         QtWidgets.QFrame, "Card") if w.property("item_id")]) == 3
     body = _row_text(p)
-    for want in ("Hive Venom", "Resine Armor", "Nectar Balls",
+    for want in ("Hive Venom", "Resin Armor", "Nectar Balls",
                  "(2) Set :", "(4) Set :", "(6) Set :"):
         assert want in body, want
     # the heroic source rides each row's HEADER line (the boss whose *_LT2
@@ -2029,6 +2334,39 @@ def test_infusion_row_names_are_plain_text_not_buttons(monkeypatch):
         more.styleSheet(), more.styleSheet()
 
 
+def test_infusion_more_toggle_rebuilds_the_rows(monkeypatch):
+    """MORE / LESS changes what every tier renders, so it must invalidate
+    the card body instead of riding the tab-switch fast path."""
+    from farever_companion.ui.pages.items import enchants as inf
+    monkeypatch.setattr(inf, "_TIER_PREVIEW_W", 40)   # force the trim
+    p = _page()
+    p._items_set_mode("Enchants")
+    p._ench_tabs._btns["Infusions"].click()
+
+    def rows():
+        return p._ench_infusion_rows
+
+    def labels(host):
+        return [lb for lb in host.findChildren(QtWidgets.QLabel)]
+
+    # a clipped preview keeps the full sentence as its tooltip
+    clipped = [lb for lb in labels(rows()) if lb.toolTip()]
+    assert clipped, "the forced trim clipped no tier"
+    full = clipped[0].toolTip()
+    assert clipped[0].text() != full
+    more = next(b for b in rows().findChildren(QtWidgets.QPushButton)
+                if b.text().startswith("MORE"))
+    more.click()
+    assert p._ench_infusion_expand is True
+    assert any(lb.text() == full for lb in labels(rows())), \
+        "MORE did not rebuild the rows with the full text"
+    less = next(b for b in rows().findChildren(QtWidgets.QPushButton)
+                if b.text().startswith("LESS"))
+    less.click()
+    assert p._ench_infusion_expand is False
+    assert not any(lb.text() == full for lb in labels(rows()))
+
+
 def test_infusion_tier_tags_are_one_uniform_color():
     """The (2)/(4)/(6) tags share one label color — a gold (4) tag made the
     label read as part of the affix — while the BODIES carry the ladder: the
@@ -2120,7 +2458,8 @@ def test_infusions_search_narrows_by_boss_faction_role():
     p._ench_search.setText("bee")
     assert _counts(p)["INFUSIONS"] == 3      # Bee rows only; Kobold is not 'bee'
     p._ench_search.setText("tank")
-    assert _counts(p)["INFUSIONS"] == 5      # one Tank per faction
+    assert _counts(p)["INFUSIONS"] == sum(   # one Tank per faction
+        1 for pat in p._ench_infusions if pat["role"] == "Tank")
     # the granted skill is searchable: its name and its ultimate
     p._ench_search.setText("hive venom")
     assert _counts(p)["INFUSIONS"] == 1
@@ -2136,22 +2475,25 @@ def test_heroic_infusion_pool_maps_bosses_to_dungeons():
     infusion grants once applied (the Infusion_<Faction>_<Role> skill
     row; ultimate when the sheet names one)."""
     pool = {x["item"]: x for x in idata.heroic_infusions()}
-    # 15 = the four launch factions x DPS/Tank/Support, plus the 2026 patch's
-    # Nightling (Demon) trio — the pool derives from the item sheet, so the
-    # count grows with the sheet by design
-    assert len(pool) == 15
+    # one pool entry per compiled pattern row, so a new faction (or role)
+    # moves the count with the sheet instead of invalidating this check
+    patterns = [it for it in idata.items()
+                if (it.get("type") or "") == "InfusionPattern"]
+    assert len(pool) == len(patterns)
     assert {(x["faction"], x["role"]) for x in pool.values()} == {
-        (f, r) for f in ("Bee", "Kobold", "Manfish", "Crimson", "Nightling")
+        (f, r) for f in ("Bee", "Kobold", "Manfish", "Crimson", "Nightling",
+                         "Swarowl")
         for r in ("DPS", "Tank", "Support")}
     assert pool["InfusionPattern_Bee_DPS"]["boss"] == "Gatsbee"
     assert pool["InfusionPattern_Kobold_Tank"]["boss"] == "Ratsar"
     assert pool["InfusionPattern_Manfish_Support"]["boss"] == "Nepsilon"
-    assert pool["InfusionPattern_Bee_DPS"]["dungeon"] == "Bee Hive"
+    assert pool["InfusionPattern_Bee_DPS"]["dungeon"] == \
+        "Trunk of the Hivetree"
     # Crimson's heroic dungeons resolved with the refreshed scan, so the four
-    # launch factions all map; Nightling's (the new Demon dungeon is not in
-    # the scan yet) honestly carries '' — the designed fallback for an
-    # unresolved boss (re-scan after the new patch data)
-    unresolved = {"Nightling"}
+    # launch factions all map; Nightling's and Swarowl's (their new dungeons
+    # are not in the scan yet) honestly carry '' — the designed fallback for
+    # an unresolved boss (re-scan after the new patch data)
+    unresolved = {"Nightling", "Swarowl"}
     mapped = [x for x in pool.values() if x["faction"] not in unresolved]
     assert all(x["dungeon"] for x in mapped)
     assert all(x["boss"] == "" and x["dungeon"] == ""

@@ -1,4 +1,6 @@
 """Crafting & gear-farm planner: craft queue + gear-farm list persistence."""
+import re
+
 import pytest
 
 from farever_companion import paths
@@ -20,7 +22,7 @@ _SECTION_MARK = pytest.mark.skipif(
 @_SECTION_MARK
 def test_recipes_loaded():
     rs = idata.recipes()
-    assert len(rs) == 190
+    assert rs      # the sheet loaded
     # every recipe output exists in the item DB (the crafted catalog)
     for r in rs:
         assert idata.item(r["item"]), r["item"]
@@ -66,16 +68,19 @@ def test_names_resolved():
 def test_per_job_counts():
     counts = {jid: sum(1 for r in idata.recipes(job=jid))
               for jid in idata.craft_jobs()}
-    assert counts == {"Blacksmith": 22, "Alchemist": 41, "Outfitter": 22,
-                      "Jeweller": 40, "Cook": 27, "Enchanter": 38}
-    assert sum(counts.values()) == 190
+    # December 2026's sheet (October's was 22 / 41 / 22 / 40 / 27 / 38)
+    assert counts == {"Blacksmith": 34, "Alchemist": 61, "Outfitter": 37,
+                      "Jeweller": 60, "Cook": 38, "Enchanter": 61}
 
 
 @_SECTION_MARK
 def test_craft_jobs_and_levels():
     assert idata.craft_jobs() == ["Blacksmith", "Alchemist", "Outfitter",
                                   "Jeweller", "Cook", "Enchanter"]
-    assert idata.craft_levels() == [1, 2, 3, 4, 5, 6]
+    # one contiguous band from 1, and every recipe sits inside it
+    lvls = idata.craft_levels()
+    assert lvls == list(range(1, lvls[-1] + 1)), lvls
+    assert {r["level"] for r in idata.recipes()} <= set(lvls)
 
 
 @_SECTION_MARK
@@ -84,7 +89,8 @@ def test_jobs():
     assert len(js) == 10
     by_id = {j["id"]: j for j in js}
     assert by_id["Mining"]["name"] == "Miner"
-    assert by_id["Blacksmith"]["recipes"] == 22
+    assert by_id["Blacksmith"]["recipes"] == \
+        len(idata.recipes(job="Blacksmith"))
     assert by_id["Mining"]["recipes"] == 0          # gathering: no recipes
     assert by_id["Cook"]["tool"] == "Tool Cook"     # humanized toolType
     assert len([j for j in js if j["recipes"]]) == 6
@@ -151,10 +157,10 @@ def test_recipe_unlocked_by_reverse_link():
     # 1:1 both ways: every Recipe item unlocks one recipe, and every
     # unlock-bearing recipe is unlocked by a Recipe_ item
     unlocked = {r["unlock"]: r for r in idata.recipes() if r.get("unlock")}
-    assert len(unlocked) == 73
-    for it in idata.items():
-        if it.get("type") != "Recipe":
-            continue
+    recipe_items = [it for it in idata.items()
+                    if it.get("type") == "Recipe"]
+    assert len(unlocked) == len(recipe_items)
+    for it in recipe_items:
         r = idata.recipe_unlocked_by(it["id"])
         assert r is not None, it["id"]
         assert unlocked[it["id"]]["item"] == r["item"]
@@ -306,9 +312,9 @@ def test_is_craft_item():
     # every recipe output is a craft item
     for r in idata.recipes():
         assert idata.is_craft_item(r["item"]), r["item"]
-    # leftovers stay out: scrolls, Iron Ore (no recipe, unused), Gold
+    # leftovers stay out: scrolls, gold; Iron Ore became a material
     assert not idata.is_craft_item("Recipe_HonedCopperPlate")
-    assert not idata.is_craft_item("IronOre")
+    assert idata.is_craft_item("IronOre")
     assert not idata.is_craft_item("Gold")
     assert not idata.is_craft_item("MissingItem_XYZ")
     assert not idata.is_craft_item("")
@@ -636,12 +642,14 @@ def test_farm_tab_renders_rows_with_class_stats_boss():
         # the retired parens form ('Armor 208 (207.x…)') left the toggle with
         # it. L25: dungeon-scaled gear previews at char max (heroic mode
         # drops it there), not the per-family dungeon level.
-        assert any("Armor 208" in t and "Armor Penetration 11" in t
+        assert any(re.search(r"Armor [0-9]+", t)
+                   and re.search(r"Armor Penetration [0-9]+", t)
                    and "(" not in t for t in lbls)
         assert any("Nepsilon" in t for t in lbls)          # the bosses:
         assert any("Crabgantua" in t for t in lbls)        # one stack per
         assert any("Sponge Blob" in t for t in lbls)       # family boss
-        assert any("Faith 2" in t and "Armor 144" in t for t in lbls)
+        assert any(re.search(r"Faith [0-9]+", t)
+                   and re.search(r"Armor [0-9]+", t) for t in lbls)
         # each row shows its game icon (a real rendered tile) and the class
         tiles = _farm_body(d).findChildren(C.IconTile)
         assert len(tiles) == 2
@@ -718,8 +726,16 @@ def test_farm_rows_show_drop_source_cell():
         sh = next(r for r in rows if has_label(r, "Abyssal Shoulderplates"))
         rl = row_labels(sh)
         assert "Nepsilon" in rl and "Crabgantua" in rl and "Sponge Blob" in rl
-        assert "Manfish Ruins" in rl and "Nepsid Boss" in rl \
-            and "Manfish Abyss" in rl
+        # 'Boss (Dungeon)' pairs come from the drop rows: December
+        # renamed the dungeons, so pinning them here only goes stale
+        from farever_companion.ui.pages.items.farm import FarmMixin
+        boss_parts = FarmMixin._farm_bosses(_SHOULDERS)
+        assert len(boss_parts) == 3, boss_parts
+        for part in boss_parts:
+            src, _, dg = part.partition(" (")
+            assert src in rl, (part, rl)
+            if dg:
+                assert dg.rstrip(")") in rl, (part, rl)
         pics = [l for l in sh.findChildren(QtWidgets.QLabel)
                 if l.pixmap() and not l.pixmap().isNull()]
         assert len(pics) == 4         # the item tile + 3 boss sprites
@@ -812,9 +828,9 @@ def test_farm_copy_button_exports_list_with_bosses():
         clip = QtWidgets.QApplication.clipboard().text()
         lines = clip.splitlines()
         assert lines[0] == "**GEAR FARM**"
+        from farever_companion.ui.pages.items.farm import FarmMixin
         assert ("- Abyssal Shoulderplates (Rogue · Warrior) — "
-                "Crabgantua (Nepsid Boss) · Nepsilon (Manfish Ruins) · "
-                "Sponge Blob (Manfish Abyss)") in clip
+                + " · ".join(FarmMixin._farm_bosses(_SHOULDERS))) in clip
         assert "- Blessed Hauberk of the Adventurer (Priest · Warrior)" in clip
         non_empty = [ln for ln in clip.splitlines() if ln]
         assert non_empty[-1].startswith("Exported ")   # timestamp

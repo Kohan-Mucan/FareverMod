@@ -30,6 +30,7 @@ Toggle between the compiled atlas (minimap) and the loose fallback folder
 """
 from __future__ import annotations
 
+import copy
 import math
 import random
 import types
@@ -46,6 +47,7 @@ from farever_companion.data import icons, atlas
 from farever_companion import paths
 from farever_companion.ui.overlays.entity_rows import RowSpec
 from farever_companion.ui.overlays.entity_overlay import EntityOverlay
+from farever_companion.ui.overlays.minimap import MinimapOverlay
 from farever_companion.ui.overlays.dungeon_overlay import DungeonOverlay
 from farever_companion.ui.overlays.dps import DpsOverlay
 from farever_companion.ui.overlays.dummy_overlay import DummyOverlay
@@ -166,9 +168,29 @@ class _FakeModel:
 
     hl = None
     units_ok = True
+    # the DPS tracker's wipe marker: the LAST DEATH row's dismissal names
+    # this marker, and the minimap's skull fixture uses the same one, so the
+    # one shared dismissal can be seen working across both surfaces
+    dps = types.SimpleNamespace(last_local_death_m=5.0)
 
     def player_xyz(self):
-        return (0.0, 0.0, 0.0)
+        # The demo stands at 30m and the fixtures sit above, below and level
+        # with it. At 0.0 every row read "level", so the preview never
+        # showed a ▲ or a ▼ and the height column could not be judged.
+        return (0.0, 0.0, 30.0)
+
+    # A view for the preview: no camera matrix, facing north. Without these
+    # `hud_view_phi` swallowed an AttributeError and returned None, so the
+    # dev HUD could never show a «/» cue at all — the row-marker
+    # modes could not be judged here.
+    def view_matrix(self):
+        return None
+
+    def camera_yaw(self):
+        return 0.0
+
+    def player_heading(self):
+        return None
 
     def player_profile(self):
         return ""
@@ -221,8 +243,9 @@ class _FakeEnt:
 
 
 class _FakeOrb:
-    def __init__(self, orb_id):
+    def __init__(self, orb_id, x=0.0, y=0.0, z=0.0):
         self.orb_id = orb_id
+        self.x, self.y, self.z = x, y, z
 
 
 class _FakeChest:
@@ -260,10 +283,10 @@ class _FakeDrop:
 
 
 class _FakeFood:
-    def __init__(self, name, addr=0, x=0.0, y=0.0):
+    def __init__(self, name, addr=0, x=0.0, y=0.0, z=0.0):
         self.name = name
         self.addr = addr
-        self.x, self.y = x, y
+        self.x, self.y, self.z = x, y, z
 
     def dist2d(self, x, y):
         return math.hypot(self.x - x, self.y - y)
@@ -306,21 +329,24 @@ def _sample_fixtures():
     _DEV_NAMES["Gatsbee"] = "Gatsbee"; _DEV_BOSS.add("Gatsbee")
     _DEV_NAMES["Crabgantua"] = "Crabgantua"
 
-    spark = _FakeEnt("Crab_Z1W_U", 0x1001, "spark", x=10, y=5)
+    # heights (z) relative to the demo player at 30m: at least one above,
+    # one below and one level, so every column state shows in the preview
+    spark = _FakeEnt("Crab_Z1W_U", 0x1001, "spark", x=10, y=5, z=24.0)
     enemies = [
-        _FakeEnt("Wolf_Z1W", 0x1002, "enemy", x=20, y=12),
-        _FakeEnt("Crimson_Z1W_Captain_E", 0x1003, "enemy", x=22, y=14),
-        _FakeEnt("Gatsbee", 0x1004, "enemy", x=24, y=16),
+        _FakeEnt("Wolf_Z1W", 0x1002, "enemy", x=20, y=12, z=44.0),
+        _FakeEnt("Crimson_Z1W_Captain_E", 0x1003, "enemy", x=22, y=14,
+                  z=30.0),
+        _FakeEnt("Gatsbee", 0x1004, "enemy", x=24, y=16, z=57.0),
     ]
     players = [
-        _FakeEnt("warrior", 0x2001, "hero", cls="ent.hero.warrior"),
-        _FakeEnt("rogue", 0x2002, "hero", cls="ent.hero.rogue"),
-        _FakeEnt("mage", 0x2003, "hero", cls="ent.hero.mage"),
-        _FakeEnt("priest", 0x2004, "hero", cls="ent.hero.priest"),
+        _FakeEnt("warrior", 0x2001, "hero", cls="ent.hero.warrior", z=34.0),
+        _FakeEnt("rogue", 0x2002, "hero", cls="ent.hero.rogue", z=30.0),
+        _FakeEnt("mage", 0x2003, "hero", cls="ent.hero.mage", z=21.0),
+        _FakeEnt("priest", 0x2004, "hero", cls="ent.hero.priest", z=30.0),
     ]
     companions = [
-        _FakeEnt("Rabbit_Spark", 0x3001, "companion"),
-        _FakeEnt("Rabbit_Brown", 0x3002, "companion"),
+        _FakeEnt("Rabbit_Spark", 0x3001, "companion", z=27.0),
+        _FakeEnt("Rabbit_Brown", 0x3002, "companion", z=30.0),
     ]
 
     ore_ids = ("copperore", "tinore", "tungstene")
@@ -329,18 +355,19 @@ def _sample_fixtures():
     gatherables = []
     for i, label in enumerate(gath_labels):
         kind = "ore" if label in ore_ids else "flower"
-        gatherables.append(((i * 2, 0.0, 0.0, kind, label, label), float(10 + i * 3)))
+        gatherables.append(((i * 2, 0.0, 26.0 + i * 1.5, kind, label, label),
+                            float(10 + i * 3)))
 
     # Use clean ids (no "2"); the opened/collected ones are flagged done so the
     # HUD renders the renamed done-state sprites (chestopen / orbdone).
-    orbs = [_FakeOrb("orb"), _FakeOrb("orbdone")]
+    orbs = [_FakeOrb("orb", z=36.0), _FakeOrb("orbdone", z=30.0)]
     chests = [
-        _FakeChest("chest", 5.0, 5.0, 0.0, 12.0),
-        _FakeChest("chestopen", 6.0, 6.0, 0.0, 14.0, state="OPENED"),
-        _FakeChest("recipe", 7.0, 7.0, 0.0, 16.0, loot_table="recipe_table"),
+        _FakeChest("chest", 5.0, 5.0, 33.0, 12.0),
+        _FakeChest("chestopen", 6.0, 6.0, 30.0, 14.0, state="OPENED"),
+        _FakeChest("recipe", 7.0, 7.0, 44.0, 16.0, loot_table="recipe_table"),
     ]
     # Static POI: (x, y, z, kind, label, id, boss_id, level, dungeon_name)
-    static_pois = [((0.0, 0.0, 0.0, "dungeon", "Crabgantua", "Crabgantua",
+    static_pois = [((0.0, 0.0, 30.0, "dungeon", "Crabgantua", "Crabgantua",
                      "Gatsbee", 50, "Crabgantua's Gorge"), 40.0)]
 
     loots = []
@@ -361,18 +388,24 @@ def _sample_fixtures():
         picks["Legendary"] = "Daggers_Demondash"
         loots = [
             _FakeDrop(iid, 1, float(1 + i), float(1 + i),
+                      z=29.0 + i * 1.5,
                       rarity=("Legendary" if r == "Legendary" else None))
             for i, (r, iid) in enumerate(picks.items())
         ]
     except Exception:
         loots = []
 
-    foods = [_FakeFood("Feast", 0x4001, 2.0, 2.0)]
+    foods = [_FakeFood("Feast", 0x4001, 2.0, 2.0, 41.0)]
+
+    # the corpse the Entity HUD's own LAST DEATH row points at (that row is
+    # Entity-HUD only — the Dungeon HUD never draws one)
+    # beyond the 100m auto-hide, so the LAST DEATH section renders
+    death_xyz = (140.0, -90.0, 30.0)
 
     return dict(spark=spark, enemies=enemies, players=players,
                 companions=companions, gatherables=gatherables,
                 orbs=orbs, chests=chests, static_pois=static_pois,
-                loots=loots, foods=foods)
+                loots=loots, foods=foods, death_xyz=death_xyz)
 
 
 def _sample_dungeon_fixtures():
@@ -396,17 +429,19 @@ def _sample_dungeon_fixtures():
     # enemies -> list of (ent, dist, kind) where kind in
     # {"boss","elite","trash","avoid","clone_real"}
     enemies = [
-        (_FakeEnt("Wolf_Z1W", 0x1002, "enemy", x=20, y=12, hp=80.0), 12.0, "trash"),
+        (_FakeEnt("Wolf_Z1W", 0x1002, "enemy", x=20, y=12, z=44.0,
+                  hp=80.0), 12.0, "trash"),
         (_FakeEnt("Crimson_Z1W_Captain_E", 0x1003, "enemy", x=22, y=14,
-                  hp=320.0), 14.0, "elite"),
-        (_FakeEnt("Gatsbee", 0x1004, "enemy", x=24, y=16, hp=9999.0), 16.0, "boss"),
+                  z=30.0, hp=320.0), 14.0, "elite"),
+        (_FakeEnt("Gatsbee", 0x1004, "enemy", x=24, y=16, z=57.0,
+                  hp=9999.0), 16.0, "boss"),
     ]
     # players -> list of (ent, dist); is_hero so the group section styles them
     players = [
         (_FakeEnt("warrior", 0x2001, "hero", cls="ent.hero.warrior",
-                  is_hero=True), 5.0),
+                  z=34.0, is_hero=True), 5.0),
         (_FakeEnt("priest", 0x2004, "hero", cls="ent.hero.priest",
-                  is_hero=True), 6.0),
+                  z=21.0, is_hero=True), 6.0),
     ]
 
     loots = []
@@ -427,13 +462,14 @@ def _sample_dungeon_fixtures():
         picks["Legendary"] = "Daggers_Demondash"
         loots = [
             _FakeDrop(iid, 1, float(1 + i), float(1 + i),
+                      z=29.0 + i * 1.5,
                       rarity=("Legendary" if r == "Legendary" else None))
             for i, (r, iid) in enumerate(picks.items())
         ]
     except Exception:
         loots = []
 
-    foods = [_FakeFood("Feast", 0x4001, 2.0, 2.0)]
+    foods = [_FakeFood("Feast", 0x4001, 2.0, 2.0, 41.0)]
     orbs = [
         _DgOrb("Z1_Dungeon_Crabgantua_InstanceOrb_1", 3.0, 3.0, 0.0),
         _DgOrb("Z1_Dungeon_Crabgantua_InstanceOrb_2", 4.0, 4.0, 0.0),
@@ -489,6 +525,14 @@ class DevEntityHud(EntityOverlay):
             self._static_pois = fx["static_pois"]
             self._loots = fx["loots"]
             self._foods = fx["foods"]
+            # the LAST DEATH row's corpse: injected directly (the real edge
+            # logic is pinned by test_entity_hud_tracks_the_last_death_like_…),
+            # but a dismissal from EITHER surface hides it, as the tracker does
+            death = fx.get("death_xyz")
+            if death is not None and self.s.last_death_dismissed(
+                    float(self.model.dps.last_local_death_m or 0.0)):
+                death = None
+            self._death_xyz = death
             self._sel = None
             self._owned = None
             profile = self.model.player_profile()
@@ -499,7 +543,16 @@ class DevEntityHud(EntityOverlay):
             isz = round(self.s.icon_size * self._scale)
             show_e = getattr(self.s, "show_enemies", True)
             show_s = getattr(self.s, "show_spark_mobs", True)
-            self._render_sections(profile, done_list, isz, show_e, show_s)
+            # every section must be visible in the preview: the LAST DEATH
+            # switch is forced on for THIS render only, so the user's own
+            # `entity_last_death` is neither changed nor written
+            prev_last_death = getattr(self.s, "entity_last_death", False)
+            self.s.entity_last_death = True
+            try:
+                self._render_sections(profile, done_list, isz, show_e,
+                                      show_s)
+            finally:
+                self.s.entity_last_death = prev_last_death
         except Exception:
             import traceback
             traceback.print_exc()
@@ -736,7 +789,8 @@ class DevIconsPage(QtWidgets.QWidget):
         self._mode_cb.addItems(["Entity HUD (1:1)", "Dungeon HUD (1:1)",
                                 "Top DPS HUD (1:1)", "Test Dummy HUD (1:1)",
                                 "Run Timer HUD (1:1)",
-                                "Minimap markers", "Minimap viewer", "UI icons"])
+                                "Minimap markers", "Minimap viewer",
+                                "Minimap HUD (1:1)", "UI icons"])
         self._mode_cb.currentTextChanged.connect(self._on_mode)
         bl.addWidget(self._mode_cb)
 
@@ -769,6 +823,7 @@ class DevIconsPage(QtWidgets.QWidget):
         self._speedrun_hud = None
         self._sr_open = 0          # SpeedRun tab opens: walks _SR_SCENARIOS
         self._minimap_viewer = None
+        self._minimap_hud = None
         self._scroll.setWidget(self._body)
         root.addWidget(self._scroll, 1)
 
@@ -814,6 +869,7 @@ class DevIconsPage(QtWidgets.QWidget):
             "Run Timer HUD (1:1)": "speedrun",
             "Minimap markers": "minimap",
             "Minimap viewer": "minimapmap",
+            "Minimap HUD (1:1)": "minimaphud",
             "UI icons": "ui",
         }
         self._mode = mapping.get(text, "entity")
@@ -866,7 +922,7 @@ class DevIconsPage(QtWidgets.QWidget):
             self._status.setText(f"HUD reload failed: {exc}")
 
     # -- render ----------------------------------------------------------
-    def _embed_hud(self, hud) -> None:
+    def _embed_hud(self, hud, caption: str = "") -> None:
         """Embed a HUD at the size it takes in game, then render it.
 
         A top-level overlay owns its size: `apply_scale` in __init__ sets
@@ -884,7 +940,19 @@ class DevIconsPage(QtWidgets.QWidget):
         911). The live window gets that pass from the event loop before anyone
         sees it; here the deferred call is that pass.
         """
-        self._body_lay.addWidget(hud, 0, QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
+        if caption:
+            # a caption, so the two height-column widths are told apart
+            wrap = QtWidgets.QWidget()
+            wl = QtWidgets.QVBoxLayout(wrap)
+            wl.setContentsMargins(0, 0, 0, 0)
+            wl.setSpacing(4)
+            lbl = QtWidgets.QLabel(caption)
+            lbl.setObjectName("Muted")
+            wl.addWidget(lbl)
+            wl.addWidget(hud, 0, QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
+            self._body_lay.addWidget(wrap, 0, QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
+        else:
+            self._body_lay.addWidget(hud, 0, QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
         hud._refresh()
         self._pin_hud(hud)
         QtCore.QTimer.singleShot(
@@ -903,10 +971,11 @@ class DevIconsPage(QtWidgets.QWidget):
         """Status line for the embedded HUD modes: its live size + wiring."""
         names = {"entity": "Entity HUD", "dungeon": "Dungeon HUD",
                  "dps": "Top DPS HUD", "dummy": "Test Dummy HUD",
-                 "speedrun": "Run Timer HUD"}
+                 "speedrun": "Run Timer HUD", "minimaphud": "Minimap HUD"}
         hud = {"entity": self._entity_hud, "dungeon": self._dungeon_hud,
                "dps": self._dps_hud, "dummy": self._dummy_hud,
-               "speedrun": self._speedrun_hud}.get(self._mode)
+               "speedrun": self._speedrun_hud,
+               "minimaphud": self._minimap_hud}.get(self._mode)
         if hud is None or self._mode not in names:
             return
         size = hud.ingame_size()
@@ -932,7 +1001,8 @@ class DevIconsPage(QtWidgets.QWidget):
             self._body_lay.addWidget(lbl)
 
     def _do_refresh(self):
-        if self._mode in ("entity", "dungeon", "dps", "dummy", "speedrun", "minimapmap"):
+        if self._mode in ("entity", "dungeon", "dps", "dummy", "speedrun",
+                          "minimapmap", "minimaphud"):
             # Embed the REAL HUD / viewer (VM). We only supply data, never logic.
             # Patches stay installed for the HUD-tab sessions so any later
             # re-render (resize, randomize) still resolves our demo names.
@@ -945,6 +1015,7 @@ class DevIconsPage(QtWidgets.QWidget):
             self._dummy_hud = None
             self._speedrun_hud = None
             self._minimap_viewer = None
+            self._minimap_hud = None
             while self._body_lay.count():
                 w = self._body_lay.takeAt(0).widget()
                 if w is not None:
@@ -972,6 +1043,12 @@ class DevIconsPage(QtWidgets.QWidget):
                     scenario=_SR_SCENARIOS[(self._sr_open - 1) % len(_SR_SCENARIOS)])
                 self._speedrun_hud.frozen.connect(self._set_hud_status)
                 self._embed_hud(self._speedrun_hud)
+                self._set_hud_status()
+            elif self._mode == "minimaphud":
+                self._minimap_hud = DevMinimapHud(self.s, self)
+                self._embed_hud(self._minimap_hud,
+                                "in game: the minimap at 1:1, a mob on the "
+                                "player's own spot")
                 self._set_hud_status()
             else:
                 self._minimap_viewer = DevMinimapViewer(self._source, self.s, self)
@@ -1638,6 +1715,98 @@ class _DevMapCanvas(QtWidgets.QWidget):
                 bd, best = d, i
         if best >= 0 and bd < 48:
             self.marker_clicked.emit(best)
+
+
+class _FakeMinimapModel:
+    """The reads the real minimap canvas makes: player, heading, camera yaw."""
+
+    # the DPS tracker's wipe marker: the same one the Entity HUD's fixture
+    # uses, so one dismissal can be seen dropping both surfaces
+    dps = types.SimpleNamespace(last_local_death_m=5.0)
+
+    def player_xyz(self):
+        return (120.0, 80.0, 30.0)
+
+    def player_heading(self):
+        return 0.6108652381980153        # 35 degrees
+
+    def camera_yaw(self):
+        return 0.0
+
+    def player_profile(self):
+        return "Dev"
+
+
+class DevMinimapHud(MinimapOverlay):
+    """The REAL minimap, at the size it takes in game, driven by fixtures.
+
+    One mob sits on the player's OWN spot. The arrow is painted after every
+    POI list, on a dark disc with an accent ring, so it stays findable on top
+    of a stacked marker instead of vanishing under it — the thing the live
+    minimap was changed for. Only `refresh` is overridden: data, not logic.
+    """
+
+    _HERE = (120.0, 80.0, 30.0)
+    # the same corpse the Entity HUD's LAST DEATH row names, and the wipe
+    # marker it belongs to — the shared dismissal key
+    _DEATH = (170.0, 35.0, 30.0)     # ~67m away: inside the map's view
+    _DEATH_M = 5.0
+
+    def __init__(self, settings, parent=None):
+        # A COPY, so the preview's zoom / north-up / texture never rewrite the
+        # user's own minimap settings (the live overlay is driven by the same
+        # fields this way, never by a second drawing path).
+        preview = copy.copy(settings)
+        preview.minimap_texture = True
+        preview.minimap_rotate = False
+        super().__init__(_FakeMinimapModel(), preview, parent)
+        self._settings = None       # previews never persist geometry/bare
+        # The live windows share ONE Settings instance, so the dismissal
+        # marker is shared between the HUD's row and this skull. The preview
+        # keeps a copy for its zoom/texture, so that one marker is mirrored
+        # from the page's settings below (and never written back).
+        self._shared_settings = settings
+        self._fast.stop()
+        self._slow.stop()
+        self.refresh()
+
+    def refresh(self):
+        shared = getattr(self, "_shared_settings", None)
+        if shared is not None:
+            # the live windows share ONE Settings; this preview keeps a copy
+            # for its zoom/texture, so the marker is mirrored both ways
+            mine = self.s._last_death_dismissed_m
+            if mine is not None and (
+                    shared._last_death_dismissed_m is None
+                    or mine > shared._last_death_dismissed_m):
+                shared._last_death_dismissed_m = mine
+            self.s._last_death_dismissed_m = shared._last_death_dismissed_m
+        cv = self.canvas
+        cv._px, cv._py, cv._pz = self._HERE
+        cv._heading = 0.6108652381980153
+        cv._cam_yaw = 0.0
+        cv._pois = [
+            (*self._HERE, "enemy", "Wolf_Z1W", "same"),   # under the arrow
+            (128.0, 88.0, 30.0, "enemy", "Crab_Z1W_U", "e1"),
+            (120.0, 90.0, 30.0, "enemy", "Sparrow_Z1W", "e2"),
+            (110.0, 80.0, 32.0, "chest", "", "c1"),
+            (140.0, 60.0, 30.0, "flower", "lavendula", "f1"),
+            (90.0, 40.0, 28.0, "orb", "", "o1"),
+            (170.0, 120.0, 30.0, "dungeon", "", "d1"),
+            (60.0, 130.0, 30.0, "obelisk", "", "ob1"),
+            (120.0, 20.0, 30.0, "hero_warrior", "warrior", "p1"),
+        ]
+        # the corpse: one shared dismissal with the HUD row, so a right click
+        # on either surface drops BOTH (the rule the live overlay follows)
+        if (getattr(self.s, "minimap_last_death", True)
+                and not self.s.last_death_dismissed(self._DEATH_M)):
+            cv._pois.append((*self._DEATH, "death", "Last death", ""))
+        cv.update()
+
+    def _refresh(self):
+        """`_embed_hud` drives the HUDs through `_refresh`; the minimap's own
+        entry point is `refresh` (the live overlay calls it from its timer)."""
+        self.refresh()
 
 
 class DevMinimapViewer(QtWidgets.QWidget):

@@ -794,6 +794,15 @@ def _compile_standard_sheets(data_new: Path, data_clean: Path,
                             if fixed != ref and fixed not in status_refs:
                                 row["statusRefs"].append(fixed)
 
+                # the sheet's own effect prose, kept verbatim ('You gain a
+                # [Shield] absorbing 250 damage for 20s.'): the status
+                # potions grant no stat, so the Potions card prints this in
+                # place of an empty value cell. 79 rows carry one.
+                if name == "items":
+                    desc = (line.get("texts") or {}).get("desc")
+                    if desc:
+                        row["desc"] = desc
+
                 rows.append(row)
             out[name] = rows
     return out
@@ -1018,6 +1027,13 @@ def _merge_codex_dungeons(rows: list[dict], data_new: Path,
             if isinstance(m, dict) and m.get("id"):
                 mob_names[m["id"]] = m.get("name") or ""
     out = list(rows)
+    # the world scan's rift rows carry the shared "Rifts" entrance and their
+    # own boss, but not the `is_rift` marker the Dungeons payload promises;
+    # stamp it so consumers can tell a rift from a dungeon without guessing
+    for d in out:
+        if d.get("entrance_zone") == "Rifts":
+            d["is_rift"] = True
+            d["kind"] = "rift"
     for d in out:
         if d.get("boss_id") or d.get("boss_name"):
             continue
@@ -1769,11 +1785,15 @@ def compile_to_py(raw_data_path: Path, manifest_path: Path, output_file: Path,
     item_levels: dict[str, int] = {}
     item_ilevels: dict[str, int] = {}
     # The crafting items' granted stats: the scan stamps `stats` for
-    # starter gear / scrolls but left the Elixirs, the cooked Food
-    # dishes, and the craftable augments (Outfitter embroideries,
-    # Blacksmith plates, Enchanter Magic Formulas) statless, so their
-    # flat attribute affixes are carried over here — the same sheet
-    # source — giving the Enchants-page cards their +N stat lines.
+    # starter gear but left the Elixirs, the Alchemist Potions, the
+    # cooked Food dishes, the craftable augments (Outfitter
+    # embroideries, Blacksmith plates, Enchanter Magic Formulas) and
+    # the corrupted scrolls statless, so
+    # their attribute affixes are carried over here — the same sheet source —
+    # giving the Enchants-page cards their +N stat lines. Flat affixes
+    # are points; a ratio affix (TAttribute_ARatio) is a fraction of the
+    # base stat, so it is stamped as the percentage the game shows
+    # (Eye Salad's MoveSpeedFactor 0.1 -> '+10% Move Speed').
     item_grant_stats: dict[str, list[dict]] = {}
     # Containers roll a rarity SPAN when their gainItem clamps the roll:
     # `props.gainItem.rarity = {min: "Epic"}` is a FLOOR, not a fixed rarity
@@ -1792,9 +1812,17 @@ def compile_to_py(raw_data_path: Path, manifest_path: Path, output_file: Path,
     # which is what lets the contract run in CI (no game dump -> no skip).
     # Keyed by item id.
     item_gain: dict[str, dict] = {}
-    # the item sheet's affix attributes are game-internal names; the
-    # rating ones translate to the fareverdb labels the app speaks
-    _ATTR_LABELS = RATING_ATTR_LABELS
+    # The game's items.json records each item's DIRECT acquisition roots
+    # (`drops.direct`: root table + effective_proba), including reward items
+    # the drop scan never emitted. Keep them on the compiled drops row so the
+    # runtime can name the game's real roots instead of a hand-maintained id
+    # list. The same root can appear several times in the raw list (once per
+    # activity path); collapse it to one entry at the best recorded chance.
+    item_direct_roots: dict[str, dict[str, float]] = {}
+    # the item sheet's affix attributes are game-internal names: the
+    # fareverdb labels the app speaks, plus the one non-rating id the grant
+    # stats above can target
+    _GRANT_ATTR_LABELS = {**RATING_ATTR_LABELS, "MoveSpeedFactor": "Move Speed"}
     items_p = data_new / "item.json"
     if not items_p.exists():
         items_p = data_clean / "item.json"
@@ -1843,21 +1871,54 @@ def compile_to_py(raw_data_path: Path, manifest_path: Path, output_file: Path,
                 rs = r.get("rarityStats") or r.get("rarity_stats")
                 if isinstance(rs, dict) and rs:
                     item_rarity_stats[iid] = rs
-                if (r.get("type") or "") in (
-                        "Elixir", "Food", "AugmentOutfitter",
-                        "AugmentBlacksmith", "AugmentEnchantHands",
-                        "AugmentEnchantFeet", "AugmentEnchantWeapon"):
-                    st = [{"n": _ATTR_LABELS.get(
-                               (a.get("target") or {}).get("attribute"),
-                               (a.get("target") or {}).get("attribute")),
-                           "v": a.get("val", 0)}
-                          for a in (r.get("affixes") or [])
-                          if a.get("ref") == "TAttribute_Flat"
-                          and (a.get("target") or {}).get("attribute")]
+                if ((r.get("type") or "") in (
+                        "Elixir", "Potion", "Food", "AugmentOutfitter",
+                        "AugmentBlacksmith", "AugmentJeweller",
+                        "AugmentEnchantHands", "AugmentEnchantFeet",
+                        "AugmentEnchantWeapon")
+                        or iid.startswith("ScrollOf")):
+                    st = []
+                    for a in r.get("affixes") or []:
+                        attr = (a.get("target") or {}).get("attribute")
+                        if not attr:
+                            continue
+                        label = _GRANT_ATTR_LABELS.get(attr, attr)
+                        if a.get("ref") == "TAttribute_Flat":
+                            st.append({"n": label, "v": a.get("val", 0)})
+                        elif a.get("ref") == "TAttribute_ARatio":
+                            # a fraction of the base stat, shown as the
+                            # percentage the game shows (0.1 -> 10%)
+                            st.append({"n": label,
+                                       "v": round((a.get("val") or 0) * 100, 4),
+                                       "pct": True})
                     if st:
                         item_grant_stats[iid] = st
         except Exception as e:
             print(f"Warning: failed to read item.json aptitudes/faction: {e}")
+    items_roots_p = data_new / "items.json"
+    if not items_roots_p.exists():
+        items_roots_p = data_clean / "items.json"
+    if items_roots_p.exists():
+        try:
+            roots_raw = json.loads(items_roots_p.read_text(encoding="utf-8"))
+            for r in roots_raw.get("items", []):
+                iid = r.get("id")
+                if not iid:
+                    continue
+                roots: dict[str, float] = {}
+                for direct in (r.get("drops") or {}).get("direct") or []:
+                    table = direct.get("root_table")
+                    if not table:
+                        continue
+                    try:
+                        prob = float(direct.get("effective_proba", 1.0))
+                    except (TypeError, ValueError):
+                        prob = 1.0
+                    roots[table] = max(roots.get(table, 0.0), prob)
+                if roots:
+                    item_direct_roots[iid] = roots
+        except Exception as e:
+            print(f"Warning: failed to read items.json direct roots: {e}")
     drops_p = data_new / "item_drops.json"
     if not drops_p.exists():
         drops_p = data_clean / "item_drops.json"
@@ -1896,6 +1957,9 @@ def compile_to_py(raw_data_path: Path, manifest_path: Path, output_file: Path,
                     gi = item_gain.get(iid)
                     if gi and not it.get("gain_item"):
                         it["gain_item"] = gi
+                    roots = item_direct_roots.get(iid)
+                    if roots and not it.get("direct_roots"):
+                        it["direct_roots"] = roots
                 # the scan never captured the boss -> `<boss>_HM` edge; stamp
                 # it from the lootTable sheet so no heroic set piece ships
                 # blank (see _stamp_heroic_boss_edges)

@@ -244,7 +244,7 @@ class CraftDetailMixin(CraftQueueMixin):
             chips = QtWidgets.QHBoxLayout()
             chips.setSpacing(6)
             for s in own:
-                c = QtWidgets.QLabel(f"{'−' if s['v'] < 0 else '+'}{abs(s['v'])} {s['n']}")
+                c = QtWidgets.QLabel(idata.own_stat_text(s))
                 cc = "#3fae6a" if s["v"] >= 0 else "#d95a5a"
                 c.setStyleSheet(
                     f"color:{cc};background:{theme.with_alpha(cc, 22)};"
@@ -712,7 +712,10 @@ class CraftDetailMixin(CraftQueueMixin):
         """Jump to a crafted material's OWN recipe on this page: reset the job
         chips and the search so the tile is visible, select it, and scroll
         it into view. If the jump came from the Craft List tab, switch back
-        to the Recipes tab first."""
+        to the Recipes tab first. A jump that ARRIVES from another page
+        passes record_history=False: the tab hop and the recipe are part of
+        that page change, so the first mouse-BACK must leave the page rather
+        than undo a hop the user never made."""
         if record_history:
             cur_shown = getattr(self, "_craft_shown_id", None)
             if cur_shown and cur_shown != item_id:
@@ -722,10 +725,14 @@ class CraftDetailMixin(CraftQueueMixin):
                 hist.append(cur_shown)
         tabs = getattr(self, "_craft_tabs", None)
         if tabs is not None and tabs.currentText() != "Recipes":
+            # set the tab without its own signal: `_craft_tab_changed` is
+            # called once below, where record_history decides the entry
+            tabs.blockSignals(True)
             tabs.setCurrentText("Recipes")
+            tabs.blockSignals(False)
             switch = getattr(self, "_craft_tab_changed", None)
             if switch is not None:
-                switch("Recipes")
+                switch("Recipes", record_history=record_history)
         if getattr(self, "_craft_job", "") or "":
             # no ALL chip — reset to the every-recipe default directly
             self._craft_job = ""

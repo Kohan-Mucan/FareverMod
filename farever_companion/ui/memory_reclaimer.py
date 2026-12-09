@@ -308,7 +308,13 @@ class MemoryReclaimerMixin:
             self._dummy_range = None
             self._settings_tab_pages = {}
             self._settings_placeholders = {}
+            # `_last_dps_hl_key` records the state the last card-styling
+            # pass ran against, and the 1 s diagnostics paint skips that
+            # pass on a match. It is a tuple of scalars, so dropping the
+            # page left it behind while the cards it describes went: it
+            # goes with them, so the rebuilt page styles its own.
             _forget_attrs(self, (
+                "_last_dps_hl_key",
                 "_top_dps_card",
                 "_dps_view_seg",
                 "_dps_diag_pid_lbl",
@@ -318,7 +324,25 @@ class MemoryReclaimerMixin:
                 "_settings_stack",
                 "_settings_tabs",
             ))
+        if key == "codex":
+            # the zone-block cache holds the codex page's own blocks and
+            # `_codex_block_state` records the filter state they were cut
+            # under. Dropping the page already takes the cache (its blocks
+            # are that page's widgets) but not the key, so a rebuild under
+            # the same filters skipped the reset and assigned into a dict
+            # that no longer existed - the eviction AttributeError. Both go
+            # here, so a rebuild always starts from a fresh key.
+            _forget_attrs(self, ("_codex_block_cache",
+                                 "_codex_block_state"))
         if key == "combat":
+            # Both archive views skip a rebuild when the file list they
+            # last drew is unchanged. That fingerprint is a plain tuple,
+            # so shedding the page does not take it with the widgets: a
+            # rebuilt page over an unchanged archive returned before
+            # drawing anything - a blank Records board, an empty Past
+            # Fights list.
+            _forget_attrs(self, ("_last_records_fp",
+                                 "_last_past_fights_fp"))
             self._browse_sessions = None
             self._browse_char = ""
             self._selected_history_idx = 0

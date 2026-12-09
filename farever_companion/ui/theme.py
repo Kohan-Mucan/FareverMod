@@ -123,6 +123,11 @@ def stat_color(stat: str) -> str:
 # fonts
 UI_FONT = "Roboto Condensed"
 MONO_FONT = "Roboto Condensed"
+# Glyph fallback for the row markers only: the bundled Roboto Condensed has
+# no U+25xx triangles, and every other small redistributable font with them
+# is hundreds of KB. Windows already ships Segoe UI Symbol, so the triangles
+# come from the system font: nothing to bundle, nothing to license.
+SYMBOL_FONT = "Segoe UI Symbol"
 KIND_COLOR = {
     "enemy": DANGER,
     "companion": "#7aa2f7",
@@ -148,6 +153,7 @@ KIND_COLOR = {
     "pos": ACCENT,
     "mob": BROWN,
     "spark_enemy": "#a855f7",
+    "death": DANGER,          # the last-death skull (same red as the DPS row)
 }
 
 ORE_COLOR = {
@@ -342,7 +348,11 @@ _fonts_loaded = False
 
 def load_fonts() -> None:
     """Register the bundled variable TTF (Roboto Condensed). Idempotent;
-    silently no-ops if the file is missing (QSS falls back to Segoe/Consolas)."""
+    silently no-ops if the file is missing (QSS falls back to Segoe/Consolas).
+
+    Nothing is registered for the HUD markers: the triangles come from the
+    system's SYMBOL_FONT through the QSS family list, not a shipped font.
+    """
     global _fonts_loaded
     if _fonts_loaded:
         return
@@ -395,10 +405,11 @@ QLabel#Section {{ color: {ACCENT}; font-weight: 700; font-size: 11px;
                   font-family: "{MONO_FONT}", "Consolas", monospace;
                   letter-spacing: 2px; }}
 QLabel#Muted {{ color: {MUTED}; }}
-QLabel#Mono {{ font-family: "{MONO_FONT}", "Consolas", monospace; font-size: 11px;
+QLabel#Mono {{ font-family: "{MONO_FONT}", "{SYMBOL_FONT}", "Consolas", monospace;
+               font-size: 11px;
                color: {MUTED}; letter-spacing: 0.5px; }}
-QLabel#MonoText {{ font-family: "{MONO_FONT}", "Consolas", monospace; font-size: 13px;
-                   color: {TEXT}; }}
+QLabel#MonoText {{ font-family: "{MONO_FONT}", "{SYMBOL_FONT}", "Consolas",
+                   monospace; font-size: 13px; color: {TEXT}; }}
 QLabel#Big {{ font-size: 38px; font-weight: 900; color: {DANGER}; }}
 QLabel#FieldLabel {{ color: {MUTED}; font-weight: 500; font-size: 11px;
                      font-family: "{MONO_FONT}", "Consolas", monospace;

@@ -27,8 +27,43 @@ from .store import (
     config_dir,
 )
 
+# World units. Walk this close to your own corpse and the last death is
+# dismissed exactly as a right click dismisses it, so the Entity HUD's LAST
+# DEATH row, the minimap's skull and the compass needle all clear on one
+# number (the dismissal itself is the shared marker on `Settings`).
+LAST_DEATH_CLEAR_RANGE = 50.0
+
 
 from .profiles import _ProfileAccessors
+
+
+# The row-marker modes, in the order the Settings cycle button walks them:
+# the distance alone, then the distance with its «/» turn cue and the ▲/▼
+# height column. ONE setting for both HUDs (the Entity HUD and the Dungeon
+# HUD share `entity_rows`).
+ROW_MARKER_MODES = ("Distance", "Distance + Height")
+ROW_MARKER_DEFAULT = "Distance + Height"
+# The one mode that has a turn cue, so the one that needs the live view
+# rotation to know which way it points.
+ROW_MARKER_CUE_MODES = frozenset({"Distance + Height"})
+# Modes older builds offered, mapped to the nearest survivor so a saved file
+# keeps the reading it had instead of resetting to the default.
+RETIRED_ROW_MARKERS = {"Height": "Distance", "Arrow": "Distance + Height",
+                       "Compass": "Distance + Height",
+                       "Arrow + Height": "Distance + Height"}
+
+
+def normalize_row_markers(value) -> str:
+    """The mode `value` names, or the default for anything unrecognised.
+
+    A value from a newer build, a hand-edit, a retired mode, or the retired
+    `hud_turn_cues` boolean must never reach a row as something no reader
+    understands, so an unknown token falls back to the default — the same
+    way `core.updater.normalize_update_check` treats its stored booleans.
+    """
+    mode = str(value or "")
+    mode = RETIRED_ROW_MARKERS.get(mode, mode)
+    return mode if mode in ROW_MARKER_MODES else ROW_MARKER_DEFAULT
 
 
 @dataclass
@@ -104,6 +139,15 @@ class Settings(_ProfileAccessors):
     # (Off / Active / Always) still applies on top, so the card shows only when
     # both say yes. Loot reuses the existing show_loot layer toggle.
     entity_show_rift: bool = True
+    # What every HUD row draws beside its distance (`ROW_MARKER_MODES`):
+    # "Distance" is the number alone, "Distance + Height" adds the «/» turn
+    # cue and the ▲/▼ metres column. ONE setting for both HUDs; a part that
+    # is off gives its space back instead of leaving an empty slot.
+    # The Entity HUD's own LAST DEATH row (the minimap's corpse skull as a
+    # waypoint row). Off by default, like `minimap_last_death`: a corpse spot
+    # is opt-in on both surfaces, not something the HUD adds on its own.
+    entity_last_death: bool = False
+    hud_row_markers: str = ROW_MARKER_DEFAULT
     # Targeting
     track_kind: str = ""
     track_id: str = ""
@@ -115,6 +159,11 @@ class Settings(_ProfileAccessors):
     minimap_size: int = 400
     minimap_zoom: float = 8.0
     minimap_shape: str = "Square"
+    # The player's own marker on the radar: two shapes ("Pointer", the
+    # painted chevron; "Arrow", the minimap atlas sprite), each either the
+    # shape ALONE with no circle ("Pointer", "Arrow") or on the dark disc +
+    # accent ring ("Pointer Ring", "Arrow Ring").
+    minimap_player_marker: str = "Arrow"
     # Minimap N/E/S/W direction labels: their OWN toggle, independent of the
     # main compass needle (show_compass) — off hides the letters only.
     minimap_compass_labels: bool = True
@@ -286,12 +335,36 @@ class Settings(_ProfileAccessors):
     # nothing actually changed — overlay timers / drag events / repeated UI
     # refreshes must not rewrite the file every time they fire.
     _saved_sig: str | None = field(default=None, init=False, repr=False)
+    # In memory only, dropped from settings.json like every `_` field: the
+    # wipe marker whose corpse the user dismissed. The Entity HUD's LAST
+    # DEATH row and the minimap's skull both read it, so ONE right click
+    # drops both instead of each surface keeping its own copy.
+    _last_death_dismissed_m: float | None = field(
+        default=None, init=False, repr=False)
     # True only for instances built by load() from a readable settings.json.
     # A bare Settings() holds every field at its dataclass default, so saving
     # one wholesale replaces the user's real settings with defaults — the
     # 2026-09-17 reset. save() uses this flag to keep the stored values
     # instead (see _preserve_stored_values).
     _loaded_from_disk: bool = field(default=False, init=False, repr=False)
+
+    def dismiss_last_death(self, marker: float) -> None:
+        """Dismiss the corpse at that wipe marker (in memory, both surfaces).
+
+        A NEW death is a bigger marker, so it is not dismissed by this and
+        comes back as a fresh row and skull.
+        """
+        self._last_death_dismissed_m = float(marker)
+
+    def last_death_dismissed(self, marker: float) -> bool:
+        """Was the corpse at `marker` right-clicked away? The Entity HUD's
+        LAST DEATH row and the minimap's skull share this one answer.
+
+        Exact match, not `<=`: the wipe marker can restart with a fresh
+        process, and a dismissal must never swallow a LATER, smaller death.
+        """
+        gone = self._last_death_dismissed_m
+        return gone is not None and abs(marker - float(gone)) < 1e-6
 
     @property
     def companion_hidden_units(self) -> list[str]:
@@ -366,6 +439,21 @@ class Settings(_ProfileAccessors):
         # disk". A missing/corrupt file was moved aside by backup_corrupt,
         # so there is nothing left to protect and defaults may be written.
         inst._loaded_from_disk = load_detail == "ok"
+
+        # Row markers replaced the old `hud_turn_cues` boolean (one switch
+        # that only silenced the «/» cue and left its slot in the row). A file
+        # that saved it loads into the mode it meant: ON drew the cue and the
+        # ▲/▼ column, OFF only the distance, so OFF loads as Distance.
+        # Anything else unknown is clamped, so a retired or newer token never
+        # reaches a row.
+        try:
+            if "hud_row_markers" not in data and "hud_turn_cues" in data:
+                inst.hud_row_markers = ("Distance + Height"
+                                        if data["hud_turn_cues"]
+                                        else "Distance")
+            inst.hud_row_markers = normalize_row_markers(inst.hud_row_markers)
+        except Exception:
+            pass
 
         # Removed settings, stripped rather than left as flags that read as if a
         # feature still existed: "auto" (the Auto Detect master switch),

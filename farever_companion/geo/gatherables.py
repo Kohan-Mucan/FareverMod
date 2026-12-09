@@ -80,9 +80,18 @@ _GATHER_TYPE_KEYS = {
     "frostite": "frostite",
 }
 
+# The live scene names a plant by its ITEM (`BirdockPetal`), the static node
+# table by its NODE (`Birdock_Large`), and it is one plant either way.
+_PETAL = "petal"
+
+
 def get_base_name(label: str) -> str:
-    """Extract base name from label by removing underscore suffixes."""
-    return label.split('_')[0]
+    """The label's base name: before any `_` suffix, and without the item
+    spelling's `Petal` (`BirdockPetal` -> `Birdock`), so one plant has one base
+    name - and one type key, icon and colour - from either source.
+    """
+    base = label.split('_')[0]
+    return base[:-len(_PETAL)] if base.lower().endswith(_PETAL) else base
 
 def get_display_name(label: str) -> str:
     """Get human-readable display name for a gatherable label."""
