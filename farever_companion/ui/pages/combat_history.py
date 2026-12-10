@@ -12,6 +12,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from .. import theme
 from ...data import icons, units as udata
 from ...core.dps_tracker import DpsTracker, CombatSession
+from ...core.dps_records import run_name
 from ...config import dps_dir
 from ..combat import (
     scan_history_dir,
@@ -103,15 +104,11 @@ def _fit_history_popup(combo: QtWidgets.QComboBox) -> None:
 
 
 def _format_history_label_html(sess: CombatSession, char: str = "", index_num: int = 1) -> str:
-    raw_boss = (sess.target_name or "").replace("👑 ", "").strip()
-    if (sess.kind or "").lower() == "trash":
-        # A trash pack is named for the pack, not for whichever
-        # mob happened to be hit last: the encounter dropdown
-        # showed one random Invader where the fight is "Trash
-        # Mobs" (live 2026-10-02: the merged rift pack read as
-        # "Warbringer Invader" in the selector). The last mob
-        # stays in the item's tooltip.
-        raw_boss = ""
+    # One name, from one place (`core/dps_records.run_name`): a boss run keeps
+    # its boss name, and a mob-named run or a trash run is named by its dungeon.
+    # A run that rule cannot name keeps the label the log wrote.
+    raw_boss = (run_name(sess)
+                or (sess.target_name or "").replace("👑 ", "").strip())
     boss_name = raw_boss if (raw_boss and raw_boss != "None") else _clean_session_name(sess.name)
     char_str = f"<span style='color: {theme.MUTED};'>[{char}]</span>" if char else ""
     if sess.start_time:
@@ -134,11 +131,9 @@ def _format_history_label_html(sess: CombatSession, char: str = "", index_num: i
 
 
 def _format_history_label(sess: CombatSession, char: str = "") -> str:
-    raw_boss = (sess.target_name or "").replace("👑 ", "").strip()
-    if (sess.kind or "").lower() == "trash":
-        # See _format_history_label_html: a trash pack is named
-        # for the pack, never for its last-hit mob.
-        raw_boss = ""
+    # See _format_history_label_html: the same one rule names every run.
+    raw_boss = (run_name(sess)
+                or (sess.target_name or "").replace("👑 ", "").strip())
     boss_name = raw_boss if (raw_boss and raw_boss != "None") else _clean_session_name(sess.name)
     char_str = f"[{char}]" if char else ""
     if sess.start_time:

@@ -637,10 +637,12 @@ def test_the_segment_row_says_it_cannot_slice_the_records_board(
 
 def test_purge_boss_removes_only_that_boss_everywhere(tmp_path):
     """A trash mob the engine mislabeled as a 👑 fight owns a whole Records
-    row (live: "Runner of the Lost City"). Purging it drops exactly its
-    sessions — boss AND boss_adds — from every file, keeps the real boss and
-    the trash in those files, and rebuilds the index so Records and Fights
-    lose the row together."""
+    row (live: "Runner of the Lost City"). It is LABELLED by its dungeon, the
+    rule the board shows (`boss_of`: the boss's name, else the dungeon's), so
+    the row is purged by that name. Purging it drops exactly its sessions —
+    boss AND boss_adds — from every file, keeps the real boss and the trash in
+    those files, and rebuilds the index so Records and Fights lose the row
+    together."""
     from farever_companion.core import dps_archive
 
     _write(tmp_path, "m.json.gz", [
@@ -650,7 +652,7 @@ def test_purge_boss_removes_only_that_boss_everywhere(tmp_path):
         _fight(start=4000.0, name="Trash pulls", kind="trash",
                boss_label=""),
     ])
-    out = dps_archive.purge_boss(tmp_path, "Runner of the Lost City")
+    out = dps_archive.purge_boss(tmp_path, "Lost City of Mayda")
     assert out == {"files": 1, "sessions": 2}
 
     sessions = dps_archive.read_sessions(tmp_path / time.strftime(
@@ -662,7 +664,7 @@ def test_purge_boss_removes_only_that_boss_everywhere(tmp_path):
     rows = dps_archive.read_index(tmp_path)
     bosses = {b for r in rows for b in (r.get("summary") or {}).get(
         "bosses", {})}
-    assert not any("Runner" in str(k) for k in bosses)
+    assert not any("Mayda" in str(k) for k in bosses)
     assert any("King Ratsar" in str(k) for k in bosses)
 
     # nothing to purge, and no name at all: both are no-ops, never errors
@@ -687,12 +689,12 @@ def test_the_row_delete_button_purges_the_boss(tmp_path, monkeypatch):
     btns = [b for b in host.cp_records_body.findChildren(
         QtWidgets.QPushButton) if b.objectName() == "BossRecordDelete"]
     assert {b.property("boss") for b in btns} == {
-        "Runner of the Lost City", "King Ratsar"}
+        "Lost City of Mayda", "King Ratsar"}
 
     monkeypatch.setattr(QtWidgets.QMessageBox, "question",
                         lambda *a, **k: QtWidgets.QMessageBox.Yes)
     next(b for b in btns
-         if b.property("boss") == "Runner of the Lost City").click()
+         if b.property("boss") == "Lost City of Mayda").click()
     _pump()
     names = {w.property("boss")
              for w in host.cp_records_body.findChildren(QtWidgets.QWidget)
@@ -737,3 +739,44 @@ def test_merge_uncrowned_bosses_refiles_phantom_fights_as_trash(tmp_path):
     bosses = {b for r in rows for b in (r.get("summary") or {}).get(
         "bosses", {})}
     assert not any("Runner" in str(k) for k in bosses)
+
+
+def test_a_mob_label_names_the_dungeon_and_a_boss_label_stays():
+    """The label rule: boss name, else dungeon name, else the label.
+
+    Live: "Demanding Spa Guest" is a trash mob of Ismud's Hot Springs, and a
+    run that started on the pack was filed under the mob. A real boss keeps its
+    name; a name no dungeon claims is left exactly as it is.
+    """
+    from farever_companion.core.dps_data import CombatSession
+    from farever_companion.core.dps_records import UNKNOWN_BOSS, boss_of
+
+    def sess(target, label=""):
+        s = CombatSession()
+        s.kind = "boss"
+        s.target_name = target
+        s.boss_label = label
+        return s
+
+    assert boss_of(sess("Demanding Spa Guest")) == "Ismud's Hot Springs"
+    assert boss_of(sess("Yet'Iri Anri")) == "Yet'Iri Anri"
+    # The routed file label goes through the same rule.
+    assert boss_of(sess("", "Demanding Spa Guest")) == "Ismud's Hot Springs"
+    assert boss_of(sess("", "Some Unlisted Mob")) == "Some Unlisted Mob"
+    assert boss_of(sess("")) == UNKNOWN_BOSS
+
+    # The one lookup every surface reads: the shipped dungeon rows (boss names
+    # and every listed mob), not a hand-kept list. It pins the three cases.
+    from farever_companion.data.dungeons import run_name_for_label
+    # a boss keeps its name, with or without the board's emblem
+    assert run_name_for_label("Reblochonk") == "Reblochonk"
+    assert run_name_for_label("👑 King Ratsar") == "King Ratsar"
+    # a listed mob names its dungeon
+    assert run_name_for_label("Demanding Spa Guest") == "Ismud's Hot Springs"
+    # a trash run names its dungeon even when it reached the boss
+    assert run_name_for_label("Reblochonk", trash=True) == "Mine Estrone"
+    assert run_name_for_label(
+        "Demanding Spa Guest", trash=True) == "Ismud's Hot Springs"
+    # a name no dungeon claims answers "", so the caller keeps its own
+    assert run_name_for_label("Nobody Here") == ""
+    assert run_name_for_label("") == ""

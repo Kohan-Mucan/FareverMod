@@ -27,11 +27,10 @@ from . import units
 _QtGui = None
 _QtCore = None
 
-# The paper-doll tile's stronger tint (2026-09-26), used ONLY when a caller
-# asks for it via `item_tile(..., strong=True)`. The standard tile is 46/140
-# (18%/55%); these roughly double the fill so a pale `Common` accent is
-# actually visible on the near-black paper-doll cell. Every other surface keeps
-# the standard values — see `tile`.
+# The paper-doll tile's stronger tint, used ONLY when a caller asks for it via
+# `item_tile(..., strong=True)`. The standard tile is 46/140 (18%/55%); these
+# roughly double the fill so a pale `Common` accent is visible on the
+# near-black paper-doll cell. See `tile`.
 _TILE_BG_ALPHA = 88        # ~35%
 _TILE_BORDER_ALPHA = 190   # ~75%
 
@@ -436,7 +435,7 @@ def item_tile(item_id: str, item_name: str, size: int, accent: str,
 
 
 def item_sprite_resolvable(item_id: str, item_name: str = "") -> bool:
-    """True when `item_tile` would draw a REAL sprite for this item (2026-09-26).
+    """True when `item_tile` would draw a REAL sprite for this item.
 
     `item_tile` NEVER returns a null pixmap: when it cannot find a sprite it
     draws the tinted placeholder box, which on a filled tile reads as a broken
@@ -552,14 +551,9 @@ def tile(sheet: str | None, id_: str | None, size: int, accent: str,
     overrides which rungs are marked (a caller that knows the reading states
     it); None derives them from the item id.
 
-    `bg_alpha`/`border_alpha` override the tint strengths and DEFAULT TO THE
-    VALUES ABOVE, so every existing caller is byte-identical. They exist for
-    the paper-doll tiles (2026-09-26), which sit on a near-black cell rather
-    than in a row: at 18% a pale `Common` accent is invisible there, and the
-    dark consumable artwork had nothing to read against — measured glyph
-    luminance 0.36-0.42 against the cell's 0.12, next to a Rare sword's 0.61.
-    Only that page asks for the stronger tint; raising it globally would
-    change the loot table and both HUDs too."""
+    `bg_alpha`/`border_alpha` override the tint strengths and default to the
+    values above. The paper-doll tiles ask for the stronger tint because they
+    sit on a near-black cell; see docs/GAME_NOTES.md."""
     QtGui, QtCore = _qt()
     pm = QtGui.QPixmap(size, size)
     pm.fill(QtGui.QColor(0, 0, 0, 0))
@@ -1078,13 +1072,9 @@ def ui_icon(name: str, color: str, size: int):
     The atlas sprite is recolored to `color` via tinted_asset; SVGs use
     currentColor substitution.
 
-    Missing/invalid -> a NULL pixmap (2026-09-26). It used to return a
-    transparent-but-NON-null one, which every caller's `isNull()` test read as
-    a hit: a name with no glyph drew an empty box and the caller's own
-    fallback (a letter, a different sprite) never ran. The Player Inspect
-    class avatars were blank boxes that way — the classes simply are not
-    glyph names. A null pixmap is falsy, so the `ui_icon(...) or fallback`
-    call sites keep working too."""
+    Missing/invalid -> a NULL pixmap, so callers can test `isNull()` and use
+    their own fallback. A null pixmap is also falsy, so `ui_icon(...) or
+    fallback` call sites work."""
     QtGui, _ = _qt()
 
     # 1. Minimap atlas (pixel-art raster, recolored to the requested color)
@@ -1115,9 +1105,8 @@ def brand_icon(name: str, size: int):
     """A multi-color brand glyph from master icons.svg or loose SVG/image rendered AS-IS.
     Missing/invalid -> transparent pixmap. Cached by (name, size).
 
-    Its only consumer was the account row's brand button (removed with the
-    account feature, 2026-09-27); the cache-clear in trim_caches still names
-    it, and the glyph itself stays for any future sidebar branding."""
+    Its consumer was the removed account row's brand button; trim_caches
+    still clears it, and the glyph stays for any future sidebar branding."""
     QtGui, QtCore = _qt()
     pm = QtGui.QPixmap(size, size)
     pm.fill(QtGui.QColor(0, 0, 0, 0))

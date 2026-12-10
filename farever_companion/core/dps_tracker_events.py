@@ -1,7 +1,9 @@
 """Decoded combat-event application service for the shared DPS tracker."""
 from __future__ import annotations
 
-from ..data import names, units as udata
+import time
+
+from ..data import dungeons, names, units as udata
 from .damage_events import clean_affinity, clean_wire_name
 from .dps_data import (
     DamageEvent,
@@ -108,10 +110,17 @@ class DpsTrackerEvents:
         reduces both with `data.units.canonical_unit_id` first - see the note
         in the body.
         """
-        if not self.in_boss_fight or self.boss_session.group_damage <= 0:
-            return
         uid_raw = (getattr(ev, "target_name", "") or "").strip()
         if not uid_raw:
+            return
+        if not self.in_boss_fight:
+            # The pull may already be filed. A line that names the boss that
+            # just ended is the truth about that pull, so it corrects the
+            # archive instead of being dropped (see `_late_boss_kill`, which
+            # lives on this events component, not on the tracker).
+            self.events._late_boss_kill(uid_raw)
+            return
+        if self.boss_session.group_damage <= 0:
             return
         boss = self.boss_session
         # Two shapes of the SAME field meet here. What the tracker stored is
@@ -152,6 +161,54 @@ class DpsTrackerEvents:
                 except Exception:
                     pass
             self._boss_kill_pending = now
+
+    def _late_boss_kill(self, uid_raw: str) -> None:
+        """A death line that arrives AFTER the pull was archived.
+
+        `_end_boss_if_over` ends a boss-less fight on the idle arm (6 s) or on
+        the game's out-of-combat confirm (2 s later), and the bridge's `onDie`
+        line can land a tick after that. The old guard dropped it because the
+        fight was no longer live, so a won pull stayed saved as a loss. The
+        just-ended boss window (`_ended_boss_addr` + `_ended_boss_deadline`,
+        set by `_end_boss_fight`) is the evidence that the line belongs to
+        that pull, and the archived copy is the record it corrects.
+        """
+        self = self.tracker
+        addr = getattr(self, "_ended_boss_addr", None)
+        deadline = getattr(self, "_ended_boss_deadline", 0.0) or 0.0
+        archived = list(getattr(self, "_last_boss_archive", None) or [])
+        if not archived or addr is None or time.monotonic() > deadline:
+            return
+        uid = udata.canonical_unit_id(uid_raw) or uid_raw
+        raw = udata.canonical_unit_id(self._foe_raw_ids.get(addr))
+        matched = bool(raw and uid.lower() == raw.lower())
+        if not matched and uid.isdigit():
+            # Dec-2026 build: the wire carries the game's server id.
+            matched = self._drain_server_ids.get(int(uid)) == addr
+        if not matched:
+            for sess in archived:
+                disp = (getattr(sess, "target_name", "") or "")
+                disp = disp.replace("\U0001f451 ", "").strip()
+                if disp and uid_raw.lower() == disp.lower():
+                    matched = True
+                    break
+        if not matched:
+            return
+        history = getattr(self, "_history_component", None)
+        mark = getattr(history, "mark_boss_kill", None)
+        for sess in archived:
+            if not callable(mark) or not mark(sess):
+                continue
+            line = (f"Top DPS: boss end - result=win killed=True "
+                    f"source=death-line-late boss={sess.target_name or '?'} "
+                    f"(archive corrected)")
+            self._log_activity(line)
+            try:
+                from ..runtime import crash_log
+                crash_log.dev_line("dps", line)
+            except Exception:
+                pass
+            return
 
     def _events_apply_event(self, ev: DamageEvent, pa: int,
                      heroes: dict[int, tuple[str, bool, tuple[float, float, float], str]],
@@ -573,11 +630,22 @@ class DpsTrackerEvents:
         # code: every shipped boss_id carries a capital, so an exact compare
         # matched 0 of 14 and a declared boss the sheets had never heard of
         # still filed its damage as trash.
+        declared_hit = bool(
+            self._declared_boss is not None
+            and clean_tgt == self._declared_boss.strip().lower())
+        # ...and a listed MOB of the dungeon is never the boss, whatever the
+        # sheets or the engine flag say (the scan applies the same rule, see
+        # dps_tracker_tick._scan_foes). Live 2026-12-12: an elite spa guest
+        # opened a boss fight on the first hit, and every death ended it and
+        # started another, so one trash run archived as 18 "Boss Fight" rows.
+        listed_mob = (not declared_hit and (
+            dungeons.is_dungeon_mob(_canonical_unit_display(target_name or ""))
+            or dungeons.is_dungeon_mob_id(udata.canonical_unit_id(target_name or ""))))
         is_boss_unit = bool(
-            udata.is_boss(target_name)
-            or udata.is_boss(clean_tgt)
-            or (self._declared_boss is not None
-                and clean_tgt == self._declared_boss.strip().lower())
+            (udata.is_boss(target_name)
+             or udata.is_boss(clean_tgt)
+             or declared_hit)
+            and not listed_mob
         )
         # NOTE: is_dummy_unit intentionally excluded from is_boss_unit —
         # dummies route to their own group, not the boss group.

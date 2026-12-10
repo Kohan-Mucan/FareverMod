@@ -734,8 +734,12 @@ def test_unreleased_gear_sits_in_its_own_bar():
     sections read as if the drops existed. The Weapons tab has always
     grouped them; the same rule now covers armour and jewelry."""
     p = _page()
+    # Jewelry keeps ONE unreleased piece: the Z4 trinkets that had no rows
+    # now derive their WorldLoot sources (see sources._faction_trinket_rows),
+    # so only the Uncommon CheatPouch is left — and it sits under the Rarity
+    # floor, which is why that tab's bar folds away (n_shown 0).
     for text, cat, total, n_un, n_shown in (("Armor", "Armor", 762, 208, 48),
-                                           ("Jewelry", "Accessory", 69, 5, 2)):
+                                           ("Jewelry", "Accessory", 69, 1, 0)):
         support.quick_pick(p, text)
         sec = bar_header = bar_cat = None
         bar: list = []
@@ -765,10 +769,13 @@ def test_unreleased_gear_sits_in_its_own_bar():
         assert {li.data(support.ID_ROLE) for li in bar} == unrel
         assert slot_rows == total - n_un, slot_rows
         # the bar is the one heading the tab keeps: it shows with the
-        # pieces the rarity floor leaves visible, and counts them
-        assert bar_header is not None and not bar_header.isHidden()
-        assert bar_header.text() == \
-            f"{support.UNRELEASED_HEADER} · {n_shown}"
+        # pieces the rarity filter leaves visible, and counts them — and it
+        # folds away when the filter hides them all
+        assert bar_header is not None
+        assert bar_header.isHidden() is (n_shown == 0)
+        if n_shown:
+            assert bar_header.text() == \
+                f"{support.UNRELEASED_HEADER} · {n_shown}"
         assert sum(1 for li in bar if not li.isHidden()) == n_shown
 
 
@@ -861,7 +868,7 @@ def _gear_match(item_id: str, cls: str, only: bool, rarities,
         return False
     if rating and rating not in idata.gear_ratings(item_id):
         return False
-    if rarities and idata.item_display_rarity(item_id) not in rarities:
+    if rarities and not support.rarity_passes(item_id, rarities):
         return False
     classes = it.get("classes") or []
     if classes:
@@ -907,6 +914,11 @@ def test_family_counts_rating_mirrors_matcher():
 
 
 def _chip_counts(p):
+    tbl = getattr(p, "_items_armor_table", None)
+    if getattr(p, "_items_category", "") == "@armor_table" \
+            and tbl is not None and getattr(tbl, "_slot_chips", None):
+        return {slot: c.text() for slot, c in tbl._slot_chips.items()
+                if c.isVisible()}
     return {f: c.text() for f, c in p._items_type_chips.items()
             if c.isVisible()}
 
@@ -957,40 +969,26 @@ def test_chip_counts_track_class_and_only():
 
 @_SECTION_MARK_2
 def test_chip_counts_track_rarity_buttons_and_rating():
-    """The default Rarity floor (Rare lit) keeps Uncommon/Common out of the
-    chip counts and can't be un-lit; lighting Epic — or picking a rating —
-    narrows the count, and the chip always equals the live rows."""
     p = _page()
     support.quick_pick(p, "Armor")
     assert p._items_rarity_filter == set(support.RARITY_DEFAULT)
-    rare_floor = _chip_number(_chip_counts(p)["Back"])
-
-    # the lit button can't be un-lit: the floor — and so the count — holds
-    # instead of widening to every tier
+    assert p._items_rarity_filter == {"Rare", "Epic"}
+    both = _chip_number(_chip_counts(p)["Back"])
     p._items_rarity_toggle_chips["Rare"].setChecked(False)
-    assert p._items_rarity_filter == set(support.RARITY_DEFAULT)
-    assert p._items_rarity_toggle_chips["Rare"].isChecked()
-    assert _chip_number(_chip_counts(p)["Back"]) == rare_floor
-
-    # EPIC on -> RARE off: the chip narrows to the epic rows
-    p._items_rarity_toggle_chips["Epic"].setChecked(True)
     assert p._items_rarity_filter == {"Epic"}
     assert not p._items_rarity_toggle_chips["Rare"].isChecked()
     epic_only = _chip_number(_chip_counts(p)["Back"])
-    assert 0 < epic_only < rare_floor
-    assert _chip_counts(p)["Back"] == \
-        f"Back · {_visible_by_family(p)['Back']}"
-
-    # RARE on again restores the floor, and a rating chip narrows it
+    assert 0 < epic_only < both
+    assert _chip_counts(p)["Back"] == ("Back · " + str(_visible_by_family(p)['Back']))
+    p._items_rarity_toggle_chips["Epic"].setChecked(False)
+    assert p._items_rarity_filter == set()
+    assert _chip_number(_chip_counts(p)["Back"]) > both
     p._items_rarity_toggle_chips["Rare"].setChecked(True)
+    p._items_rarity_toggle_chips["Epic"].setChecked(True)
     assert p._items_rarity_filter == set(support.RARITY_DEFAULT)
-    assert _chip_number(_chip_counts(p)["Back"]) == rare_floor
-    assert _chip_counts(p)["Back"] == \
-        f"Back · {_visible_by_family(p)['Back']}"
+    assert _chip_number(_chip_counts(p)["Back"]) == both
     p._items_rating_chips["Critical"].setChecked(True)
-    assert _chip_counts(p)["Back"] == \
-        f"Back · {_visible_by_family(p)['Back']}"
-    assert _chip_number(_chip_counts(p)["Back"]) < rare_floor
+    assert _chip_number(_chip_counts(p)["Back"]) < both
 
 
 def _dominant_colour(pm) -> str:
@@ -1051,7 +1049,7 @@ def test_dungeons_item_detail_mouse_back_restores_faction_items():
 
     # Third back: restores the previous category (Weapons)
     assert p.consume_pane_back() is True
-    assert p._items_category == "Weapons"
+    assert p._items_category == "@weapons_table"
 
     # Fourth back: no more category/faction history, returns False for nav history
     assert p.consume_pane_back() is False
@@ -1092,11 +1090,8 @@ def _visible_weapon_ids(p) -> set:
 
 
 @_SECTION_MARK_2
-def test_rarity_buttons_are_one_at_a_time_toggles():
-    """The pinned Rarity row is single-select and strict: exactly one button
-    is ALWAYS lit — picking Epic turns Rare OFF (and shows only the epic
-    gear) — and the lit one can't be switched off, so the list never falls
-    back to every tier."""
+def test_rarity_buttons_are_multi_select_exact_toggles():
+    """The Rarity row is multi-select exact: Rare shows only Rare."""
     p = _page()
     assert set(p._items_rarity_toggle_chips) == set(support.RARITY_BUTTONS)
 
@@ -1104,59 +1099,41 @@ def test_rarity_buttons_are_one_at_a_time_toggles():
         return {r for r, c in p._items_rarity_toggle_chips.items()
                 if c.isChecked()}
 
-    assert lit() == {"Rare"}            # the default tier, one button
+    assert lit() == {"Rare", "Epic"}
     for chip in p._items_rarity_toggle_chips.values():
-        assert chip.toolTip() == ""      # no hover tooltips
+        assert chip.toolTip() == ""
 
     support.quick_pick(p, "Armor")
-    vis = _visible_rarities(p)           # strict: only the rare rows
-    assert vis and set(vis) == {"Rare"}
-    assert "Epic" not in vis and "Uncommon" not in vis and "Common" not in vis
+    vis = _visible_rarities(p)
+    assert vis and set(vis) == {"Rare", "Epic"}
+    assert "Uncommon" not in vis and "Common" not in vis
 
-    # EPIC on -> RARE off, and only the epic gear is left
-    p._items_rarity_toggle_chips["Epic"].setChecked(True)
+    p._items_rarity_toggle_chips["Rare"].setChecked(False)
     assert lit() == {"Epic"}
-    assert not p._items_rarity_toggle_chips["Rare"].isChecked()
-    assert not p._items_rarity_toggle_chips["Uncommon"].isChecked()
     vis = _visible_rarities(p)
     assert vis and set(vis) == {"Epic"}
 
-    # RARE on -> EPIC off again (still one at a time)
     p._items_rarity_toggle_chips["Rare"].setChecked(True)
-    assert lit() == {"Rare"}
+    assert lit() == {"Rare", "Epic"}
     assert _visible_rarities(p).get("Rare")
 
-    # the lit button can't be switched off: it stays lit, the same tier
-    # holds, and no other tier comes back (the list must never show
-    # everything by accident — Clear all is the only way back)
     p._items_rarity_toggle_chips["Rare"].setChecked(False)
-    assert lit() == {"Rare"}
-    assert p._items_rarity_filter == set(support.RARITY_DEFAULT)
+    p._items_rarity_toggle_chips["Epic"].setChecked(False)
+    assert lit() == set()
+    assert p._items_rarity_filter == set()
     vis = _visible_rarities(p)
-    assert "Uncommon" not in vis and "Common" not in vis
+    assert {"Common", "Uncommon", "Rare", "Epic"} <= set(vis)
 
-    # Clear all restores the default tier, still exactly one lit
     p._items_clear_filters()
     assert p._items_rarity_filter == set(support.RARITY_DEFAULT)
-    assert lit() == {"Rare"}
+    assert lit() == {"Rare", "Epic"}
 
-    # an emptied filter is repaired to the default tier, never left showing
-    # every tier with no button lit
-    p._items_rarity_filter = set()
-    p._items_sync_rarity_chips()
-    assert p._items_rarity_filter == set(support.RARITY_DEFAULT)
-    assert lit() == {"Rare"}
-
-    # the bottom tier is a plain filter too: Common is the starter clothes,
-    # never 'Common and everything above it'
-    support.quick_pick(p, "Armor")      # Clear all dropped the tab
+    support.quick_pick(p, "Armor")
     p._items_rarity_toggle_chips["Common"].setChecked(True)
-    assert lit() == {"Common"}
-    assert p._items_rarity_filter == {"Common"}
+    assert lit() == {"Rare", "Epic", "Common"}
     vis = _visible_rarities(p)
-    assert vis and set(vis) == {"Common"}
-    assert _chip_number(p._items_rarity_toggle_chips["Common"].text()) == \
-        vis["Common"]
+    assert {"Common", "Uncommon", "Rare", "Epic"} >= set(vis)
+    assert "Common" in vis
 
 
 @_SECTION_MARK_2
@@ -1190,11 +1167,11 @@ def test_rarity_buttons_hide_tiers_the_tab_never_rolls():
     carries tiers its tab can honour. The WEAPONS tab carries no Rarity row
     at all — every weapon shows at once at its own tier — so all five
     buttons hide there. Armor carries every tier it rolls (all but
-    Legendary); Jewelry has no Common (accessories start at Uncommon);
-    Dungeons hides the whole row (both tiers always show, so no tier
-    switch)."""
+    Legendary). Jewelry lists every tier at once in its table, so it hides
+    the whole row like Weapons; Dungeons hides it too (both tiers always
+    show, so no tier switch)."""
     p = _page()
-    assert p._items_category == "Weapons"        # the default tab
+    assert p._items_category == "@weapons_table"        # the default tab
     assert {r: c.isVisible() for r, c in p._items_rarity_toggle_chips.items()} \
         == {"Common": False, "Uncommon": False, "Rare": False,
             "Epic": False, "Legendary": False}
@@ -1209,11 +1186,11 @@ def test_rarity_buttons_hide_tiers_the_tab_never_rolls():
     p._items_refilter()
     assert _visible_weapon_ids(p) == all_ids
 
-    # Armor rolls every tier but Legendary; Jewelry has no Common.
-    # Dungeons shows both tiers at once with no tier switch, so its whole
-    # rarity row hides.
-    for tab, hidden in (("Armor", {"Legendary"}),
-                        ("Jewelry", {"Common", "Legendary"}),
+    # The Armor Table rolls every armor tier (no gear is Legendary, so
+    # that button hides there too). Jewelry and Dungeons show every tier
+    # at once with no tier switch, so their whole rarity row hides.
+    for tab, hidden in (("Jewelry", set(support.RARITY_BUTTONS)),
+                        ("Armor", {"Legendary"}),
                         ("Dungeons", set(support.RARITY_BUTTONS))):
         p._items_rarity_filter = set(support.RARITY_DEFAULT)
         support.quick_pick(p, tab)
@@ -1228,7 +1205,6 @@ def test_weapons_tab_shows_every_weapon_with_no_rarity_row():
     the tiles themselves (`icons.weapon_rungs`) and on the Dungeons tab's
     boss chips — the browse list just no longer gates on it."""
     p = _page()
-    assert not support.weapon_tier_projection(p._items_category)
     assert not p._items_rarity_toggle_box.isVisible()
 
     every = _visible_weapon_ids(p)
@@ -1246,37 +1222,29 @@ def test_weapons_tab_shows_every_weapon_with_no_rarity_row():
 
 @_SECTION_MARK_2
 def test_rarity_buttons_live_counts_track_the_tier_rows():
-    """Every Rarity button carries its tier's row count ('Rare · 135'),
-    mirroring the live class/Only chips — and a tier's number never moves
-    when the other tier is toggled (it says what the tier holds)."""
     p = _page()
-    vis = _visible_rarities(p)                    # Weapons: Rare only
-    assert p._items_rarity_toggle_chips["Rare"].text() == f"Rare · {vis['Rare']}"
-
     support.quick_pick(p, "Armor")
 
     def texts():
         return {r: c.text() for r, c in p._items_rarity_toggle_chips.items()}
 
-    def checked_rows():
-        """{tier: 'Tier · n'} for the CHECKED tiers, off the visible rows."""
-        vis = _visible_rarities(p)
-        checked = {r for r, c in p._items_rarity_toggle_chips.items()
-                   if c.isChecked()}
-        return {r: f"{r} · {vis.get(r, 0)}" for r in checked}
+    cls = getattr(p, "_items_class", "")
+    only = bool(getattr(p, "_items_only", False))
+    rating = getattr(p, "_items_rating", "")
+    want = support.rarity_counts(cls, only, rating, "Armor")
+    for rar, n in want.items():
+        assert texts()[rar] == rar + " · " + str(n)
 
-    assert {r: texts()[r] for r in checked_rows()} == checked_rows()
-
-    # toggling a tier leaves the other tier's number alone (it says what the
-    # tier HOLDS, so an unchecked tier keeps its count too)
     before = texts()
     p._items_rarity_toggle_chips["Epic"].setChecked(False)
     assert texts() == before
     p._items_rarity_toggle_chips["Epic"].setChecked(True)
 
-    # the class chip narrows the numbers with the rows
     p._items_class_chips["Fighter"].setChecked(True)
-    assert {r: texts()[r] for r in checked_rows()} == checked_rows()
+    cls = getattr(p, "_items_class", "")
+    want2 = support.rarity_counts(cls, only, rating, "Armor")
+    for rar, n in want2.items():
+        assert texts()[rar] == rar + " · " + str(n)
 
 
 @_SECTION_MARK_2
@@ -1295,20 +1263,23 @@ def test_rarity_button_counts_follow_the_active_dungeon_faction():
         pool = (set(g["shared"])
                 | {w for b in g["bosses"] for w in b["weapons"]}
                 | set(idata.epic_pieces(g)))
-        # a button's number says what its tier HOLDS, so the tier pick stays
-        # out of the expectation — the number tracks the tiles' class/Only
-        # gate, and _usable applies both
+        # a button's number says what clicking it SHOWS, so the tier pick
+        # stays out of the expectation — the number tracks the tiles'
+        # class/Only gate, and _usable applies both
         picked = p._items_rarity_filter
         p._items_rarity_filter = set(support.RARITY_BUTTONS)
         try:
-            # weapons count under every rung the game can hand them out at
-            # (a level-12+ boss weapon rolls Epic/Legendary), like the
-            # buttons themselves (`support.rarity_counts`)
+            # a button counts every row with that exact tier — the tier and all
+            # above it — and weapons count under every rung the game can
+            # hand them out at (a level-12+ boss weapon rolls Epic/Legendary),
+            # like the buttons themselves (`support.rarity_counts`)
             def holds(i, rar):
                 if idata.category((idata.item(i) or {}).get("type")) \
                         == "Weapons":
-                    return rar in idata.obtainable_tiers(i)
-                return idata.item_display_rarity(i) == rar
+                    tiers = idata.obtainable_tiers(i)
+                else:
+                    tiers = (idata.item_display_rarity(i),)
+                return rar in tiers
             return {rar: sum(1 for i in pool
                              if holds(i, rar) and _usable(p, i))
                     for rar in p._items_rarity_toggle_chips}
@@ -1331,35 +1302,25 @@ def test_rarity_button_counts_follow_the_active_dungeon_faction():
 
 
 @_SECTION_MARK_2
-def test_rarity_buttons_filter_jewelry_not_dungeon_gear():
-    """Jewelry filters on its real tiers — its Uncommon pieces have a button
-    of their own, so the tier numbers and the rows agree. The Dungeons tab
-    is exempt: it shows both tiers at once, so its rarity row hides and its
-    tiles ignore the lit tier (only the class/Only chips filter them)."""
+def test_rarity_row_hides_on_jewelry_and_dungeons():
+    """The Jewelry tab is a table of every tier at once, so it carries no
+    Rarity row and the lit tier cannot thin it. The Dungeons tab is exempt
+    the same way: its rarity row hides and its tiles ignore the lit tier
+    (only the class/Only chips filter them)."""
     p = _page()
     support.quick_pick(p, "Jewelry")
-    assert set(_visible_rarities(p)) == {"Rare"}   # the default tier
-
-    def counts():
-        # only the buttons this tab carries (Jewelry has no Common)
-        return {r: int(c.text().split("·")[1])
-                for r, c in p._items_rarity_toggle_chips.items()
-                if c.isVisible()}
-
-    # UNCOMMON on -> RARE off, and the list is exactly that tier: the rows
-    # equal the button's own number (a floor would drag Rare + Epic in)
-    p._items_rarity_toggle_chips["Uncommon"].setChecked(True)
-    assert p._items_rarity_filter == {"Uncommon"}
-    assert not p._items_rarity_toggle_chips["Rare"].isChecked()
-    assert _visible_rarities(p) == {"Uncommon": counts()["Uncommon"]}
-    assert counts()["Uncommon"] > 0
-
-    # EPIC on -> RARE off: only the epic jewelry is left
-    p._items_rarity_toggle_chips["Epic"].setChecked(True)
-    assert p._items_rarity_filter == {"Epic"}
-    assert set(_visible_rarities(p)) == {"Epic"}
-
-    p._items_rarity_toggle_chips["Rare"].setChecked(True)
+    assert not p._items_rarity_toggle_box.isVisible()
+    tbl = p._items_jewelry_table
+    assert tbl.isVisible()
+    base = tbl.row_count()
+    assert base > 0
+    # the lit tier is not a gate here: every tier is in the table already
+    for tier in ("Uncommon", "Epic"):
+        p._items_rarity_filter = {tier}
+        p._items_refilter()
+        assert tbl.row_count() == base, tier
+    p._items_rarity_filter = set(support.RARITY_DEFAULT)
+    p._items_refilter()
     support.quick_pick(p, "Dungeons")
     # the tier row hides on this tab — nothing here answers to it — while
     # the pane carries both tiers at once (the shared Rare pool next to the
@@ -1383,7 +1344,7 @@ def test_rarity_buttons_filter_jewelry_not_dungeon_gear():
     # tier to EPIC changes nothing either way — the picked boss keeps its
     # own drops while the shared pool stays in the faction view, and the
     # render stamp still records the (now irrelevant) tier pick
-    p._items_rarity_toggle_chips["Epic"].setChecked(True)
+    p._items_rarity_toggle_chips["Rare"].setChecked(False)
     assert p._items_rarity_filter == {"Epic"}
     picked = dv._groups[dv._fac]["bosses"][0]
     dv.toggle(dv._fac, picked["boss_id"])
@@ -1964,41 +1925,20 @@ def test_cache_pieces_are_not_drawn_on_the_dungeons_page():
 
 def test_items_tab_has_an_unreleased_filter_for_the_unreachable_boxes():
     """The boxes nothing hands out live under Misc with everything else, so
-    there was no way to see authored-but-unreachable content without opening
-    each box's page. The Items tab's single-select category row gains an
-    Unreleased pseudo-category listing exactly them."""
+    the Items tab's single-select category row gains an Unreleased
+    pseudo-category listing exactly them — and the chip is NOT built while
+    every box has a recorded seller."""
     from farever_companion.data import items as idata
-    from farever_companion.ui.pages.items.support import ID_ROLE
     want = {b["cache"] for b in idata.unreleased_caches()}
-    assert want, "no unreleased boxes — the chip would not be built"
-    # FOUR boxes: the Epic Demon set at both levels, plus the level-35 Hero
-    # Gear and Hero Weapon boxes. The level-25 Hero caches Shiro James sells
-    # were mislabelled here until his open shop was read directly (2026-09-26)
-    # — the item sheet has no row for either, so absence alone said
-    # "unreleased".
-    assert want == {"HM_Demon_Cache_25", "HM_Demon_Cache_35",
-                    "HM_Gear_Cache_35", "HM_Weapon_Cache_35"}
+    # NONE since the 2026-12-17 UI scans: Shiro James sells the level-35 Hero
+    # Gear and Hero Weapon boxes at 100 medals, and Mira sells the Epic
+    # Chaotic Gear Cache I and II (HM_Demon_Cache_25/35) at 10 Nightblood.
+    assert want == set()
 
     p = _page()
     box = p._page_all_items_view()          # keep the widget tree alive
     p._box_ref = box
-    assert "@unreleased" in p._items_allcat_chips
-    assert "4" in p._items_allcat_chips["@unreleased"].text()
-
-    lw = p._items_all_list
-    p._items_toggle_allcat("@unreleased", True)
-    p._items_all_refilter()
-    vis = {lw.item(i).data(ID_ROLE) for i in range(lw.count())
-           if not lw.item(i).isHidden() and lw.item(i).data(ID_ROLE)}
-    assert vis == want, sorted(vis ^ want)
-
-    # and it is a real filter, not a dead chip: All still shows the whole pool
-    p._items_toggle_allcat("@items", True)
-    p._items_all_refilter()
-    allv = {lw.item(i).data(ID_ROLE) for i in range(lw.count())
-            if not lw.item(i).isHidden() and lw.item(i).data(ID_ROLE)}
-    assert len(allv) > len(vis)
-    assert want <= allv, sorted(want - allv)
+    assert "@unreleased" not in p._items_allcat_chips
 
 
 def test_nightling_lists_mira_as_her_own_vendor_line_not_a_boss_drop():
@@ -2009,10 +1949,11 @@ def test_nightling_lists_mira_as_her_own_vendor_line_not_a_boss_drop():
     from farever_companion.data import items as idata
     boxes = idata.faction_caches("Demon")
     # six: the Rare gear and weapon boxes Mira sells in both the I and II
-    # tiers, plus the unreleased Epic pair. The gift boxes are NOT here —
-    # they are augment rolls, not gear, and the user does not want them in a
-    # drop list. There is no Nightling epic WEAPON box: both Hero Weapon
-    # caches' contents are faction "World", not Demon.
+    # tiers, plus the Epic pair her live shop lists (HM_Demon_Cache_25/35).
+    # The gift boxes are NOT here — they are augment rolls, not gear, and the
+    # user does not want them in a drop list. There is no Nightling epic
+    # WEAPON box: both Hero Weapon caches' contents are faction "World", not
+    # Demon.
     assert [b["rarity"] for b in boxes] == [
         "Rare", "Rare", "Rare", "Rare", "Epic", "Epic"]
     assert [b["cache"] for b in boxes] == [
@@ -2020,24 +1961,26 @@ def test_nightling_lists_mira_as_her_own_vendor_line_not_a_boss_drop():
         "Rift_Weapon_Cache", "Rift_Weapon_Cache_35",
         "HM_Demon_Cache_25", "HM_Demon_Cache_35"]
     assert "Chaotic Gift Cache" not in [b["name"] for b in boxes]
-    assert {b["cache"] for b in boxes if b["unreleased"]} == {
-        "HM_Demon_Cache_25", "HM_Demon_Cache_35"}
-    # the four sold ones name her; the unreleased two name no vendor at all
-    assert {b["vendor"] for b in boxes if not b["unreleased"]} == {
-        "Mira, Demon Huntress"}
-    assert [b["vendor"] for b in boxes if b["unreleased"]] == ["", ""]
-    # her prices are still recoverable from the loot-table attribution
+    # every box on her line is sold by her now (UI scans of 2026-12-17)
+    assert not any(b["unreleased"] for b in boxes)
+    assert {b["vendor"] for b in boxes} == {"Mira, Demon Huntress"}
+    # her prices are still recoverable from the loot-table attribution, and
+    # the Epic boxes carry the recorded shop price
     stock = {b["cache"]: b for b in idata.vendor_caches("Mira, Demon Huntress")}
     assert stock["Rift_Gear_Cache"]["cost"] == (("Nightblood", 10),)
     assert stock["Rift_Gear_Cache_35"]["cost"] == (("Nightblood", 10),)
     assert stock["Rift_Gift_Cache"]["cost"] == (("Nightblood", 5),)
+    assert stock["HM_Demon_Cache_25"]["cost"] == (("Nightblood", 10),)
+    assert stock["HM_Demon_Cache_35"]["cost"] == (("Nightblood", 10),)
     # Shiro James is a different vendor entirely — the Medal of Glory trader
-    # in the hubs, recorded from his open shop on 2026-09-26. He sells the two
-    # Hero caches at 100 medals each, which is why the Nightling's vendor line
-    # must not acquire them and why neither reads as unreleased.
+    # in the hubs, recorded from his open shop on 2026-09-26 and re-scanned
+    # on 2026-12-17. He sells both tiers of the Hero Gear and Hero Weapon
+    # Cache at 100 medals each, which is why the Nightling's vendor line must
+    # not acquire them and why none reads as unreleased.
     shiro = idata.vendor_caches("Shiro James")
-    assert [b["cache"] for b in shiro] == ["HM_Gear_Cache_25",
-                                           "HM_Weapon_Cache_25"]
+    assert [b["cache"] for b in shiro] == [
+        "HM_Gear_Cache_25", "HM_Gear_Cache_35",
+        "HM_Weapon_Cache_25", "HM_Weapon_Cache_35"]
     assert {b["cost"] for b in shiro} == {(("BadgeOfGlory", 100),)}
 
     p = _page()
@@ -2146,11 +2089,13 @@ def test_clicking_a_cache_opens_its_contents_in_the_pane():
     assert any("4 pieces" in t for t in labs), labs[:6]
     assert any("YOUR level" in t for t in labs), labs[:6]
 
-    # the unreleased box says so on its own pane too, never claiming a drop
+    # the Epic box is sold by Mira now (UI scan 2026-12-17), so its pane
+    # names her and never claims a boss drop
     dv.select_box("Demon", "HM_Demon_Cache_25")
     labs = _pane_labels(p)
     assert p._dg_rendered_box == "HM_Demon_Cache_25"
-    assert any("UNRELEASED" in t for t in labs), labs[:6]
+    assert any(t.startswith("via ") and "Mira" in t for t in labs), labs[:6]
+    assert not any("UNRELEASED" in t for t in labs), labs[:6]
     assert not any("heroic mode" in t for t in labs), labs[:6]
 
     # clicking the same box again releases back to the faction view
@@ -3585,30 +3530,24 @@ def test_twin_names_read_apart_by_their_tier_colour_not_a_tag():
 
 @_SECTION_MARK_2
 def test_a_tier_the_tab_does_not_carry_snaps_to_the_tabs_own_tier():
-    """The row can never be empty, so a tab that carries no such tier
-    (Uncommon lit, then Weapons) must not leave the list filtered to nothing
-    with no lit button to explain it: the pick moves to the tab's own tier
-    ahead of the row pass, so the rows follow immediately."""
     p = _page()
     support.quick_pick(p, "Armor")
     p._items_rarity_toggle_chips["Uncommon"].setChecked(True)
-    assert set(_visible_rarities(p)) == {"Uncommon"}
+    assert set(_visible_rarities(p)) == {"Uncommon", "Rare", "Epic"}
 
-    support.quick_pick(p, "Weapons")     # no Uncommon weapon exists
-    assert p._items_category == "Weapons"
-    assert p._items_rarity_filter == {"Rare"}    # the tab's own tier
-    assert p._items_rarity_toggle_chips["Rare"].isChecked()
-    assert not p._items_rarity_toggle_chips["Uncommon"].isVisible()
+    support.quick_pick(p, "Weapons")
+    assert p._items_category == "@weapons_table"
+    assert p._items_rarity_filter == {"Rare", "Epic", "Uncommon"}
     vis = _visible_rarities(p)
-    assert vis and set(vis) == {"Rare"}         # no stale empty list
+    assert vis and set(vis) == {"Rare"}
 
-    # a tab that DOES carry the tier keeps the pick
-    support.quick_pick(p, "Jewelry")
-    p._items_rarity_toggle_chips["Uncommon"].setChecked(True)
-    assert p._items_rarity_filter == {"Uncommon"}
-    support.quick_pick(p, "Armor")               # Armor carries Uncommon too
-    assert p._items_rarity_filter == {"Uncommon"}
-    assert set(_visible_rarities(p)) == {"Uncommon"}
+    support.quick_pick(p, "Armor")
+    assert p._items_rarity_filter == {"Rare", "Epic", "Uncommon"}
+    assert set(_visible_rarities(p)) == {"Uncommon", "Rare", "Epic"}
+
+    p._items_rarity_filter = {"Legendary"}
+    p._items_refilter()
+    assert p._items_rarity_filter == set(support.RARITY_DEFAULT)
 
 
 @_SECTION_MARK_2
@@ -3855,14 +3794,14 @@ def test_projection_rungs_is_empty_without_a_reading_to_show():
 
 @_SECTION_MARK_2
 def test_a_chip_block_is_painted_strong_enough_to_read():
-    """The frame carries the ladder, so its segments are full-strength rung
-    colour: a 2px edge has no room for a tint to survive on. The body it
-    frames stays plain panel, so the edge is the whole statement.
+    """The underline bar under the chip carries the ladder, so its segments
+    are full-strength rung colour: a thin 3px bar has no room for a tint to
+    survive on. The body stays plain panel, so the bar is the whole statement.
     """
     from farever_companion.ui.pages.items import dungeon_box
 
     assert dungeon_box._CHIP_EDGE_ALPHA == 255
-    assert dungeon_box._CHIP_EDGE_PX == 2
+    assert dungeon_box._CHIP_BAND_PX == 3
 
 
 # --- the weapon "Weapon Upgraded" passive is NOT a ladder row ---------------

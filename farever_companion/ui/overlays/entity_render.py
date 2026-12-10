@@ -17,6 +17,7 @@ from ...geo import orbs as geo_orbs
 from .entity_rows import (
     RowSpec, dist_text, hud_view_phi, level_dz, side_bearing)
 from .minimap_render import done_marker
+from .entity_gather import _dev_hud_log
 
 
 def _static_waypoint_marker(kind: str) -> str:
@@ -48,6 +49,33 @@ def _static_waypoint_marker(kind: str) -> str:
     if kind == "pos":
         return "npc"
     return "npc"
+
+
+def gold_orb_specs(rows, sel, accent, px, py, pz, phi,
+                   cb_for=None) -> list:
+    """RowSpec list for the GOLD ORBS group: one row per burst orb, each
+    with its own distance. EMPTY when there are no orbs; the caller then
+    hides the whole group, so an empty group never shows a header or a
+    blank row."""
+    out = []
+    for o in rows or []:
+        key = ("static", o["id"])
+        on = sel == key
+        d = o.get("dist")
+        if d is None:
+            try:
+                d = math.hypot(o["x"] - px, o["y"] - py)
+            except (TypeError, ValueError):
+                d = 0.0
+        out.append(RowSpec(
+            None, None, accent if on else theme.GOLD,
+            o["label"], accent if on else theme.TEXT,
+            value=dist_text(d, side_bearing(phi, px, py, o["x"], o["y"])),
+            level_dz=level_dz(o.get("z"), pz),
+            bold=False, highlight=on, outlined=True,
+            cb=(cb_for(key) if cb_for else None),
+            marker="goldorb", key=key))
+    return out
 
 
 def _waypoint_mob_uid(kind: str, p_data) -> str | None:
@@ -87,6 +115,22 @@ def _height_sorted(groups, pz):
 class EntityRenderMixin:
     """Provides `_render_sections` and one helper per section."""
 
+    def _locked_pair(self, variants):
+        """The `(entity, dist)` pair the needle locked, when it is in this group.
+
+        A tracked unit id can have many live instances; the row names the one
+        the needle points at so distance and turn cue agree with the compass.
+        """
+        fn = getattr(self, "_is_tracked_instance", None)
+        if fn is None:
+            return None
+        for v in variants:
+            e = v[0]
+            if fn("unit", getattr(e, "unit_id", None),
+                  getattr(e, "addr", None)):
+                return v
+        return None
+
     def _render_sections(self, profile, done_list, isz, show_e, show_s, xyz=None):
         # The tick's own player position supplies every row's height column
         # (`level_dz`); a direct render call (the dev tab, a test) passes
@@ -112,11 +156,12 @@ class EntityRenderMixin:
             specs = []
             for name, variants in sorted_groups:
                 variants.sort(key=lambda x: x[1])
+                tracked_pair = self._locked_pair(variants)
                 sel_pair = next((v for v in variants if ("spark", v[0].unit_id) == self._sel), None)
-                e, d = sel_pair if sel_pair else variants[0]
+                e, d = tracked_pair or (sel_pair if sel_pair else variants[0])
                 count = len(variants)
                 key = ("spark", e.unit_id)
-                tracked = self._is_tracked("unit", e.unit_id)
+                tracked = tracked_pair is not None or self._is_tracked("unit", e.unit_id)
 
                 # Icon color: Use standard enemy color (Red) so they look like enemies,
                 # but use the Accent for the name color and tracking status.
@@ -156,14 +201,17 @@ class EntityRenderMixin:
             specs = []
             for name, variants in sorted_groups:
                 variants.sort(key=lambda x: x[1])
+                # The locked instance is the one the needle points at: the row
+                # reads its distance and cue, so every surface names the same mob.
+                tracked_pair = self._locked_pair(variants)
                 # Check if the user selected a specific member of this group
                 sel_pair = next((v for v in variants if ("enemy", v[0].unit_id) == self._sel), None)
-                e, d = sel_pair if sel_pair else variants[0]
+                e, d = tracked_pair or (sel_pair if sel_pair else variants[0])
                 count = len(variants)
 
                 key = ("enemy", e.unit_id)
                 # Badge shows if this unit type is tracked
-                tracked = self._is_tracked("unit", e.unit_id)
+                tracked = tracked_pair is not None or self._is_tracked("unit", e.unit_id)
 
                 is_boss = udata.is_boss(e.unit_id)
                 is_elite = udata.is_elite(e.unit_id)
@@ -260,7 +308,9 @@ class EntityRenderMixin:
                 addr = getattr(e, "addr", None)
                 key = ("hero", addr)
                 sel = addr is not None and key == self._sel
-                tracked = sel and self._is_tracked("hero", e.unit_id)
+                # Badge follows the selected row; the instance check keeps it
+                # on the needle's locked hero.
+                tracked = sel and self._is_tracked_instance("hero", e.unit_id, addr)
                 cls_name = e.cls or ""
                 resolved = getattr(e, "hero_class", None) or udata.resolve_hero_class(cls_name, getattr(e, "unit_id", None))
                 hero_class = resolved.lower() if resolved else "warrior"
@@ -334,8 +384,9 @@ class EntityRenderMixin:
                 n_new += missing
                 addr = getattr(e, "addr", None)
                 sel = addr is not None and ("comp", addr) == self._sel
-                # Badge follows the selected row — not the tracker's closest-mob lock
-                tracked = sel and self._is_tracked("unit", unit_id)
+                # Badge follows the selected row; the instance check keeps it
+                # on the needle's locked companion.
+                tracked = sel and self._is_tracked_instance("unit", unit_id, addr)
                 # The one shared Spark predicate — this row used to spell the rule
                 # itself ("spark" in the display name), so a companion the id
                 # named but the label didn't still went unmarked here.
@@ -419,6 +470,19 @@ class EntityRenderMixin:
                 label = g_data[4]
                 key = ("gather", name)
                 tracked = self._is_tracked("gather", name)
+                if tracked:
+                    # The row names the node the needle follows (same spot,
+                    # distance and turn cue), never another node of the type.
+                    tr = getattr(self, "_tracker", None)
+                    fn = getattr(tr, "tracked_gather_node", None)
+                    node = fn(name) if fn is not None else None
+                    if node is not None:
+                        match = next((v for v in variants
+                                      if math.hypot(v[0][0] - node[0],
+                                                    v[0][1] - node[1]) < 1.0), None)
+                        if match is not None:
+                            g_data, d = match
+                            label = g_data[4]
 
                 name_l = label.lower()
                 is_ore = geo_gatherables.is_ore(label)
@@ -534,45 +598,50 @@ class EntityRenderMixin:
         if self.s.show_chests:
             self.chest_box.show()
             specs = []
-            done_lower = {str(done_id or "").casefold() for done_id in done_list}
-            for c in self._chests:
-                is_recipe = "recipe" in c.chest_id.lower() or (c.loot_table and "recipe" in (c.loot_table or "").lower())
-                kind = "recipe" if is_recipe else "chest"
-                color = theme.CHEST  # Keep gold color even when selected/tracked
+            try:
+                done_lower = {str(done_id or "").casefold() for done_id in done_list}
+                for c in self._chests:
+                    is_recipe = "recipe" in c.chest_id.lower() or (c.loot_table and "recipe" in (c.loot_table or "").lower())
+                    kind = "recipe" if is_recipe else "chest"
+                    color = theme.CHEST  # Keep gold color even when selected/tracked
 
-                done = str(c.chest_id or "").casefold() in done_lower
-                label = names.chest_label(c.chest_id, c.loot_table)
+                    done = str(c.chest_id or "").casefold() in done_lower
+                    label = names.chest_label(c.chest_id, c.loot_table)
 
-                cx, cy, cz = c.x, c.y, c.z
-                # check if this specific chest is the tracked target
-                is_tracked = self._is_tracked(kind, f"{cx:.1f},{cy:.1f},{cz:.1f}|{label}") or \
-                             self._is_tracked("pos", f"{cx:.1f},{cy:.1f},{cz:.1f}|{label}")
+                    cx, cy, cz = c.x, c.y, c.z
+                    # check if this specific chest is the tracked target
+                    is_tracked = self._is_tracked(kind, f"{cx:.1f},{cy:.1f},{cz:.1f}|{label}") or \
+                                 self._is_tracked("pos", f"{cx:.1f},{cy:.1f},{cz:.1f}|{label}")
 
-                accent = theme.CHEST
-                if is_recipe:
-                    marker = "Recipe2" if done else "Recipe"
-                else:
-                    marker = done_marker("chest") if done else "chest"
+                    accent = theme.CHEST
+                    if is_recipe:
+                        marker = "Recipe2" if done else "Recipe"
+                    else:
+                        marker = done_marker("chest") if done else "chest"
 
-                sub = ""
-                if is_tracked:
-                    state_tag = (c.state or ("OPENED" if done else "CLOSED")).upper()
-                    sub = f"◈ TRACKING  ·  {state_tag}"
+                    sub = ""
+                    if is_tracked:
+                        state_tag = (c.state or ("OPENED" if done else "CLOSED")).upper()
+                        sub = f"◈ TRACKING  ·  {state_tag}"
 
-                name_col = self.s.hud_accent if is_tracked else color
+                    name_col = self.s.hud_accent if is_tracked else color
 
-                dz = level_dz(c.z, pz)
-                specs.append(RowSpec(
-                    None, None, None if (done or is_recipe) else accent, label, name_col,
-                    sub=sub,
-                    value=dist_text(c.dist,
-                                    side_bearing(phi, px, py, c.x, c.y)),
-                    level_dz=dz,
-                    bold=is_tracked, highlight=is_tracked, outlined=True,
-                    outline_border=2,
-                    cb=(lambda k=(kind, c.chest_id): self._select(*k)),
-                    marker=marker,
-                    key=(kind, c.chest_id)))
+                    dz = level_dz(c.z, pz)
+                    specs.append(RowSpec(
+                        None, None, None if (done or is_recipe) else accent, label, name_col,
+                        sub=sub,
+                        value=dist_text(c.dist,
+                                        side_bearing(phi, px, py, c.x, c.y)),
+                        level_dz=dz,
+                        bold=is_tracked, highlight=is_tracked, outlined=True,
+                        outline_border=2,
+                        cb=(lambda k=(kind, c.chest_id): self._select(*k)),
+                        marker=marker,
+                        key=(kind, c.chest_id)))
+            except Exception as exc:
+                # A bad chest row must never kill the HUD paint:
+                # name it and draw the rows built so far.
+                _dev_hud_log(f"CHEST rows failed {exc!r}")
             self.chest_box.fill(specs, isz)
             self.chest_box.header.set_tag("")
             self.chest_box.setVisible(bool(specs))
@@ -818,6 +887,18 @@ class EntityRenderMixin:
         else:
             self.static_box.hide()
             self.static_box.header.set_text("WAYPOINT")
+        # GOLD ORBS: every burst orb of a chest open in this session, one
+        # row each with its own position and distance, in a group of its
+        # own. No orbs, no group: no header, no blank row.
+        g_specs = gold_orb_specs(
+            getattr(self, "_gold_orbs", []), self._sel, self.s.hud_accent,
+            px, py, pz, phi,
+            cb_for=lambda k: (lambda *_: self._select(*k)))
+        if g_specs:
+            self.gold_orb_box.show()
+            self.gold_orb_box.fill(g_specs, isz)
+        else:
+            self.gold_orb_box.hide()
 
     def _last_death_spec(self, xyz, pz, phi, isz) -> "RowSpec | None":
         """The last death as its own row (no header), when

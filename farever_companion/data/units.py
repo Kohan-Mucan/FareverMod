@@ -84,23 +84,14 @@ def _named_bosses() -> frozenset[str]:
 
 # Rift bosses the shipped sheets do not carry.
 #
-# The unit table (530 rows) and the dungeons table (14 rows) were compiled
-# before this season's Rift encounters, so ids the live scene hands out can
-# resolve to nothing at all: no unit row, no display name, `is_boss` no. The
-# boss fight then had nothing to recognise it by except the instance's boss
-# read - and that read is `dungeon_boss`, which model.units() derives from
-# THIS function, so a gap here is circular: it silently costs the DPS meter
-# its boss row AND the Run Timer its boss kill (live 2026-10-01, the rift
-# fight split into mob rows and the run never finished on the boss dying).
+# The unit and dungeon tables predate this season's Rift encounters, so live
+# ids can resolve to nothing. A gap costs the DPS meter its boss row AND the
+# Run Timer its boss kill, so these ids are curated:
 #
-#   Asuna                 the rift's second boss; no row anywhere in the CDB,
-#                         yet the live scene spawns and reports her.
+#   Asuna                 the rift's second boss; no row anywhere in the CDB.
 #   Nightking_Maat_Demon  the underscored asset id for the boss whose CDB row
-#                         is `DemonSuperElite` (display name "Nightking Maat
-#                         Demon"). The row spelling is already a boss, so this
-#                         second entry only matters if the scene sends the
-#                         asset id instead of the row id - then the fight must
-#                         not depend on which spelling arrived.
+#                         is `DemonSuperElite`; the scene may send either
+#                         spelling. Detail: docs/GAME_NOTES.md.
 _CURATED_RIFT_BOSSES: frozenset[str] = frozenset({
     "Asuna",
     "Nightking_Maat_Demon",
@@ -181,16 +172,10 @@ def is_training_dummy(unit_id: str | None) -> bool:
 def is_known_unit(unit_id: str | None) -> bool:
     """Whether the shipped unit table has a row for this id.
 
-    The gate on `is_boss`'s ENGINE fallback (the scene's boss class / boss
-    flag, read in core/dps_tracker_tick.py `_scan_foes`): those may only speak
-    for units the data layer has never heard of — content the sheets predate,
-    which is the whole reason the fallback exists. When the CDB knows the
-    unit, the CDB's verdict IS the verdict: Lost City of Mayda's trash crab
-    is spawned from the `ent.boss.Crabgantua` prefab, so the class alone
-    promoted a dungeon mob to "the boss" and the pre-boss pulls were swallowed
-    into a boss fight that never split (live 2026-10-02). Every `ent.boss.*`
-    unit in the shipped table is already a boss by `is_boss`, so nothing the
-    engine can say is lost for a unit the data knows.
+    Gate for `is_boss`'s engine fallback: engine flags may only speak for
+    units the data layer has never heard of. When the CDB knows the unit, its
+    verdict is final, so a dungeon trash pack spawned from a boss prefab
+    cannot swallow pre-boss pulls into a boss fight. See docs/GAME_NOTES.md.
     """
     return bool(unit_id) and unit_id in _units_by_id()
 

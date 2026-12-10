@@ -483,50 +483,12 @@ def item_special_traits(item_id: str) -> list[dict]:
 
 
 # The gear-upgrade system grants every weapon the `<Type>_Upgrade` skill
-# ("Weapon Upgraded") at each upgrade rank, and THAT skill is where the
-# per-rank bonus lives — no item row references it, so nothing else in the
-# app can reach it. All 20 weapon types have it, stated two ways:
-#
-#   attribute — a per-rank `affixes` ladder keyed to the skill's own rank
-#     ({minRank: 3, maxRank: 3} -> rank 3): Axe / DualAxes / GreatAxe
-#     CritChance +1..+5%, Fists / Book Physical / Magic Mastery +4..+8%,
-#     Spear / Scepter Armor / Spell Penetration +4..+8%, Staff Cooldown
-#     Reduction +2..+6%.
-#   effect — no affix at all: the bonus is a script effect whose number
-#     lives in the row's `vars` and grows through `props.rankOverride`
-#     entries (minRank -> vars, cumulative): Sword / GreatSword / DualSwords
-#     4..8% double-attack chance, Mace / DualMaces / GreatMace 4..8% stun
-#     chance, Daggers / Bow / Crescent 8..16% damage, Halos 4..8% cooldown,
-#     Thrown 4..8% crit, Shield 5..13% damage reduction.
-#
-# The two paths are STATEMENT SHAPES, not two ladders: audited 2026-09-15 over
-# all 20 types, both are value(rank) for ranks 1..5 and agree rank for rank.
-# The affix path keys each value to ONE rank (its first entry carries only
-# `maxRank: 1`, i.e. "rank 1 and below"); the effect path's base `vars` is
-# rank 1 with every rankOverride entry at minRank 2..5, cumulative. So one
-# rank rule serves both and nothing here may branch on `kind`.
-#
-# The granted skill's rank is NOT the gear's upgrade level: the live game
-# shifts it by the piece's RARITY. In game 2026-09-15 a Cheese Moon tooltip at
-# upgrade +3 reads Critical Chance 2% (Rare) / 3% (Epic) / 4% (Legendary) —
-# the sheet ladder's ranks 2 / 3 / 4 with all three pieces at +3. So rarity
-# again decides: it caps how many ranks exist (Rare 3 / Epic 4 / Legendary 5,
-# from rarity.json) AND shifts which rank a given +N receives — see
-# stats.granted_rank, the one place that mapping lives. Values are never
-# restated here; only the rank index moves.
-#
-# One candidate for that shift is measured, not guessed: constant.json's
-# `GearUpgrades > SkillUnlockLevel` is 3 — the only rank-ish value in the
-# gear-upgrade data (WeaponSkill_MaxRank 3 and WeaponKills_PerSkillRankPoint
-# 20 belong to the weapon-SKILL ladder, a different system). Read as "the
-# granted passive unlocks at upgrade +3", it fits the live reading: every
-# rarity column the card draws sits at that rarity's cap (Rare 3 / Epic 4 /
-# Legendary 5), so all three are at or past +3 and the gate never hides a
-# value we show. It does NOT say which rank +3 receives — the sheets contain
-# no per-rarity rank map at all — so granted_rank's cap-minus-one stays
-# calibrated from the game and the -1 lives in that one function.
-# ai/workspace/buffy/weapon_upgrade_probe.py measures it live (it reads the
-# hero's CritChance attribute per upgrade step) if a patch ever moves it.
+# ("Weapon Upgraded") at each upgrade rank; the per-rank bonus lives in that
+# skill, not on an item row. The sheet states the ladder as affixes or a
+# script-effect `vars`/`rankOverride`; both are value(rank) for ranks 1..5, so
+# one rank rule serves both and callers do not branch on `kind`. The granted
+# rank is one below the rarity's upgrade cap; see `stats.granted_rank`. Detail:
+# docs/GAME_NOTES.md.
 
 _PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)%")
 
@@ -646,16 +608,10 @@ def weapon_upgrade_passive(item_id: str) -> dict | None:
     }
 
 
-# An EFFECT ladder's sentence states the value the engine grants THIS piece,
-# UNLABELLED — settled 2026-09-15 by comparing every candidate against the
-# game's OWN text for the same weapon: resolving the sheet's sentence at the
-# rank the piece is granted reproduces the game's sentence VERBATIM for all 12
-# effect types (ai/workspace/buffy/compare_trait_vs_game.py prints 12/12).
-# A `(Rare)` label inserted a word the game never prints in any of these
-# sentences — the game's strings carry no rarity token at all — and the earlier
-# `X%` placeholder hid a number the game always states. Rarity is conveyed by
-# COLOUR, in the app exactly as in the game. The affix path is unaffected: its
-# prose carries no number of its own.
+# An EFFECT ladder's sentence states the value the engine grants THIS piece.
+# Resolving the sheet sentence at the granted rank reproduces the game's
+# sentence verbatim; the game names the number with no rarity label. Detail:
+# docs/GAME_NOTES.md.
 
 
 def _sentence_value(text: str, val: str | None) -> list[tuple[str, str]]:

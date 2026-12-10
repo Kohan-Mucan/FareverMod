@@ -1,27 +1,8 @@
 """The "Contains" section on a container's item page.
 
-A cache is a BOX: the interesting fact about it is not its own stats (it has
-none) but what it opens into. The scan never captured the boss -> cache edge
-or the cache's own drops, so this reads the container's loot table (see
-`data.items.sources.container_contents`) and lists the actual pieces,
-slot-ordered, with their rarity.
-
-EVERY compiled `LootableContainer` is rendered here, not only the hand-specced
-Heroic/Rift boxes: the generic `container_spec`/`container_contents` derive an
-unclaimed box (the starter "Mysterious Cache") from its compiler-baked
-`gain_item`, so the Items page surfaces it instead of hiding it behind a
-test-only exclusion.
-
-Two things the naive list gets wrong, both handled here:
-  * a box ROLLS its contents — the Hero Gear Cache lists 25 pieces but an open
-    yields at most 2, so the header says "up to 2 per open";
-  * the weapon cache's table holds level-4 RARE craft templates, not the piece
-    you get. Those rows are marked `template`, and the section says the weapon
-    is rolled to the box's rarity/level rather than listing four Rares as
-    contents.
-
-Lives beside `detail.py` rather than in it: that file sits just under the
-840-line budget the UI test enforces, and this is a self-contained concern.
+Reads `container_contents` and lists the pieces inside every compiled
+container. Rolled boxes say how many pieces one open gives; template rows
+are described as rolled, not listed as fixed contents.
 """
 from __future__ import annotations
 
@@ -159,19 +140,10 @@ def build_cache_box(cache_id: str) -> QtWidgets.QWidget | None:
 
 
 def build_mog_vendor(page=None) -> QtWidgets.QWidget:
-    """The Medal of Glory vendor panel on the BadgeOfGlory page: what Shiro
-    James stocks, priced in medals.
+    """The Medal of Glory vendor panel: what Shiro James stocks, in medals.
 
-    Two sources, because he sells two kinds of thing. His CONSUMABLE stock
-    rides the scan's BadgeOfGlory-cost shop rows (the same convention as Zoey's
-    Spark Crystals and Mira's sigils) and is still unrecorded — the capture
-    predates the priced rows. His CACHES are the two Hero boxes, which no
-    sheet row can describe (the whole `HM_` family has `drops: []`, so nothing
-    in the item data points at the seller) and which were read instead off his
-    open shop on 2026-09-26: Hero Gear Cache and Hero Weapon Cache, 100
-    medals each. Those are listed as the BOXES they are — one click opens what
-    is inside — rather than flattened into their 28 pieces, which is the same
-    treatment Mira's stock gets in the Dungeons tab.
+    Reads consumables from `mog_exchange()` and Hero caches from
+    `vendor_caches()`. Caches open into their pieces on click.
     """
     stock = mog_exchange()
     boxes = vendor_caches("Shiro James")
@@ -356,7 +328,7 @@ def cache_boss_chip(page, c: dict) -> QtWidgets.QFrame:
         # a box is not an item you equip: clicking one narrows the pane to its
         # contents, the same pick gesture a boss row makes, instead of opening
         # the box's own (statless) item page
-        dv = getattr(_p, "_items_dungeon_view", None)
+        dv = getattr(_p, "__dict__", {}).get("_items_dungeon_view")
         if dv is not None:
             dv.select_box(_p._dg_shown_faction
                           or getattr(dv, "_sel", ("", ""))[0], _i)
@@ -432,13 +404,10 @@ def vendor_line(page, boxes, vendor, source_id="") -> QtWidgets.QFrame | None:
 
 
 def _vendor_sprite(source_id: str, vendor: str) -> QtWidgets.QLabel:
-    """The vendor's own unit sprite, in the gold-outlined treatment a boss row
-    gets. Falls back to the shop glyph when no unit can be named for them:
-    Mira resolves (DemonHuntMira_* -> DemonHunterMira), and Shiro James
-    resolves through his display name — his recorded sales stamp no unit id,
-    and his scanner key `Glory_Merchant` matches no unit, but the shared
-    chain maps "Shiro James, the Medal of Glory vendor" to his own
-    MedalogGloryTrader sprite, the same face the Merchants tab shows.
+    """The vendor's own unit sprite, or the shop glyph when none is found.
+
+    Shiro James resolves through his display name; his recorded sales carry
+    no unit id.
     """
     sprite = ""
     sid = source_id or ""
@@ -453,9 +422,7 @@ def _vendor_sprite(source_id: str, vendor: str) -> QtWidgets.QLabel:
                 sprite = _codex_unit_sprite(unit)
                 break
     if not sprite and vendor:
-        # a recorded sale stamps no unit id at all (Shiro's hero
-        # caches), so the name is the only handle left — the same
-        # display-name chain the Merchants view resolves through
+        # recorded sales may carry no unit id (Shiro's caches); try the name.
         sprite = vendor_sprite(vendor)
     if sprite and icons.has_icon("Units", sprite):
         lab = QtWidgets.QLabel()

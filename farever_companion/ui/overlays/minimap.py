@@ -28,6 +28,7 @@ from ...data import icons, names, units as udata
 from ...geo import nav, orbs as geo_orbs, zones as geo_zones, gatherables as geo_gatherables, pois as geo_pois
 from . import minimap_render as render
 from .last_death import LastDeathMixin
+from ..tracker import is_goldorb_track_key
 
 POLL_MS = 300     # POI rescan (heavy)
 FAST_MS = 33      # position/heading repaint (cheap) -> smooth pan + rotation
@@ -179,7 +180,7 @@ class _Canvas(LastDeathMixin, QtWidgets.QWidget):
             return
 
         profile = self.model.player_profile()
-        done_list = self.s.get_poi_done_authoritative(profile)
+        done_list = self.s.get_poi_done(profile)
 
         if not self._read_player():
             self._pois = []; self.update(); return
@@ -379,7 +380,7 @@ class _Canvas(LastDeathMixin, QtWidgets.QWidget):
             # the end chest is opened live — `end_open_live` above — the whole
             # chain disappears, the reward chest covering the spot.
             chains: dict[str, list] = {}
-            for e in self.model.live_chest_orbs(player_zone=p_zone, max_dist=max_d, use_2d=True):
+            for e in (self.model.live_chest_orbs(player_zone=p_zone, max_dist=max_d, use_2d=True) or []):
                 if not e.elem_id:
                     continue
                 pid = e.elem_id
@@ -452,15 +453,33 @@ class _Canvas(LastDeathMixin, QtWidgets.QWidget):
                 o = geo_orbs.by_id().get(tid)
                 if o:
                     self._add_poi(pois, o.x, o.y, o.z, "orb", o.orb_id, o.orb_id)
-            elif tk == "unit" and tid and not any(p[4] == tid for p in pois):
+            elif tk in ("unit", "hero") and tid:
+                # Keep the ONE instance the needle locked on the map, even
+                # when it is past the map range and only a farther look-alike
+                # came through the normal POI pass.
+                locked = None
+                if self._tracker is not None:
+                    try:
+                        locked = self._tracker.tracked_instance_addr(tk, tid)
+                    except Exception:
+                        locked = None
+                p_addr = getattr(self.model, "player_addr", None)
                 for e in self.model.units():
-                    if e.unit_id == tid:
-                        self._add_poi(pois, e.x, e.y, e.z, "companion" if udata.is_companion(e.unit_id) else "enemy", e.unit_id or "?", f"{'comp' if udata.is_companion(e.unit_id) else 'e'}{e.addr}")
-            elif tk == "hero" and tid and not any(p[4] == tid for p in pois):
-                for e in self.model.units():
-                    if e.unit_id == tid:
+                    if e.unit_id != tid:
+                        continue
+                    if tk == "hero" and getattr(e, "addr", None) == p_addr:
+                        continue
+                    if locked is not None and e.addr != locked:
+                        continue
+                    if tk == "hero":
                         h_cls = (getattr(e, "hero_class", None) or udata.resolve_hero_class(e.cls, e.unit_id) or "warrior").lower()
-                        self._add_poi(pois, e.x, e.y, e.z, f"hero_{h_cls}", e.unit_id or "?", f"hero{e.addr}")
+                        kind, poi_id = f"hero_{h_cls}", f"hero{e.addr}"
+                    elif udata.is_companion(e.unit_id):
+                        kind, poi_id = "companion", f"comp{e.addr}"
+                    else:
+                        kind, poi_id = "enemy", f"e{e.addr}"
+                    if not any(p[5] == poi_id for p in pois):
+                        self._add_poi(pois, e.x, e.y, e.z, kind, e.unit_id or "?", poi_id)
             elif tk in ("pos", "checkpoint", "chest_orb") and tid:
                 # A tracked goldorb keeps its pin (and the ring + compass
                 # line) even when the element is out of scene range or already
@@ -468,7 +487,7 @@ class _Canvas(LastDeathMixin, QtWidgets.QWidget):
                 tx, ty, tz, lbl, poi_id = render.tracked_pos_poi(tid)
                 if not any(abs(p[0] - tx) < 0.5 and abs(p[1] - ty) < 0.5 for p in pois):
                     pois.append((tx, ty, tz, tk, lbl or ("Goldorb" if tk in ("checkpoint", "chest_orb") else "Waypoint"), poi_id))
-            elif tk == "chest" and tid and any(s in tid.lower() for s in ("timercollectrun", "chestorb", "chest_orb")):
+            elif tk == "chest" and tid and is_goldorb_track_key(tid):
                 # ChestOrb / TimerCollectRun event orbs are not chests: a
                 # tracked one draws as its own goldorb pin, never as a chest
                 # box, and it keeps that pin after the element unloads or is
@@ -583,6 +602,7 @@ class _Canvas(LastDeathMixin, QtWidgets.QWidget):
 
         track_pos = render.track_pos(self)
         track_marker = None
+        track_marker_d = None
         for (wx, wy, _wz, kind, label, poi_id) in self._pois:
             orig_kind, hero_class = kind, None
             if kind.startswith("hero_"): hero_class = kind.split("_", 1)[1]; kind = "hero"
@@ -607,10 +627,12 @@ class _Canvas(LastDeathMixin, QtWidgets.QWidget):
 
             done = bool(poi_id and str(poi_id).casefold() in getattr(self, "_done_ids", set()))
             is_wp = render.is_waypoint(self, kind, label, poi_id, wx, wy, track_pos)
-            # Type-level gather tracking (e.g. "Madrigold") highlights nodes
-            # with the green halo but never clamps them to the edge.
+            # Type-level gather tracking (e.g. "Madrigold") highlights only
+            # the node the needle follows, with the green halo, and never
+            # clamps it to the edge.
             tracked = is_wp or (not edge and kind in ("flower", "ore")
-                                and render.gather_type_tracked(self, kind, label))
+                                and render.gather_type_tracked(self, kind, label,
+                                                               wx, wy))
             if edge and not is_wp:
                 continue
 
@@ -619,9 +641,15 @@ class _Canvas(LastDeathMixin, QtWidgets.QWidget):
             # the spots around the player first. The tracked one never fades:
             # it is the spot the compass line follows.
             p.setOpacity(1.0 if is_wp else render.poi_fade(self._pz, _wz))
-            if is_wp and track_marker is None:
-                # the tracked target is the one marker the compass line follows
-                track_marker = (sx, sy)
+            if is_wp:
+                # The tracked target is the one marker the compass line follows.
+                # POIs are farthest-first, so of several waypoint hits the one
+                # nearest the player wins (a far look-alike clamped at the map
+                # edge must never steal the line).
+                wp_d = math.hypot(wx - self._px, wy - self._py)
+                if track_marker is None or wp_d < track_marker_d:
+                    track_marker = (sx, sy)
+                    track_marker_d = wp_d
             sz = self.s.minimap_icon_size
             if kind in ("dungeon", "rift"):
                 sz = self.s.minimap_icon_size + 3

@@ -1116,3 +1116,401 @@ def test_clear_old_logs_respects_the_keep_window(monkeypatch):
     assert rerenders == [1]
     assert host._cp_past_fights_dirty is True
     assert logs and "3 day folders" in logs[0]
+
+
+# --- Fights v2: one way in, from the page header ---------------------------
+
+def test_the_header_control_opens_fights_v2_and_the_chip_row_has_no_copy(
+        tmp_path, monkeypatch):
+    """Fights v2 has ONE control, and it lives in the header row.
+
+    The chip row under the header stays as it was: the old Fights chip opens
+    the old view, and no second Fights v2 chip appears beside it. The header
+    button lights while v2 is on screen and clears when another view is picked.
+    """
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    # Fights v2 is a developer view: the button only exists in a run-log.bat run.
+    monkeypatch.setenv("FAREVER_DEV_CRASH_LOG", "run.log")
+    from farever_companion.config import Settings
+    from farever_companion.ui.control_panel import ControlPanel
+    from tests.qt_helpers import destroy_panel
+
+    cp = ControlPanel(Settings())
+    try:
+        cp._page_combat()
+        assert "fights2" not in cp.cp_metric_chips
+        assert "fights" in cp.cp_metric_chips
+
+        btn = cp.fights2_btn
+        assert btn.text() == "\U0001f4dc Fights v2"
+        assert not btn.isChecked()
+
+        btn.click()
+        assert cp._cp_metric == "fights2"
+        assert btn.isChecked()
+        assert not cp._cp_f2_root.isHidden()
+        assert cp._cp_past_scroll.isHidden()
+
+        cp.cp_metric_chips["fights"].click()
+        assert cp._cp_metric == "fights"
+        assert not btn.isChecked()
+        assert not cp._cp_past_scroll.isHidden()
+        assert cp._cp_f2_root.isHidden()
+    finally:
+        destroy_panel(cp)
+
+
+def test_opening_dps_never_shows_a_small_top_level_window(tmp_path, monkeypatch):
+    """Opening DPS Analysis must not flash a small window of its own.
+
+    The Fights v2 button made its `setVisible` call while still parent-less,
+    so Qt showed it as its own top-level window at 704,282 for a frame.
+    """
+    from tests.qt_helpers import destroy_panel
+
+    monkeypatch.setenv("FAREVER_DEV_CRASH_LOG", "run.log")
+    cp = _open_panel(tmp_path, monkeypatch)
+    try:
+        shown = []
+
+        class _Watcher(QtCore.QObject):
+            def eventFilter(self, obj, ev):
+                if (isinstance(obj, QtWidgets.QWidget) and obj.isWindow()
+                        and ev.type() == QtCore.QEvent.Show
+                        and obj is not cp):
+                    shown.append((type(obj).__name__, obj.objectName(),
+                                  obj.width(), obj.height()))
+                return False
+
+        watcher = _Watcher()
+        QtWidgets.QApplication.instance().installEventFilter(watcher)
+        try:
+            for _ in range(10):
+                _click_nav(cp, "overlays")
+                _click_nav(cp, "combat")
+                _pump(0.3)
+        finally:
+            QtWidgets.QApplication.instance().removeEventFilter(watcher)
+        assert shown == [], shown
+    finally:
+        destroy_panel(cp)
+
+
+def test_the_fights_v2_button_is_a_dev_run_control(tmp_path, monkeypatch):
+    """Fights v2 shows up only in a run-log.bat run.
+
+    A normal run has no button, and so no way into the view. A run under the
+    dev flag has one, to the right of the page title.
+    """
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    monkeypatch.delenv("FAREVER_DEV_CRASH_LOG", raising=False)
+    from farever_companion.config import Settings
+    from farever_companion.ui.control_panel import ControlPanel
+    from tests.qt_helpers import destroy_panel
+
+    def build():
+        cp = ControlPanel(Settings())
+        cp.show()
+        QtWidgets.QApplication.processEvents()
+        cp._select_nav("combat")
+        QtWidgets.QApplication.processEvents()
+        return cp
+
+    cp = build()
+    try:
+        assert cp.fights2_btn.isHidden()      # no button in a normal run
+    finally:
+        destroy_panel(cp)
+
+    monkeypatch.setenv("FAREVER_DEV_CRASH_LOG", "run.log")
+    cp = build()
+    try:
+        assert not cp.fights2_btn.isHidden()
+        assert cp.fights2_btn.text() == "\U0001f4dc Fights v2"
+        # ...and it sits to the RIGHT of the page title in the header row.
+        outer = cp._cp_page.layout()
+        hdr = next(outer.itemAt(i).layout() for i in range(outer.count())
+                   if outer.itemAt(i).layout() is not None
+                   and outer.itemAt(i).layout().indexOf(cp.cp_title_lbl) >= 0)
+        assert hdr.indexOf(cp.cp_title_lbl) < hdr.indexOf(cp.fights2_btn)
+    finally:
+        destroy_panel(cp)
+
+
+def test_the_fights_view_stays_open_when_the_window_is_shown_again(
+        tmp_path, monkeypatch):
+    """Leaving the app must not throw the Fights view away.
+
+    The page used to reset its chip row to Damage on EVERY show, so a
+    minimize/restore (or coming back after the game took the foreground) put
+    the live damage board back and the Fights view looked closed. Both Fights
+    views now survive the round trip.
+    """
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    monkeypatch.setenv("FAREVER_DEV_CRASH_LOG", "run.log")
+
+    from farever_companion.config import Settings
+    from farever_companion.ui.control_panel import ControlPanel
+    from tests.qt_helpers import destroy_panel
+
+    cp = ControlPanel(Settings())
+    try:
+        cp.show()
+        QtWidgets.QApplication.processEvents()
+        cp._select_nav("combat")
+
+        cp.cp_metric_chips["fights"].click()
+        cp.hide()
+        cp.show()
+        QtWidgets.QApplication.processEvents()
+        assert cp._cp_metric == "fights"
+        assert not cp._cp_past_scroll.isHidden()
+
+        cp.fights2_btn.click()
+        cp.hide()
+        cp.show()
+        QtWidgets.QApplication.processEvents()
+        assert cp._cp_metric == "fights2"
+        assert cp.fights2_btn.isChecked()
+        assert not cp._cp_f2_root.isHidden()
+    finally:
+        destroy_panel(cp)
+
+
+# --- page open: filled before the first frame, never rebuilt on show -------
+
+def _two_player_session():
+    """An archived fight with two players, so the board has real rows."""
+    import time as _time
+    from farever_companion.core.dps_data import _session_from_dict
+
+    start = _time.time() - 60.0
+    return _session_from_dict({
+        "name": "King Ratsar", "kind": "boss", "boss_label": "King Ratsar",
+        "start_time": start, "end_time": start + 45.0, "state": "PAUSED",
+        "target_name": "\U0001f451 King Ratsar", "mode": "",
+        "boss_killed": True,
+        "players": [
+            {"name": "Kartik (You)", "is_me": True, "hero_class": "Warrior",
+             "total_damage": 500.0, "hit_count": 10,
+             "skills": [{"skill_id": "slash", "name": "Slash",
+                         "damage": 500.0, "hit_count": 10}]},
+            {"name": "Kohan", "is_me": False, "hero_class": "Rogue",
+             "total_damage": 300.0, "hit_count": 6,
+             "skills": [{"skill_id": "stab", "name": "Stab",
+                         "damage": 300.0, "hit_count": 6}]},
+        ],
+        "timeline": {}, "deaths": [], "burst_peak": 0.0,
+        "burst_peak_time": 0.0,
+    })
+
+
+def _open_panel(tmp_path, monkeypatch):
+    """A shown ControlPanel with the two-player fight as its live session."""
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    from farever_companion.config import Settings
+    from farever_companion.ui.control_panel import ControlPanel
+
+    cp = ControlPanel(Settings())
+    cp.show()
+    QtWidgets.QApplication.processEvents()
+    session = _two_player_session()
+    cp._get_displayed_session = lambda: session
+    return cp
+
+
+def test_the_page_is_filled_before_it_is_shown_and_not_rebuilt_on_show(
+        tmp_path, monkeypatch):
+    """The first frame is the finished page.
+
+    Reported live: opening DPS Analysis redrew the whole page - the board and
+    the rail appeared row by row after the page was up. The nav handler
+    rendered the view twice after the page became current, and the 250 ms tick
+    could fire its first timeout in that same frame. The build now fills the
+    cards, the board and the rail before the page is ever shown, and the tick
+    only starts once the page has been shown.
+    """
+    from tests.qt_helpers import destroy_panel
+
+    log = tmp_path / "run.log"
+    monkeypatch.setenv("FAREVER_DEV_CRASH_LOG", str(log))
+    cp = _open_panel(tmp_path, monkeypatch)
+    try:
+        renders = []
+        orig = cp._render_combat_breakdown
+
+        def counted():
+            renders.append(cp.stack.currentWidget() is cp._cp_page)
+            return orig()
+
+        cp._render_combat_breakdown = counted
+
+        cp._select_nav("combat")
+        # ONE fill, and it ran while the page was not current yet - so the
+        # rows exist before the first frame that shows the page.
+        assert renders == [False], renders
+        rows = [w for w in cp._cp_player_cards.values() if not w.isHidden()]
+        assert len(rows) == 2
+        skill_rows = [w for w in cp._cp_rail_skill_widgets.values()
+                      if not w.isHidden()]
+        assert skill_rows, "the rail was left empty for the first frame"
+
+        # the one summary line is written 3 s after the page appears, so it
+        # covers the first frame AND every repaint that follows
+        deadline = __import__("time").monotonic() + 3.3
+        while __import__("time").monotonic() < deadline:
+            QtWidgets.QApplication.processEvents()
+            __import__("time").sleep(0.02)
+        text = log.read_text(encoding="utf-8", errors="replace")
+        lines = [ln for ln in text.splitlines() if "DPS page open:" in ln]
+        assert len(lines) == 1, lines
+        assert "after 3 s board 1, rail 1, stat strip 1" in lines[0], lines[0]
+        assert "repaints 0" in lines[0], lines[0]
+
+        # Showing the page again rebuilds nothing.
+        before = len(renders)
+        cp.hide()
+        cp.show()
+        assert len(renders) == before, "a show re-rendered the page"
+    finally:
+        destroy_panel(cp)
+
+
+def _click_nav(cp, key: str) -> None:
+    """Click a real sidebar entry, the way the player opens the page."""
+    from PySide6.QtTest import QTest
+
+    nav = cp._nav_items[key]
+    QTest.mouseClick(nav, QtCore.Qt.LeftButton, pos=nav.rect().center())
+    QtWidgets.QApplication.processEvents()
+
+
+def _pump(seconds: float) -> None:
+    import time as _time
+
+    deadline = _time.monotonic() + seconds
+    while _time.monotonic() < deadline:
+        QtWidgets.QApplication.processEvents()
+        _time.sleep(0.02)
+
+
+def test_one_open_paints_each_surface_once_and_logs_one_summary(
+        tmp_path, monkeypatch):
+    """A nav click paints each surface once, and no repaint follows it.
+
+    Counted at the PAINT, not at the fill: the old summary counted fills and
+    still read 1/1/1 while the page visibly redrew.
+    """
+    from tests.qt_helpers import destroy_panel
+
+    log = tmp_path / "run.log"
+    monkeypatch.setenv("FAREVER_DEV_CRASH_LOG", str(log))
+    cp = _open_panel(tmp_path, monkeypatch)
+    try:
+        _click_nav(cp, "combat")
+        _pump(3.3)
+
+        counter = cp._cp_paints
+        assert counter.paints == {"board": 1, "rail": 1, "stats": 1}, \
+            counter.paints
+        # the 3 s summary has fired, so the counter has taken its filters off:
+        # it must cost nothing for the rest of the time the page stays open
+        assert counter.active is False
+        assert counter._watched == {}
+
+        text = log.read_text(encoding="utf-8", errors="replace")
+        lines = [ln for ln in text.splitlines() if "DPS page open:" in ln]
+        assert len(lines) == 1, lines
+        assert "after 3 s board 1, rail 1, stat strip 1" in lines[0]
+        assert "repaints 0" in lines[0], lines[0]
+        assert "[dps-paint]" not in text
+
+        # clicking the page you are on is a no-op, not a second open
+        open_id = cp._cp_open_id
+        _click_nav(cp, "combat")
+        _pump(0.5)
+        assert cp._cp_open_id == open_id
+        assert counter.paints == {"board": 1, "rail": 1, "stats": 1}
+        # ...and it stayed detached: a same-page click is not a new open, so
+        # nothing reinstalls the filters
+        assert counter.active is False
+        assert counter._watched == {}
+
+        # leaving and coming back is a SECOND open: one summary line more, and
+        # one paint of each again
+        _click_nav(cp, "overlays")
+        _click_nav(cp, "combat")
+        _pump(3.3)
+        assert cp._cp_paints.paints == {
+            "board": 1, "rail": 1, "stats": 1}, cp._cp_paints.paints
+        text = log.read_text(encoding="utf-8", errors="replace")
+        lines = [ln for ln in text.splitlines() if "DPS page open:" in ln]
+        assert len(lines) == 2, lines
+        assert "repaints 0" in lines[1], lines[1]
+        # second open reinstalled the counter, and its summary detached it again
+        assert cp._cp_paints.active is False
+        assert cp._cp_paints._watched == {}
+    finally:
+        destroy_panel(cp)
+
+
+def test_the_paint_counter_installs_nothing_outside_a_dev_run(
+        tmp_path, monkeypatch):
+    """A normal run never pays for the paint counter.
+
+    The counter filters every widget of the board, the rail and the stat
+    strip. That is a dev instrument: outside a dev / run-log run it must
+    install no filter at all (and count no paint), so the live page runs at
+    full speed.
+    """
+    from tests.qt_helpers import destroy_panel
+
+    monkeypatch.delenv("FAREVER_DEV_CRASH_LOG", raising=False)
+    cp = _open_panel(tmp_path, monkeypatch)
+    try:
+        _click_nav(cp, "combat")
+        _pump(3.3)          # past the summary, which would detach a dev counter
+
+        counter = cp._cp_paints
+        assert counter.active is False
+        assert counter._watched == {}
+        assert counter.attach() is False
+        assert counter._watched == {}
+        assert counter.paints == {"board": 0, "rail": 0, "stats": 0}
+    finally:
+        destroy_panel(cp)
+
+
+def test_opening_the_page_twice_reuses_the_built_view(tmp_path, monkeypatch):
+    """A second visit must not build a second page (or a second set of rows)."""
+    from tests.qt_helpers import destroy_panel
+
+    cp = _open_panel(tmp_path, monkeypatch)
+    try:
+        builds = []
+        orig_build = cp._build_combat_page
+
+        def counted_build():
+            builds.append(1)
+            return orig_build()
+
+        cp._build_combat_page = counted_build
+
+        cp._select_nav("combat")
+        QtWidgets.QApplication.processEvents()
+        page = cp._cp_page
+        cards = {name: id(w) for name, w in cp._cp_player_cards.items()}
+        timer = cp._cp_timer
+
+        cp._select_nav("overlays")
+        QtWidgets.QApplication.processEvents()
+        cp._select_nav("combat")
+        QtWidgets.QApplication.processEvents()
+
+        assert builds == [1], "the page was built again on the second open"
+        assert cp._cp_page is page
+        assert cp.stack.currentWidget() is page
+        assert {name: id(w) for name, w in cp._cp_player_cards.items()} == cards
+        assert cp._cp_timer is timer
+    finally:
+        destroy_panel(cp)

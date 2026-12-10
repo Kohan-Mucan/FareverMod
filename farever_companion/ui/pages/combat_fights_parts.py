@@ -25,6 +25,8 @@ row's haystack, so "kartik reblochonk" narrows rather than widening.
 """
 from __future__ import annotations
 
+import time
+
 from PySide6 import QtCore, QtWidgets
 
 from .. import theme
@@ -40,6 +42,35 @@ from ..combat import delete_past_fights_batch, forget_cached_sessions
 # is a USER SETTING (Settings > DPS > Combat DPS Meter > Fights list window);
 # this is only the fallback. 0 in the setting = show every day.
 _FIGHTS_RECENT_DAYS = 7
+
+# Day-header helpers moved here from combat_fights_list.py at its line budget.
+
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def _day_of(row: dict) -> str:
+    """The date a log belongs to, for its day header.
+
+    The archive folder IS the date (`<YYYY/MM>/<DD>/`), so the folder wins; a
+    legacy flat file has no folder and falls back to its mtime, which is the
+    only date it has.
+    """
+    day = row.get("day")
+    if day:
+        return str(day)
+    mtime = row.get("mtime") or 0.0
+    return (time.strftime("%Y-%m-%d", time.localtime(mtime))
+            if mtime else "Unknown date")
+
+
+def _day_heading(day: str) -> str:
+    """A day header that says the weekday too — "which evening was that?" is
+    the question a list of fights is actually asked."""
+    try:
+        t = time.strptime(day, "%Y-%m-%d")
+    except ValueError:
+        return day
+    return f"{day}  ·  {_WEEKDAYS[t.tm_wday]}"
 
 
 class CombatFightsToolbarMixin:

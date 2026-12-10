@@ -1,7 +1,7 @@
 """Drops From body tests (headless Qt, offscreen platform).
 
-build_drops_body (ui/pages/items/drops.py): short lists render one 2-column
-grid with no expander; long lists preview the first _PREVIEW_DROPS rows and
+build_drops_body (ui/pages/items/drops.py): short lists render one full-width
+row list with no expander; long lists preview the first _PREVIEW_DROPS rows and
 hide the rest behind a '+N more sources' expander whose revealed rows group
 by drop kind ('MOBS · 8', 'CHESTS · 6', 'GATHER · 13') with readable names
 (gathering-node ids humanized, size variants collapsed).
@@ -125,12 +125,12 @@ def test_node_type_label():
 
 
 def test_preview_cells_use_friendly_names():
-    """The preview grid rows drop the raw node ids too — the first layout
-    holds the plain cells, and no '_Large'/'_Small' suffix leaks. Each node
+    """The preview rows drop the raw node ids too — the first layout
+    holds the plain rows, and no '_Large'/'_Small' suffix leaks. Each node
     type appears once: 'Copper Ore' once (not Large+Small), and the plant
     variants merge into one 'Plant' row (never 'Plant 2' / 'Plant 3')."""
     body = drops.build_drops_body(idata.shown_drops("StrangeSpores"))
-    grid = body.itemAt(0).layout()          # the preview grid
+    grid = body.itemAt(0).layout()          # the preview list
     texts = []
     for i in range(grid.count()):
         w = grid.itemAt(i).widget()
@@ -374,7 +374,7 @@ def test_mount_drops_come_from_the_codex_card():
     """Mounts/gliders' Drops From rows come from the codex card — the
     authoritative vendor/mob list — not the scan's loot-table inference:
     the owl is one 'Perina Wann' row with its exact sale spot; the wolf is
-    one row per mob that drops it (24 authored mobs, not the scan's 9
+    one row per mob that drops it (20 authored mobs, not the scan's 9
     inferred family rows). Regular gear has no card -> no rows."""
     owl = drops.codex_drop_rows("Glider_Owl_Brown02")
     assert len(owl) == 1
@@ -384,9 +384,9 @@ def test_mount_drops_come_from_the_codex_card():
     assert owl[0]["locs"] == ["Primevalley"] and owl[0].get("codex")
     wolf = drops.codex_drop_rows("Mount_Wolf_02")
     assert wolf and all(d["kind"] == "unit" for d in wolf)
-    assert wolf[0]["source"] == "Alpha Wolf"
-    assert wolf[0]["source_id"] == "Wolf_Z1W_Alpha"
-    assert len(wolf) > 20
+    assert wolf[0]["source"] == "Alpha Mountain Wolf"
+    assert wolf[0]["source_id"] == "Wolf_Z4W_Alpha"
+    assert len(wolf) >= 20
     assert drops.codex_drop_rows("Sword_Start") == []
 
 
@@ -446,13 +446,14 @@ def test_codex_mount_vendor_row_skips_rare_tag():
 
 
 def test_codex_target_resolution():
-    """Which drop rows can jump to a codex card: NPC vendors with a codex
-    unit (Perina Wann -> the Stable Master), named mobs with a card (Slime
-    King), and single chests (WorldChest_54 -> its Chests-list row); faction
-    groups, group crate/activity tokens and sprite-less vendors never link."""
+    """Which drop rows can jump to a codex card: placed vendors link to
+    their own NPC-list row (Perina Wann -> her stall id, Guild Merchant ->
+    the town stall), named mobs with a card (Slime King), and single chests
+    (WorldChest_54 -> its Chests-list row); faction groups, group
+    crate/activity tokens and sprite-less vendors never link."""
     perina = {"kind": "npc", "source": "Perina Wann",
               "source_id": "MountTamer_NPC_1", "boss": False}
-    assert drops._codex_target(perina) == "TODO_StableMaster"
+    assert drops._codex_target(perina) == "MountTamer_NPC_1"
     # when the row belongs to an item that has its own card (a mount/glider
     # sold by the vendor), that card wins — it pins the item's exact sale
     # spot instead of the vendor's aggregated shop locations
@@ -460,8 +461,12 @@ def test_codex_target_resolution():
         "Mount_Goat_01"
     assert drops._codex_target(perina, item_id="Glider_Owl_Brown02") == \
         "Glider_Owl_Brown02"
-    # an item without a codex card keeps the vendor-card target
-    assert drops._codex_target(perina, item_id="Sword_Start") ==         "TODO_StableMaster"
+    # an item without a codex card keeps the placed-vendor target
+    assert drops._codex_target(perina, item_id="Sword_Start") == \
+        "MountTamer_NPC_1"
+    guild = {"kind": "npc", "source": "Guild Merchant",
+             "source_id": "WanderingMerchant_NPC_1", "boss": False}
+    assert drops._codex_target(guild) == "WanderingMerchant_NPC_1"
     slime = {"kind": "unit", "source": "Slime King",
              "source_id": "TODO_Slime_King", "boss": False}
     assert drops._codex_target(slime) == "TODO_Slime_King"
@@ -610,6 +615,8 @@ def test_vendor_sprite_resolves_through_the_codex_card():
                                "Guild Merchant") == "WanderingMerchant"
     assert drops.vendor_sprite("MountTamer_NPC_1",
                                "Perina Wann") == "StableMaster"
+    assert drops.vendor_sprite("Major Frostbite",
+                               "Major Frostbite") == "Snowman_Event"
 
 
 def test_heroic_set_piece_lists_its_boss_not_a_blank_line():

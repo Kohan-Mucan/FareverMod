@@ -22,6 +22,7 @@ from .dps_modes import SettingsDpsModesMixin
 from .dps_proxy import SettingsDpsProxyMixin
 from .rift import SettingsRiftMixin
 from .pages_tab import SettingsPagesMixin
+from .data_tab import SettingsDataMixin
 from .dev import SettingsDevMixin
 
 
@@ -38,6 +39,7 @@ class SettingsPageMixin(
     SettingsDpsMemoryMixin,
     SettingsRiftMixin,
     SettingsPagesMixin,
+    SettingsDataMixin,
     SettingsDevMixin,
 ):
     """Combined Settings page mixin (see the per-area mixins above)."""

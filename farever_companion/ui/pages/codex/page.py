@@ -65,6 +65,7 @@ class CodexPageBase:
         self._chest_orb_kind: str | None = None  # 'chests' / 'orbs' remaining-list view
         self._collection_sub = "all"  # Collection-tab sub-view (all/pets/mounts/gliders/chests/orbs)
         self._dungeon_zone = "All"  # Dungeons-tab zone filter (All / Z1..Z4)
+        self._codex_tracked_only = False  # Codex lists: saved tracked rows only
         self._zone_pins_active = False  # zone-filter pins currently on the map
         self._codex_group_filter = "All"  # Collection species-family filter (All or one family)
         self._codex_group_sub_tag = None  # sub-view the group bar was last built for
@@ -509,7 +510,7 @@ class CodexPageBase:
             elif kind == "dungeon":
                 ico.set_marker("dungeon", theme.KIND_COLOR.get("dungeon", "#7c3aed"), outlined=True)
             elif kind == "shop":
-                ico.set_marker("shop", theme.GOLD, outlined=True)
+                ico.set_tinted_marker("shop", theme.GOOD, accent=theme.GOOD, ring=False)
             elif kind == "mob":
                 ico.set_marker("sword", theme.BROWN, outlined=True)
             else:

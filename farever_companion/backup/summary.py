@@ -15,7 +15,7 @@ def kind_for(name: str) -> str:
     (settings.json.bak)."""
     if name.endswith(".bak"):
         name = name[:-4]
-    if name.startswith("progress_"):
+    if name.startswith("progress_") or name.startswith("profile_"):
         return "profile"
     if name == "settings.json":
         return "settings"
@@ -91,7 +91,19 @@ def summarize_snapshot(snap: dict) -> str:
     profiles = snap.get("profiles", {})
     prof_count = len(profiles)
     total_pois = sum(_count(p.get("poi_done")) for p in profiles.values())
-    total_orbs = sum(_count(p.get("dungeon_orb_done")) for p in profiles.values())
+    # Red orbs ride inside poi_done (every RedOrb_World_* id is a world
+    # secret orb), dungeon orbs are their own kind. Count both kinds,
+    # or the summary reads as world-orbs-never-saved.
+    def _orb_count(prof: dict) -> int:
+        seen = {str(item_id or "").casefold()
+                for item_id in (prof.get("poi_done") or [])
+                if str(item_id or "").startswith("RedOrb_World")}
+        seen.update(str(x or "").casefold()
+                    for x in (prof.get("dungeon_orb_done") or []))
+        seen.discard("")
+        return len(seen)
+
+    total_orbs = sum(_orb_count(p) for p in profiles.values())
     col = snap.get("collection", {})
     pets = _count(col.get("pets"))
     mounts = _count(col.get("mounts"))

@@ -747,7 +747,7 @@ onto the DPS tab's bottom row)."""
                         and tracker.s.track_kind and tracker.s.track_id):
                     tracker._start()
             else:
-                tracker.clear()
+                tracker.clear(reason="settings")
         except Exception:
             pass
 
@@ -770,7 +770,7 @@ onto the DPS tab's bottom row)."""
             if on:
                 tracker.track("gather", GATHER_NEXT)
             elif getattr(tracker.s, "track_id", "") == GATHER_NEXT:
-                tracker.clear()
+                tracker.clear(reason="settings")
         except Exception:
             pass
 

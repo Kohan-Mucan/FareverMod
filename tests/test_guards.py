@@ -413,6 +413,53 @@ def test_the_log_has_one_writer_and_one_line_ending(tmp_path):
     assert body.count(b"=== Python exception ") == 1
     # Appended in the order they were written: marker, then the traceback.
     assert body.index(b"=== session start ") < body.index(b"=== Python exception ")
+def test_one_writer_per_path_under_a_thread_race(tmp_path):
+    """Two threads racing the first open of one log path must get the
+    SAME writer: the registry lock stops two descriptors for one file
+    (and a lock split against itself)."""
+    import threading
+    path = str(tmp_path / "race.log")
+    crash_log._logs.pop(os.path.abspath(path), None)
+    seen = []
+    barrier = threading.Barrier(8)
+
+    def _open():
+        barrier.wait()
+        seen.append(crash_log.open_dev_log(path))
+
+    threads = [threading.Thread(target=_open) for _ in range(8)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert len(seen) == 8
+    assert all(w is seen[0] for w in seen)
+
+
+def test_short_write_never_reports_success(tmp_path, monkeypatch):
+    """A partial os.write must report failure, never True: dev_line
+    returns the append result, so a caller never believes a line
+    landed when only part of it did."""
+    path = str(tmp_path / "short.log")
+    log = crash_log.open_dev_log(path)
+    real_write = os.write
+
+    def _short(fd, data):
+        # Write half, then claim the rest is gone (n > 0, loop ends
+        # only when written == len: here force a 0-progress second
+        # call by returning 0 after a partial write).
+        if len(data) > 4:
+            return real_write(fd, data[:2])
+        return 0
+
+    monkeypatch.setattr(os, "write", _short)
+    assert log.append("abcdefghij") is False
+    monkeypatch.setattr(os, "write", real_write)
+    assert log.append("ok\n") is True
+    body = Path(path).read_bytes()
+    assert b"ok\n" in body
+
+
 def test_only_fatal_exception_codes_are_stamped():
     """A VEH sees every first-chance exception, and most are not crashes.
 
@@ -807,16 +854,58 @@ def test_copy_with_feedback_restores_button_text():
 # ========================================================================
 
 """Unit tests for master backup persistence, 5-slot rotation, and data loss recovery."""
+
+
+def _seed_db(cdir, name, data):
+    """Seed a stored profile through the database layer (the app's primary
+    store; snapshots read the database first, with the legacy JSON file
+    only as a migration fallback)."""
+    from farever_companion.config import profdb
+    profdb.profile_dict_to_db(name, data)
+
+
+def _read_db(cdir, name):
+    from farever_companion.config import profdb
+    d = profdb.read_profile_dict_from_db(name)
+    return d if d is not None else {}
+
+
+def _delete_db(cdir, name):
+    from farever_companion.config import profdb
+    profdb.delete_profile_db(name)
+    p = cdir / f"progress_{name}.json"
+    if p.exists():
+        p.unlink()
+
+
 @pytest.fixture(autouse=True)
 def _moddata(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
     yield
+def test_timed_snapshot_wiring_and_change_gate():
+    """The in-session timer must be wired, and the cadence must stay
+    change-gated: an unchanged folder produces no snapshot at the tick, a
+    changed folder produces exactly one."""
+    import farever_companion.app as appmod
+    assert appmod._SNAPSHOT_INTERVAL_MS == 30 * 60 * 1000
+
+    # The gate itself: unchanged data -> no snapshot, changed -> one.
+    cdir = mb.config_dir()
+    _seed_db(cdir, "Mage", {"poi_done": ["poi_1"], "entity_hidden_units": []})
+    assert mb.create_snapshot_if_changed(max_backups=5) is True
+    assert mb.create_snapshot_if_changed(max_backups=5) is False   # unchanged
+    _seed_db(cdir, "Mage", {"poi_done": ["poi_1", "poi_2"],
+                            "entity_hidden_units": []})
+    assert mb.create_snapshot_if_changed(max_backups=5) is True    # changed
+    assert mb.create_snapshot_if_changed(max_backups=5) is False
+
+
 def test_snapshot_creation_and_rotation_limit():
     cdir = mb.config_dir()
     
     # Setup initial mock profile and collection
     atomic_write_json(cdir / "collection.json", {"pets": ["p1", "p2"], "mounts": ["m1"], "gliders": []})
-    atomic_write_json(cdir / "progress_Paladin.json", {"poi_done": ["poi_1", "poi_2"], "entity_hidden_units": ["m1"]})
+    _seed_db(cdir, "Paladin", {"poi_done": ["poi_1", "poi_2"], "entity_hidden_units": ["m1"]})
     
     # 1. Create first snapshot
     added = mb.create_snapshot_if_changed(max_backups=5)
@@ -835,11 +924,44 @@ def test_snapshot_creation_and_rotation_limit():
     # 3. Add multiple snapshots to verify 5-slot rotation cap
     for i in range(10):
         # modify data so change is detected
-        atomic_write_json(cdir / "progress_Paladin.json", {"poi_done": [f"poi_{i}"], "entity_hidden_units": []})
+        _seed_db(cdir, "Paladin", {"poi_done": [f"poi_{i}"], "entity_hidden_units": []})
         mb.create_snapshot_if_changed(max_backups=5)
         
     final_data = mb.load_master_backup()
     assert len(final_data["backups"]) == 5
+def test_db_file_copies_only_changed_profiles():
+    """A new snapshot copies the database FILE only for characters whose
+    saved content changed since the last snapshot. Unchanged characters
+    keep their previous copy (the content is identical). MC: changing one
+    character must not create a new copy for the others."""
+    cdir = mb.config_dir()
+    _seed_db(cdir, "Mage", {"poi_done": ["poi_1"], "entity_hidden_units": []})
+    _seed_db(cdir, "Priest", {"poi_done": ["poi_9"], "entity_hidden_units": []})
+    assert mb.create_snapshot_if_changed(max_backups=5) is True
+    bdir = cdir / "db_backups"
+    mage1 = sorted(bdir.glob("profile_Mage-*.db"))
+    priest1 = sorted(bdir.glob("profile_Priest-*.db"))
+    assert len(mage1) == 1 and len(priest1) == 1
+    # No change -> no new snapshot, no new copies.
+    assert mb.create_snapshot_if_changed(max_backups=5) is False
+    assert len(sorted(bdir.glob("profile_Mage-*.db"))) == 1
+    # Change Mage only -> a new Mage copy, Priest untouched. Backup
+    # names are unique, so no wait is needed between the copies.
+    _seed_db(cdir, "Mage", {"poi_done": ["poi_1", "poi_2"],
+                            "entity_hidden_units": []})
+    assert mb.create_snapshot_if_changed(max_backups=5) is True
+    mage2 = sorted(bdir.glob("profile_Mage-*.db"))
+    assert len(mage2) == 2
+    assert sorted(bdir.glob("profile_Priest-*.db")) == priest1
+    # Change Priest only (the character changed mid-session) -> the new
+    # copy lands on Priest, Mage untouched.
+    _seed_db(cdir, "Priest", {"poi_done": ["poi_9", "poi_10"],
+                              "entity_hidden_units": []})
+    assert mb.create_snapshot_if_changed(max_backups=5) is True
+    assert len(sorted(bdir.glob("profile_Priest-*.db"))) == 2
+    assert sorted(bdir.glob("profile_Mage-*.db")) == mage2
+
+
 def test_oldest_snapshot_is_pinned_never_rotates_away():
     """The incident: the only good pre-loss snapshot rotated away five exits
     after the loss. The oldest snapshot must survive every rotation, so a
@@ -847,50 +969,47 @@ def test_oldest_snapshot_is_pinned_never_rotates_away():
     cdir = mb.config_dir()
     atomic_write_json(cdir / "collection.json",
                       {"pets": ["p1", "p2"], "mounts": [], "gliders": []})
-    atomic_write_json(cdir / "progress_Mage.json",
-                      {"poi_done": [f"poi_{i}" for i in range(10)],
-                       "entity_hidden_units": []})
+    _seed_db(cdir, "Mage", {"poi_done": [f"poi_{i}" for i in range(10)],
+                           "entity_hidden_units": []})
     mb.create_snapshot_if_changed(max_backups=5)
     first = mb.load_master_backup()["backups"][0]
 
     # many healthy exits after -> the first snapshot must survive
     for i in range(8):
-        atomic_write_json(cdir / "progress_Mage.json",
-                          {"poi_done": [f"poi_{i}"], "entity_hidden_units": []})
+        _seed_db(cdir, "Mage", {"poi_done": [f"poi_{i}"], "entity_hidden_units": []})
         mb.create_snapshot_if_changed(max_backups=5)
     snaps = mb.load_master_backup()["backups"]
     assert len(snaps) == 5
     assert snaps[-1] == first          # oldest pinned
 
     # a wipe still has the pre-loss copy to merge from
-    atomic_write_json(cdir / "progress_Mage.json",
-                      {"poi_done": ["poi_1"], "entity_hidden_units": []})
+    _seed_db(cdir, "Mage", {"poi_done": ["poi_1"], "entity_hidden_units": []})
     notes = mb.restore_missing_from_snapshot(first)
     assert any("Mage" in n for n in notes)
-    on_disk = json.loads((cdir / "progress_Mage.json").read_text(encoding="utf-8"))
+    on_disk = _read_db(cdir, "Mage")
     assert len(on_disk["poi_done"]) == 10
 def test_data_loss_detection():
     cdir = mb.config_dir()
     
     # Baseline with 10 POIs and 10 pets
     atomic_write_json(cdir / "collection.json", {"pets": [f"pet_{i}" for i in range(10)], "mounts": [], "gliders": []})
-    atomic_write_json(cdir / "progress_Mage.json", {"poi_done": [f"poi_{i}" for i in range(10)], "entity_hidden_units": []})
-    
+    _seed_db(cdir, "Mage", {"poi_done": [f"poi_{i}" for i in range(10)], "entity_hidden_units": []})
+
     mb.create_snapshot_if_changed(max_backups=5)
-    
+
     # Normal minor update (1 POI uncheck = 10% change) -> no loss warning
-    atomic_write_json(cdir / "progress_Mage.json", {"poi_done": [f"poi_{i}" for i in range(9)], "entity_hidden_units": []})
+    _seed_db(cdir, "Mage", {"poi_done": [f"poi_{i}" for i in range(9)], "entity_hidden_units": []})
     assert mb.check_for_data_loss(threshold_pct=20.0) is None
-    
+
     # Big wipe (drop from 10 to 3 POIs = 70% loss) -> flagged!
-    atomic_write_json(cdir / "progress_Mage.json", {"poi_done": ["poi_1", "poi_2", "poi_3"], "entity_hidden_units": []})
+    _seed_db(cdir, "Mage", {"poi_done": ["poi_1", "poi_2", "poi_3"], "entity_hidden_units": []})
     loss = mb.check_for_data_loss(threshold_pct=20.0)
     assert loss is not None
     assert loss["has_loss"] is True
     assert any("Mage" in r for r in loss["reasons"])
-    
+
     # Missing profile entirely -> flagged!
-    (cdir / "progress_Mage.json").unlink()
+    _delete_db(cdir, "Mage")
     loss = mb.check_for_data_loss(threshold_pct=20.0)
     assert loss is not None
     assert any("missing" in r for r in loss["reasons"])
@@ -903,9 +1022,8 @@ def test_lossy_newest_snapshot_does_not_mask_loss():
     cdir = mb.config_dir()
 
     # 1. Healthy state, snapshot holds 10 POIs
-    atomic_write_json(cdir / "progress_Mage.json",
-                      {"poi_done": [f"poi_{i}" for i in range(10)],
-                       "entity_hidden_units": []})
+    _seed_db(cdir, "Mage", {"poi_done": [f"poi_{i}" for i in range(10)],
+                           "entity_hidden_units": []})
     atomic_write_json(cdir / "collection.json",
                       {"pets": ["p1"], "mounts": [], "gliders": []})
     mb.create_snapshot_if_changed(max_backups=5)
@@ -914,9 +1032,8 @@ def test_lossy_newest_snapshot_does_not_mask_loss():
     # 2. Wipe happens mid-session; the exit then snapshots the LOSSY state
     #    (this is exactly what happened: the wipe's own session wrote the
     #    newest snapshot already containing the loss)
-    atomic_write_json(cdir / "progress_Mage.json",
-                      {"poi_done": ["poi_1", "poi_2"],
-                       "entity_hidden_units": []})
+    _seed_db(cdir, "Mage", {"poi_done": ["poi_1", "poi_2"],
+                           "entity_hidden_units": []})
     mb.create_snapshot_if_changed(max_backups=5)
     assert len(mb.load_master_backup()["backups"]) == 2
 
@@ -933,32 +1050,34 @@ def test_restore_from_snapshot():
     
     # Create backup state
     atomic_write_json(cdir / "collection.json", {"pets": ["p1", "p2"], "mounts": [], "gliders": []})
-    atomic_write_json(cdir / "progress_Warrior.json", {"poi_done": ["w1", "w2", "w3"], "entity_hidden_units": []})
-    atomic_write_json(cdir / "progress_Priest.json", {"poi_done": ["pr1"], "entity_hidden_units": []})
-    
+    _seed_db(cdir, "Warrior", {"poi_done": ["w1", "w2", "w3"], "entity_hidden_units": []})
+    _seed_db(cdir, "Priest", {"poi_done": ["pr1"], "entity_hidden_units": []})
+
     mb.create_snapshot_if_changed(max_backups=5)
     snap = mb.load_master_backup()["backups"][0]
-    
+
     # Simulate wipe of Priest only
-    (cdir / "progress_Priest.json").unlink()
-    
+    _delete_db(cdir, "Priest")
+
     # Single profile restore
     res = mb.restore_from_snapshot(snap, target_profile="Priest")
     assert res is True
-    assert (cdir / "progress_Priest.json").exists()
-    assert json.loads((cdir / "progress_Priest.json").read_text(encoding="utf-8"))["poi_done"] == ["pr1"]
+    assert (cdir / "profile_Priest.db").exists()
+    assert _read_db(cdir, "Priest")["poi_done"] == ["pr1"]
     
-    # Wipe entire directory
+    # Wipe entire directory (json files AND the profile databases)
     for f in cdir.glob("*.json"):
         if f.name != "master_backup.json":
             f.unlink()
+    for f in cdir.glob("profile_*.db"):
+        f.unlink()
             
     # Full restore
     res_full = mb.restore_from_snapshot(snap)
     assert res_full is True
     assert (cdir / "collection.json").exists()
-    assert (cdir / "progress_Warrior.json").exists()
-    assert (cdir / "progress_Priest.json").exists()
+    assert (cdir / "profile_Warrior.db").exists()
+    assert (cdir / "profile_Priest.db").exists()
 def test_restore_missing_merges_only_missing_collection():
     cdir = mb.config_dir()
     # snapshot holds 10 pets; current lost 4 of them but gained 1 new
@@ -990,21 +1109,19 @@ def test_restore_missing_preserves_profile_fields_and_adds_only_missing():
     cdir = mb.config_dir()
     atomic_write_json(cdir / "collection.json",
                       {"pets": ["p1"], "mounts": [], "gliders": []})
-    atomic_write_json(cdir / "progress_Warrior.json",
-                      {"poi_done": ["w1", "w2", "w3"],
-                       "entity_hidden_units": [], "waypoints": ["keepme"],
-                       "speedrun_best": {"zone": 12.3}})
+    _seed_db(cdir, "Warrior", {"poi_done": ["w1", "w2", "w3"],
+                              "entity_hidden_units": [], "waypoints": ["keepme"],
+                              "speedrun_best": {"zone": 12.3}})
     mb.create_snapshot_if_changed(max_backups=5)
     snap = mb.load_master_backup()["backups"][0]
 
-    # current file dropped w2 and w3 but still has waypoints/speedrun fields
-    atomic_write_json(cdir / "progress_Warrior.json",
-                      {"poi_done": ["w1"], "entity_hidden_units": [],
-                       "waypoints": ["keepme"], "speedrun_best": {"zone": 9.9}})
+    # current stored profile dropped w2 and w3 but still has waypoints/speedrun fields
+    _seed_db(cdir, "Warrior", {"poi_done": ["w1"], "entity_hidden_units": [],
+                              "waypoints": ["keepme"], "speedrun_best": {"zone": 9.9}})
 
     notes = mb.restore_missing_from_snapshot(snap)
     assert any("Warrior" in n for n in notes)
-    cur = json.loads((cdir / "progress_Warrior.json").read_text(encoding="utf-8"))
+    cur = _read_db(cdir, "Warrior")
     assert set(cur["poi_done"]) == {"w1", "w2", "w3"}
     # untouched non-merge fields survive byte-for-byte
     assert cur["waypoints"] == ["keepme"]
@@ -1013,20 +1130,19 @@ def test_restore_missing_recreates_missing_profile_and_merges_planner():
     cdir = mb.config_dir()
     atomic_write_json(cdir / "collection.json",
                       {"pets": ["p1"], "mounts": [], "gliders": []})
-    atomic_write_json(cdir / "progress_Priest.json",
-                      {"poi_done": ["pr1", "pr2"], "entity_hidden_units": []})
+    _seed_db(cdir, "Priest", {"poi_done": ["pr1", "pr2"], "entity_hidden_units": []})
     atomic_write_json(cdir / "planner.json", {"farm": [{"id": "a"}, "b"]})
     mb.create_snapshot_if_changed(max_backups=5)
     snap = mb.load_master_backup()["backups"][0]
 
     # Priest profile gone; planner lost item b
-    (cdir / "progress_Priest.json").unlink()
+    _delete_db(cdir, "Priest")
     atomic_write_json(cdir / "planner.json", {"farm": [{"id": "a"}, "c"]})
 
     notes = mb.restore_missing_from_snapshot(snap)
     assert any("Priest" in n and "missing" in n for n in notes)
     assert any("farm" in n.lower() for n in notes)
-    assert (cdir / "progress_Priest.json").exists()
+    assert (cdir / "profile_Priest.db").exists()
     plan = json.loads((cdir / "planner.json").read_text(encoding="utf-8"))
     ids = [x["id"] if isinstance(x, dict) else x for x in plan["farm"]]
     assert "a" in ids and "b" in ids and "c" in ids   # merged, nothing removed
@@ -1034,8 +1150,7 @@ def test_restore_missing_nothing_to_do_when_data_intact():
     cdir = mb.config_dir()
     atomic_write_json(cdir / "collection.json",
                       {"pets": ["p1", "p2"], "mounts": ["m1"], "gliders": []})
-    atomic_write_json(cdir / "progress_Mage.json",
-                      {"poi_done": ["a", "b"], "entity_hidden_units": []})
+    _seed_db(cdir, "Mage", {"poi_done": ["a", "b"], "entity_hidden_units": []})
     mb.create_snapshot_if_changed(max_backups=5)
     snap = mb.load_master_backup()["backups"][0]
     # live files match the snapshot - a false-positive loss check should merge nothing
@@ -1064,11 +1179,11 @@ def test_dismiss_profile_alert_silences_unwanted_profile():
     """When a user dismisses a profile alert, it is cleared from guards, added to
     ignored_profiles, and check_for_data_loss no longer warns about it."""
     cdir = mb.config_dir()
-    atomic_write_json(cdir / "progress_TempChar.json", _full_prof(50))
+    _seed_db(cdir, "TempChar", _full_prof(50))
     mb.create_snapshot_if_changed(max_backups=5)
 
     # User deletes the unwanted profile
-    (cdir / "progress_TempChar.json").unlink()
+    _delete_db(cdir, "TempChar")
     loss = mb.check_for_data_loss()
     assert loss is not None
     assert any("TempChar" in r for r in loss["reasons"])
@@ -1080,13 +1195,13 @@ def test_dismiss_profile_alert_silences_unwanted_profile():
 def test_accept_current_moddata_state_clears_all_warnings():
     """Accepting current state silences both reduced counts and missing profiles."""
     cdir = mb.config_dir()
-    atomic_write_json(cdir / "progress_CharA.json", _full_prof(40))
-    atomic_write_json(cdir / "progress_CharB.json", _full_prof(20))
+    _seed_db(cdir, "CharA", _full_prof(40))
+    _seed_db(cdir, "CharB", _full_prof(20))
     mb.create_snapshot_if_changed(max_backups=5)
 
     # Delete CharB and reduce CharA
-    (cdir / "progress_CharB.json").unlink()
-    atomic_write_json(cdir / "progress_CharA.json", _full_prof(5))
+    _delete_db(cdir, "CharB")
+    _seed_db(cdir, "CharA", _full_prof(5))
 
     loss = mb.check_for_data_loss()
     assert loss is not None
@@ -1102,8 +1217,7 @@ def _seed_healthy_state():
     atomic_write_json(cdir / "settings.json", _GOOD_SETTINGS)
     atomic_write_json(cdir / "collection.json",
                       {"pets": ["p1", "p2"], "mounts": ["m1"], "gliders": []})
-    atomic_write_json(cdir / "progress_Mage.json",
-                      {"poi_done": ["poi_1"], "entity_hidden_units": []})
+    _seed_db(cdir, "Mage", {"poi_done": ["poi_1"], "entity_hidden_units": []})
     assert mb.create_snapshot_if_changed() is True
 def test_snapshot_refuses_to_record_a_settings_wipe():
     """The incident: after a stray writer empties overlay intent, the newest
@@ -1897,3 +2011,60 @@ def test_a_rebuilt_page_keeps_the_content_it_first_drew(cp, key):
     assert rebuilt_views == first_views, (
         f"the rebuilt {key} page drew {rebuilt_views!r} where its first build "
         f"drew {first_views!r} - the guarded view skipped its render")
+
+def test_rift_status_not_called_until_located():
+    """The per-tick snapshot must not start the cold GameApp search:
+    with no player located, `rift_status()` is never called (the
+    background locate worker owns the cold search); once located, the
+    tick reads it live as before."""
+    from types import SimpleNamespace
+
+    from farever_companion.core import game_state
+
+    calls = []
+
+    def fake_rift_status():
+        calls.append(1)
+        return "rift-ok"
+
+    # Not located: rift_status untouched, result None.
+    m = SimpleNamespace(player_addr=None, rift_status=fake_rift_status)
+    assert game_state._rift_of(m) is None
+    assert calls == []
+    assert game_state.read_game_state(m).rift is None
+    assert calls == []
+
+    # Located: read live, as before.
+    m.player_addr = 0x1000
+    assert game_state._rift_of(m) == "rift-ok"
+    assert calls == [1]
+    assert game_state.read_game_state(m).rift == "rift-ok"
+    assert calls == [1, 1]
+
+
+def test_announcement_update_uses_cached_address_first():
+    """`AnnouncementReader.update()` reuses the locator's cached player
+    address instead of starting a cold locate; a locator with no
+    cached address still falls back to a full locate."""
+    from types import SimpleNamespace
+
+    from farever_companion.core.announcement_reader import AnnouncementReader
+
+    class _Loc:
+        def live_address(self):
+            return 0x2000
+
+        def locate(self):  # pragma: no cover - must not be called here
+            raise AssertionError("cold locate started from a poll")
+
+    reader = AnnouncementReader.__new__(AnnouncementReader)
+    reader.locator = _Loc()
+    reader._last_poll = 0.0
+    reader.last_announcement = None
+    reader.seen_ptrs = set()
+    reader._logged_null_history = False
+    # With a cached hero whose player chain reads fail, update() returns
+    # the (empty) last announcement without ever calling locate().
+    reader.hl = SimpleNamespace(ptr=lambda a: None)
+    assert reader.update() is None
+

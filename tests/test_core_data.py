@@ -734,6 +734,85 @@ def test_a_unit_target_is_not_touched_by_the_instance_gate():
         tr.shutdown()
 
 
+class _UnitModel(_Model):
+    """`_Model` with live units: enough for the tracked-instance lock."""
+
+    player_addr = 0x1000
+
+    def __init__(self, units):
+        self._units = list(units)
+
+    def units(self):
+        return list(self._units)
+
+
+def test_the_needle_lock_is_the_one_instance_every_surface_reads():
+    """One tracked unit id can have several live mobs. The needle locks ONE
+    instance (the clicked one, else the nearest with 1.25x hysteresis), and
+    the minimap pin/line and the HUD row read that same lock, so a farther
+    look-alike (or an edge-clamped one) never takes the mark."""
+    from farever_companion.core.scene import Entity
+    from farever_companion.ui.tracker import TrackController
+
+    near = Entity(addr=0x2001, cls="ent.Foe", unit_id="Wolf_Z1",
+                  x=10.0, y=0.0, z=0.0)
+    far = Entity(addr=0x2002, cls="ent.Foe", unit_id="Wolf_Z1",
+                 x=90.0, y=0.0, z=0.0)
+    tr = TrackController(_Settings())
+    tr.set_model(_UnitModel([near, far]))
+    try:
+        tr.track("unit", "Wolf_Z1")
+        assert tr.tracked_instance_addr("unit", "Wolf_Z1") == near.addr
+        assert tr.locked_addr == near.addr
+        assert tr._target()[:3] == (10.0, 0.0, 0.0)
+        assert tr.is_tracked_instance("unit", "Wolf_Z1", near.addr)
+        assert not tr.is_tracked_instance("unit", "Wolf_Z1", far.addr)
+        # An explicit click on the far one pins it: every surface follows it.
+        tr.track("unit", "Wolf_Z1", addr=far.addr)
+        assert tr.tracked_instance_addr("unit", "Wolf_Z1") == far.addr
+        assert tr._target()[:3] == (90.0, 0.0, 0.0)
+        assert tr.is_tracked_instance("unit", "Wolf_Z1", far.addr)
+        assert not tr.is_tracked_instance("unit", "Wolf_Z1", near.addr)
+        # Near-tie hysteresis: a barely closer look-alike does not steal it.
+        tr.track("unit", "Wolf_Z1")
+        assert tr.tracked_instance_addr("unit", "Wolf_Z1") == near.addr
+        far.x, far.y = 8.5, 0.0          # 8.5m vs 10m: inside the 1.25x band
+        assert tr.tracked_instance_addr("unit", "Wolf_Z1") == near.addr
+    finally:
+        tr.shutdown()
+
+
+def test_the_gather_lock_is_one_node_for_map_and_hud():
+    """A tracked gatherable type (or Gather Assist) resolves ONE live node,
+    with the same 1.25x hysteresis as a unit lock. The minimap halo and the
+    Entity HUD row read that pick, never every node of the type."""
+    from farever_companion.ui.tracker import TrackController
+
+    near = _LiveNode(5.0, 0.0, 0.0, "CopperOre_Large_Generic", 0x9201)
+    far = _LiveNode(30.0, 0.0, 0.0, "CopperOre_Large_Generic", 0x9202)
+    s = _Settings()
+    s.show_gatherable_types = ["copperore"]
+    s.gather_assist = False
+    tr = TrackController(s)
+    tr.set_model(_GatherModel(live=[near, far]))
+    try:
+        tr.track("gather", "CopperOre")
+        node = tr.tracked_gather_node("CopperOre")
+        assert node is not None and math.hypot(node[0] - 5.0, node[1]) < 1.0
+        # Hysteresis holds the current node when a look-alike is barely closer.
+        far.x, far.y = 4.5, 0.0
+        node2 = tr.tracked_gather_node("CopperOre")
+        assert node2 is not None and math.hypot(node2[0] - 5.0, node2[1]) < 1.0
+        # A different tracked type resolves to nothing for this row.
+        assert tr.tracked_gather_node("Madrigold") is None
+        # Gather Assist walks the ticked types and names its own pick.
+        tr.track("gather", "*")
+        node3 = tr.tracked_gather_node()
+        assert node3 is not None and node3[3] == "CopperOre"
+    finally:
+        tr.shutdown()
+
+
 # ========================================================================
 # from tests/test_announcement_reader.py
 # ========================================================================

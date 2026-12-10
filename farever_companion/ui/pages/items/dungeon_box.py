@@ -84,10 +84,7 @@ def show_box(page, cache_id: str) -> None:
     head.addLayout(info, 1)
     lay.addLayout(head)
 
-    # who hands this box over, in prose: the hand table's `via` where it has
-    # one, else the seller the scan actually recorded. Only drawn when the
-    # box HAS a seller — a box the hand table never claimed has neither, and
-    # the generic fallback must not invent a source for it.
+    # Vendor line only when a seller is recorded; never invent one.
     if not un and (spec.get("via") or idata.cache_vendor(cache_id)):
         vlab = QtWidgets.QLabel(f"via {idata.cache_via(cache_id)}")
         vlab.setWordWrap(True)
@@ -125,27 +122,28 @@ def show_box(page, cache_id: str) -> None:
 # (The old banded fill carried its colour at 90 over the card body; the edge
 # carries it at full strength around a plain body.)
 _CHIP_EDGE_ALPHA = 255
-#: The frame's thickness: the outer frame's layout margin, so the gradient
-#: behind the body reads as a border this wide.
-_CHIP_EDGE_PX = 2
+#: The underline bar's thickness: the rung ladder rides a thin bar under the
+#: chip, not a frame all the way around it.
+_CHIP_BAND_PX = 3
 
 
 def _chip_block_style(rungs: tuple[str, ...], read: str) -> str:
-    """The colour style of the FRAME around a weapon chip's icon and name.
+    """The style of a weapon chip's UNDERLINE and body.
 
-    The rungs are painted as HARD-STOP segments of the frame — flat colour,
-    never a smooth gradient — left to right, one segment per rung the reading
-    spans (a single rung is a solid frame in its colour). The body inside
-    stays plain panel: the bands-across-the-card fill read as noise, while
-    the edge states the same ladder in the space a frame already occupies.
+    The rungs are painted as HARD-STOP segments of a thin bar under the card
+    — flat colour, never a smooth gradient, left to right, one segment per
+    rung the reading spans (a single rung is a solid bar). The frame itself
+    keeps the app's plain Card look and the body inside stays plain panel: a
+    multi-colour border around the whole chip read as noise and pulled the
+    eye off the weapon name.
 
     `rungs` is the reading the chip shows. An EMPTY tuple means the piece is
-    being read at the tier it actually drops at, so the frame is that single
+    being read at the tier it actually drops at, so the bar is that single
     tier's colour rather than nothing at all.
 
-    The object-name selector is required: the frame's own body is a QFrame
-    too, and a bare `QFrame` rule would paint the gradient behind the icon
-    and the name as well as around them.
+    The object-name selectors are required: the chip's own body and band are
+    QFrames too, and a bare `QFrame` rule would paint the gradient over the
+    icon and the name as well.
     """
     cols = tuple(rungs) or (read,)
     span = len(cols)
@@ -155,11 +153,12 @@ def _chip_block_style(rungs: tuple[str, ...], read: str) -> str:
         lo = i / span
         hi = (i + 1) / span
         stops.append(f"stop:{lo:.4f} {col}, stop:{hi - 0.0005:.4f} {col}")
-    return ("QFrame#Card { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, "
+    return (f"QFrame#WeaponChipBody {{ background: {theme.PANEL}; "
+            "border: none; }"
+            + "QFrame#WeaponChipBand { background: qlineargradient(x1:0, y1:0, "
+              "x2:1, y2:0, "
             + ", ".join(stops)
-            + "); border: none; border-radius: 6px; }"
-            + f"QFrame#WeaponChipBody {{ background: {theme.PANEL}; "
-              "border: none; border-radius: 4px; }")
+            + "); border: none; }")
 
 
 def paint_weapon_chip(chip: QtWidgets.QFrame, tier: str | None = None) -> None:
@@ -186,16 +185,16 @@ def paint_weapon_chip(chip: QtWidgets.QFrame, tier: str | None = None) -> None:
     read = tier or idata.item_display_rarity(iid)
     col = theme.rarity_color(read)
     marks = projection_rungs(iid, read)
-    # the FRAME carries the ladder (see _chip_block_style) — the icon stays
-    # a plain tile in the read colour, exactly like every other item tile in
-    # the app (the browse grid, the Collection cards). Split-colour bands at
-    # 32px read as noise next to the weapon art; the frame around the card
-    # is where the colours have room to read.
+    # the UNDERLINE BAR carries the ladder (see _chip_block_style) — the
+    # icon stays a plain tile in the read colour, exactly like every other
+    # item tile in the app (the browse grid, the Collection cards). The
+    # thin bar under the chip is where the colours read without competing
+    # with the weapon art and name.
     chip.setStyleSheet(_chip_block_style(marks, read))
     icon = chip.findChild(QtWidgets.QLabel, "WeaponChipIcon")
     if icon is not None:
         # the fill is the item's tier as READ, like its name — and the tile
-        # wears NO rung frame here: the chip's own frame already states the
+        # wears NO rung frame here: the chip's underline already states the
         # ladder, so a second one at 32px would double-stutter it
         icon.setPixmap(icons.item_tile(iid, name, 32, col, rungs=()))
     nm = chip.findChild(QtWidgets.QLabel, "WeaponChipName")
@@ -220,11 +219,8 @@ def weapon_chip(page, iid: str,
     frame = QtWidgets.QFrame()
     frame.setObjectName("Card")
     frame.setProperty("weapon_iid", iid)
-    outer = QtWidgets.QHBoxLayout(frame)
-    # the margin IS the frame: the gradient behind the body shows through
-    # here as a border `_CHIP_EDGE_PX` wide
-    outer.setContentsMargins(_CHIP_EDGE_PX, _CHIP_EDGE_PX,
-                             _CHIP_EDGE_PX, _CHIP_EDGE_PX)
+    outer = QtWidgets.QVBoxLayout(frame)
+    outer.setContentsMargins(0, 0, 0, 0)
     outer.setSpacing(0)
     body = QtWidgets.QFrame()
     body.setObjectName("WeaponChipBody")
@@ -239,6 +235,11 @@ def weapon_chip(page, iid: str,
     nm.setObjectName("WeaponChipName")
     nm.setWordWrap(True)
     h.addWidget(nm, 1)
+    # the rung ladder: a thin hard-stop colour bar under the chip
+    band = QtWidgets.QFrame()
+    band.setObjectName("WeaponChipBand")
+    band.setFixedHeight(_CHIP_BAND_PX)
+    outer.addWidget(band)
     frame.setCursor(QtCore.Qt.PointingHandCursor)
     paint_weapon_chip(frame, tier)
 

@@ -28,7 +28,7 @@ from farever_companion.constants import (
     OFF_FOE_RECENT_HATE, FOE_TARGET_HOLD_S,
 )
 import pytest
-from farever_companion.constants import OFF_MAIN_ACTIVITY, OFF_RIFT_BOOL
+from farever_companion.constants import OFF_MAIN_ACTIVITY, OFF_RIFT_BOOL, OFF_ENTITIES_ARR
 from farever_companion.core.proc import ProcError
 from farever_companion.core.scene import Scene, _class_words
 import sys
@@ -490,6 +490,49 @@ def test_the_scan_only_sees_activity_objects():
 def test_the_gate_never_raises_on_a_detached_process():
     s = _gate_scene(_BoomHl(), _GateProc())
     assert s.instance_flags(0x1234) == (False, False)
+def test_a_pvp_event_activity_entity_is_detected_as_an_event_zone():
+    """Z4_Event (Snowflakes Realms) has no mainActivity: its activity is an
+    `st.activity.Snowball` placed in GameLayer.entities (live 2026-12-18)."""
+    snow = BASE + 0x3000
+    arr = BASE + 0x4000
+    class _ArrHl(_GateHl):
+        def array(self, ptr, max_elems=1024):
+            return [snow] if ptr == arr else []
+    hl = _ArrHl({GL: GL_TYPE, GL + OFF_ENTITIES_ARR: arr},
+                {snow: ["st.activity.Snowball", "st.Activity", "ent.Entity"]})
+    s = _gate_scene(hl, _GateProc({GL + OFF_RIFT_BOOL: 0}))
+    assert s.event_zone(0x1234) is True
+    # It is not a dungeon/rift instance: the Dungeon HUD stays closed and the
+    # overlays are hidden by model.in_event_zone instead.
+    assert s.instance_flags(0x1234) == (False, False)
+@pytest.mark.parametrize("cls", [
+    "st.activity.WorldCamp",
+    "st.activity.MountRush",
+    "ent.Entity",
+])
+def test_other_entities_in_the_world_array_are_not_an_event_zone(cls):
+    obj = BASE + 0x3000
+    arr = BASE + 0x4000
+    class _ArrHl(_GateHl):
+        def array(self, ptr, max_elems=1024):
+            return [obj] if ptr == arr else []
+    hl = _ArrHl({GL: GL_TYPE, GL + OFF_ENTITIES_ARR: arr},
+                {obj: [cls, "ent.Entity"]})
+    s = _gate_scene(hl, _GateProc({GL + OFF_RIFT_BOOL: 0}))
+    assert s.event_zone(0x1234) is False
+def test_a_moved_entities_slot_is_found_by_reflection():
+    snow = BASE + 0x3000
+    arr = BASE + 0x4000
+    moved = 0x130
+    class _ArrHl(_GateHl):
+        def array(self, ptr, max_elems=1024):
+            return [snow] if ptr == arr else []
+    hl = _ArrHl({GL: GL_TYPE, GL + moved: arr},
+                {snow: ["st.activity.Snowball", "st.Activity"]},
+                {(GL_TYPE, "entities"): moved})
+    s = _gate_scene(hl, _GateProc({GL + OFF_RIFT_BOOL: 0}))
+    assert s.event_zone(0x1234) is True
+    assert s._entity_act_off == moved
 
 # ========================================================================
 # from tests/test_instance_lock.py
@@ -880,6 +923,88 @@ def test_swapping_the_controller_worker_retires_a_running_one():
 
     old.release.set()
     assert _wait_for(lambda: not old.isRunning()), "old worker never stopped"
+def test_swapping_the_controller_worker_keeps_it_until_finished_fires():
+    """A replaced locate worker must stay referenced until `finished`, even
+    when `run()` has returned and `isRunning()` is already false.
+
+    This is the 2026-12-11 relog crash path: `done` fires, `_relocate()`
+    swaps in the next worker, and Qt may not have finished tearing down the
+    old thread object yet. Holding it in `workers._RETIRING` until
+    `finished` fires stops Python from deleting it in that window.
+    """
+    from farever_companion.config import Settings
+    from farever_companion.ui.game_attach import GameAttachmentController
+
+    class _HeldLocateWorker(QtCore.QThread):
+        done = QtCore.Signal(object)
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def run(self) -> None:
+            self.entered.set()
+            self.release.wait(5.0)
+
+        def isRunning(self) -> bool:  # noqa: N802 - Qt name
+            return False
+
+        def isFinished(self) -> bool:  # noqa: N802 - Qt name
+            return False
+
+    controller = GameAttachmentController(Settings())
+    old = _HeldLocateWorker()
+    controller._worker = old
+    new = _HeldLocateWorker()
+
+    controller._swap_worker(new)
+
+    ref = weakref.ref(old)
+    del old
+    gc.collect()
+
+    assert ref() is not None, "the replaced worker was freed before finished"
+    assert ref() in workers._RETIRING
+
+    ref().finished.emit()
+    assert ref() not in workers._RETIRING
+    gc.collect()
+    assert ref() is None, "the worker was not released after finished"
+
+
+def test_retire_by_finished_worker_never_releases_in_the_same_call():
+    """The 2026-12-11 23:25 crash path: the worker already reads finished
+    when _relocate swaps it out on the menu->world tick. The old code
+    released it on `QTimer.singleShot(0)` from inside its own `done`
+    bookkeeping, freeing the C++ QThread before the new `_LocateWorker`
+    allocation ran, which access-faulted in `__init__` (game_attach.py:329).
+
+    The replacement must stay referenced through that same call stack,
+    and only go after a later, joined release."""
+    app = _app()
+    class _DoneWorker(QtCore.QThread):
+        def __init__(self) -> None:
+            super().__init__()
+            self._finished = True
+
+        def run(self) -> None:
+            pass
+
+        def isRunning(self) -> bool:  # noqa: N802 - Qt name
+            return False
+
+        def isFinished(self) -> bool:  # noqa: N802 - Qt name
+            return self._finished
+
+    w = _DoneWorker()
+    workers.retire_by_finished(w)
+    assert w in workers._RETIRING, "finished worker released in the same call"
+    # Drain queued timers and events: the deferred release joins via wait(0)
+    # and only then drops the reference (a never-started QThread waits fine).
+    app.processEvents()
+    workers._prune_retired()
+    assert w not in workers._RETIRING
 def test_the_registry_only_keeps_workers_whose_thread_is_alive():
     """A mixed batch: running threads are held, finished ones are not."""
     running, finished = _Blocking(), _Blocking()

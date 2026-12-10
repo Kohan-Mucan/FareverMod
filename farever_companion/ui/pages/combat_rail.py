@@ -45,6 +45,24 @@ def fit_rail_to_page(panel) -> None:
     if page is None or rail_container is None or split is None \
             or rail_box is None:
         return
+    # A whole-body view owns the page: the fights list, Fights v2, the compare
+    # matrix and the records board all hide the rail, and the width rule must
+    # not bring it back when the window is resized underneath one of them.
+    metric = getattr(panel, "_cp_metric", "damage")
+    if metric in ("fights", "fights2", "compare", "records"):
+        rail_container.hide()
+        panel._cp_rail_fit_w = None        # measure again when a rail view returns
+        return
+    # The measurement activates two layouts and asks for a minimum size hint,
+    # and the live tick called it four times a second for a page whose width
+    # and view had not changed. One number per (width, view) is enough: both
+    # callers that can move it - the resize watcher and the metric switch -
+    # change one of them, and the rail becoming hidden invalidates it above.
+    width = page.width()
+    if (getattr(panel, "_cp_rail_fit_w", None) == width
+            and getattr(panel, "_cp_rail_fit_metric", None) == metric
+            and not rail_container.isHidden()):
+        return
     from .combat_page import CP_RAIL_AUTO_MIN_WIDTH
     left_col = split.widget(0)
     for lay in (left_col.layout(), page.layout()):
@@ -56,6 +74,8 @@ def fit_rail_to_page(panel) -> None:
         CP_RAIL_AUTO_MIN_WIDTH,
         left_col.minimumSizeHint().width() + rail_box.minimumWidth()
         + split.handleWidth() + pad)
+    panel._cp_rail_fit_w = width
+    panel._cp_rail_fit_metric = metric
     if rail_container.isHidden():
         rail_container.show()
 
@@ -572,6 +592,11 @@ class CombatRailMixin:
     def _update_rail_content(self, session: CombatSession, duration: float) -> None:
         if not session or not session.players:
             return
+        # open-timing counter: the rail is drawn once per pass (see
+        # combat_page._cp_log_open_timing)
+        self._cp_draws = getattr(self, "_cp_draws", {"board": 0, "rail": 0,
+                                                    "stats": 0})
+        self._cp_draws["rail"] = self._cp_draws.get("rail", 0) + 1
         if not getattr(self, "_cp_selected_player", "") or self._cp_selected_player not in session.players:
             me = own_row(session)
             self._cp_selected_player = me.name if me else next(iter(session.players.keys()))

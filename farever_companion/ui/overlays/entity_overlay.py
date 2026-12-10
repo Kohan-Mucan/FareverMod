@@ -87,11 +87,15 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
         for b in (self.enemy_box, self.loot_box, self.food_box):
             b.header.hide()
         self.static_box = _Section("WAYPOINT", theme.ACCENT)
+        # The burst orbs of an open chest: their own group at the same level
+        # as the others, never rows inside WAYPOINT. Absent when it holds
+        # nothing - entity_render shows it only with orbs in it.
+        self.gold_orb_box = _Section("GOLD ORBS", theme.KIND_COLOR["chest_orb"])
         # the corpse is its own group, above the waypoints it used to sit in,
         # but it builds no header: the row itself says "Last death", so a
         # "LAST DEATH" sub heading would only repeat it
         self.death_box = _Section("", theme.DANGER, header=False)
-        for b in (self.rift_box, self.food_box, self.death_box, self.static_box, self.enemy_box, self.spark_box, self.comp_box, self.group_box, self.gather_box, self.orb_box, self.chest_box, self.loot_box):
+        for b in (self.rift_box, self.food_box, self.death_box, self.static_box, self.enemy_box, self.spark_box, self.comp_box, self.group_box, self.gather_box, self.orb_box, self.gold_orb_box, self.chest_box, self.loot_box):
             self._body.addWidget(b)
 
         # Add a fixed spacer at the bottom for clean padding / line break.
@@ -149,6 +153,7 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
         self._loots = []
         self._foods = []
         self._static_pois = []
+        self._gold_orbs = []
 
     # --- selection -------------------------------------------------------
     def keyPressEvent(self, e):
@@ -210,6 +215,11 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
         if self.s.entity_last_death and self._death_xyz is not None:
             t.append(("death", "last"))
         t += [("static", p[5]) for p, _ in self._static_pois]
+        # GOLD ORBS rows are selectable too (their key is "static" with the
+        # orb id): without them here, a clicked goldorb's selection looks
+        # "gone" next tick and the guard below clears its brand-new target.
+        t += [("static", o["id"]) for o in getattr(self, "_gold_orbs", [])
+              if o.get("id")]
         rift_mode = self._get_rift_mode()
 
         rst = game_state.rift(self.model) if rift_mode != "Off" else None
@@ -252,9 +262,17 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
         elif kind == "orb":
             self._track("orb", key, force=True)
         elif kind == "static":
-            p_data = next((p[0] for p in self._static_pois if p[0][5] == key), None)
-            if p_data:
-                self._track(p_data[3], f"{p_data[0]:.1f},{p_data[1]:.1f},{p_data[2]:.1f}|{p_data[4]}|{key}", force=True)
+            g = next((o for o in getattr(self, "_gold_orbs", [])
+                      if o.get("id") == key), None)
+            if g:
+                self._track(
+                    "chest_orb",
+                    f"{g['x']:.1f},{g['y']:.1f},{g.get('z', 0.0):.1f}"
+                    f"|{g.get('label') or key}|{key}", force=True)
+            else:
+                p_data = next((p[0] for p in self._static_pois if p[0][5] == key), None)
+                if p_data:
+                    self._track(p_data[3], f"{p_data[0]:.1f},{p_data[1]:.1f},{p_data[2]:.1f}|{p_data[4]}|{key}", force=True)
         elif kind == "death":
             if self._death_xyz:
                 self._track("death", self._last_death_key(), force=True)
@@ -275,7 +293,7 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
     def _do_scroll(self):
         if self._sel is None:
             return
-        for box in (self.death_box, self.static_box, self.enemy_box, self.spark_box, self.comp_box, self.group_box, self.gather_box, self.orb_box, self.chest_box):
+        for box in (self.death_box, self.static_box, self.gold_orb_box, self.enemy_box, self.spark_box, self.comp_box, self.group_box, self.gather_box, self.orb_box, self.chest_box):
             for row in box._pool:
                 if row.isVisible() and getattr(row, "_key", None) == self._sel:
                     self._scroll.ensureWidgetVisible(row)
@@ -297,17 +315,35 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
         elif kind == "death":
             # the corpse is a fixed world spot, never a live unit
             tk, tkey = "death", self._last_death_key()
+        elif kind == "static":
+            # A GOLD ORBS row is a "static" key too, but its orb lives in
+            # `_gold_orbs`, not `_static_pois` — resolve it to the goldorb's
+            # own coordinate key first, or the click finds no row data and
+            # tracks nothing (the map click worked because it never routed
+            # through here).
+            g = next((o for o in getattr(self, "_gold_orbs", [])
+                      if o.get("id") == key), None)
+            if g:
+                tk = "chest_orb"
+                tkey = (f"{g['x']:.1f},{g['y']:.1f},{g.get('z', 0.0):.1f}"
+                        f"|{g.get('label') or key}|{key}")
+            else:
+                tk, tkey = "static", key
         else:
             tk = "unit" if kind in ("enemy", "spark") else kind
             tkey = key
-        is_tracked = self._tracker and self._tracker.is_tracked(tk, tkey)
+        # Hero/companion keys are instance addresses: only the locked instance
+        # counts as this row's tracked target (a same-class look-alike is not).
+        is_tracked = self._tracker and self._is_tracked_instance(
+            tk, tkey, key if kind in ("hero", "comp") else None)
 
         if is_tracked:
             self._sel = None
             if self._tracker is not None:
                 # Only clear if it matches the item we are unselecting (handle background tracking)
-                if not self.s.track_id or self._tracker.is_tracked(tk, tkey):
-                    self._tracker.clear()
+                if not self.s.track_id or self._is_tracked_instance(
+                        tk, tkey, key if kind in ("hero", "comp") else None):
+                    self._tracker.clear(reason="entity-hud")
 
             mgr = self._tracker.parent() if self._tracker else None
             if mgr:
@@ -333,9 +369,19 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
             elif kind == "orb":
                 self._tracker.track("orb", key)
             elif kind == "static":
-                p_data = next((p[0] for p in self._static_pois if p[0][5] == key), None)
-                if p_data:
-                    self._tracker.track(p_data[3], f"{p_data[0]:.1f},{p_data[1]:.1f},{p_data[2]:.1f}|{p_data[4]}|{key}")
+                g = next((o for o in getattr(self, "_gold_orbs", [])
+                          if o.get("id") == key), None)
+                if g:
+                    # tracker.track files chest_orb under "chest" and keeps
+                    # the coordinate key — the same key the minimap click sets.
+                    self._tracker.track(
+                        "chest_orb",
+                        f"{g['x']:.1f},{g['y']:.1f},{g.get('z', 0.0):.1f}"
+                        f"|{g.get('label') or key}|{key}")
+                else:
+                    p_data = next((p[0] for p in self._static_pois if p[0][5] == key), None)
+                    if p_data:
+                        self._tracker.track(p_data[3], f"{p_data[0]:.1f},{p_data[1]:.1f},{p_data[2]:.1f}|{p_data[4]}|{key}")
             elif kind == "rift_active":
                 rst = game_state.rift(self.model)
                 px, py, pz, label = None, None, None, "Rift"
@@ -518,7 +564,7 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
         if self._tracker and self.s.track_kind == "unit":
             tid = self.s.track_id
             if tid == unit_id:
-                self._tracker.clear()
+                self._tracker.clear(reason="entity-hud")
         panel = getattr(self, "_main_win", None)
         if panel and hasattr(panel, "_set_unit_hidden"):
             panel._set_unit_hidden(unit_id, True)
@@ -531,7 +577,7 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
         if self._tracker and self.s.track_kind == "unit":
             tid = self.s.track_id
             if tid == unit_id:
-                self._tracker.clear()
+                self._tracker.clear(reason="entity-hud")
         panel = getattr(self, "_main_win", None)
         if panel and hasattr(panel, "_set_companion_hidden"):
             panel._set_companion_hidden(unit_id, True)
@@ -564,14 +610,9 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
     def _tick(self):
         if not self.isVisible():
             return
-        try:
-            self._refresh()
-        except Exception as e:
-            import sys
-            import traceback
-            print(f"[EntityOverlay Error] {e}", file=sys.stderr, flush=True)
-            traceback.print_exc(file=sys.stderr)
-            sys.stderr.flush()
+        # _refresh is self-guarded (one dev-log line, last good list);
+        # no second guard here, so a fault is logged exactly once.
+        self._refresh()
 
     def _check_auto_height(self):
         # Maintain a clean bottom padding (subtle line break) for breathing room
@@ -602,6 +643,8 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
             len(self._loots) if hasattr(self, "_loots") else 0,
             len(self._foods) if hasattr(self, "_foods") else 0,
             len(self._static_pois), wp_fingerprint, has_undo_u, has_undo_c, rift_vis,
+            len(self._gold_orbs),
+            tuple(str(o.get("id")) for o in self._gold_orbs),
             self._sel,
             self.s.icon_size, self.s.entity_font_size, self.s.entity_width,
             mode,

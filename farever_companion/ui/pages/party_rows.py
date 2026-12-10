@@ -13,15 +13,10 @@ from __future__ import annotations
 
 def _buff_label(b: dict) -> str:
     """What to CALL an active buff: the granting item first when the status id
-    can't identify it (st.skill.Status.originItem — the live row's
-    `source_item`), then the sheet's status name, skill name, item name, and
-    finally the id as words.
-
-    Live 2026-09-15: a character carrying two statuses read one right (the
-    axe's `Axe_Boomerang_Skill_Passive_Status` -> "Bloodrage Aura") and one
-    wrong — an elixir's generic `ItemStatus` (48 items share it) rendered as
-    "Minor Alchemist Cauldron", the first cauldron in the sheet that declares
-    it. The live row knew: it said ElixirOfDexterity_Z2.
+    can't identify it (the live row's `source_item`), then the sheet's status
+    name, skill name, item name, and finally the id as words. Shared ids such
+    as `ItemStatus` need the live item to avoid picking an arbitrary sheet row.
+    See docs/GAME_NOTES.md.
     """
     from ...data import names as gnames
     kind = b.get("kind") or ""
@@ -47,10 +42,9 @@ def _buff_tail(b: dict) -> str:
     stacks = b.get("stacks")
     if stacks and stacks > 1:
         bits.append(f"x{stacks}")
-    # The status's duration field is deliberately NOT shown: live probes
-    # (2026-09-16) show it frozen — 2784.43s stayed 2784.43 for 20s+, 8.43s for
-    # 40s+ — it is the effect's TOTAL duration, never a countdown, and the game
-    # stores no remaining time, so any time figure would be a fabricated one.
+    # The status's duration field is deliberately NOT shown: it is the
+    # effect's TOTAL duration, never a countdown, and the game stores no
+    # remaining time. See docs/GAME_NOTES.md.
     if b.get("source_item") and not gnames.status_is_shared(b.get("kind")):
         # …unless the row is already NAMED after that item (a shared status like
         # 'ItemStatus' is), where "Elixir of Dexterity (from Elixir of
@@ -98,12 +92,10 @@ def _live_pet(model, addr: int, pet_id: str):
     """The scene entity that IS this hero's pet, or None when the creature
     isn't loaded in the world.
 
-    The join is deliberately strict: a player-owned non-hero unit whose unit_id
-    is the loadout's pet AND whose owner is the hero being inspected (live
-    2026-09-15: your pet is an ent.Foe whose owner_addr is your own hero
-    address). `is_player_owned` alone is not enough — another player's pet of
-    the same species is player-owned too — so an owner that doesn't resolve to
-    this hero is not shown as theirs.
+    The join is deliberately strict: a player-owned non-hero unit whose
+    unit_id is the loadout's pet AND whose owner is the hero being inspected.
+    `is_player_owned` alone is not enough — another player's pet of the same
+    species is player-owned too. See docs/GAME_NOTES.md.
     """
     if not pet_id:
         return None

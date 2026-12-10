@@ -18,6 +18,13 @@ pytestmark = pytest.mark.skipif(
     reason="requires bundled data (assets/data/item_drops.json)")
 
 
+_ZONE_MOBS = (
+    "Bagon mobs (L28-32) · Crimson mobs (L8-24) · "
+    "FaerieBee mobs (L10-20) · Kobold mobs (L6-20) · "
+    "Manfish mobs (L4-23) · Swarowl mobs (L26-29)"
+)
+
+
 def test_items_loaded():
     items = idata.items()
     # the scan bundles the full catalog: droppable items + crafted gear,
@@ -345,22 +352,21 @@ def test_dungeon_set_pools_by_faction():
 
 
 def test_zone_gear_drops_real_chances():
-    """The WorldLoot zone gear (the Z1U1/Z1U2/Z2U1/Z2U2 Uncommon sets and
-    the Z1/Z2 Finger/Necklace jewelry) is generated at runtime from the
-    WorldLoot token: the WorldCrate rolls it with `flags: 2` (0.35) and the
-    region's faction mobs roll their own tables (Manfish/Kobold/Crimson at
-    0.01 solo / 0.05 party, item level derived from the mob's level). Each
-    piece is one of N zone pieces in its region's pool (Z1 = 126, Z2 = 166
-    — the WorldLoot-flagged gear + jewelry of that region), so every row
-    carries the source's real chance x the piece's 1/pool share, with the
-    region's spawn zones as the location."""
+    """The WorldLoot zone gear (the Z1/Z2/Z4 U1/U2 Uncommon sets and the
+    Z1/Z2 Finger/Necklace jewelry) is generated at runtime from the
+    WorldLoot token: the WorldCrate rolls it with `flags: 2` (0.35) and
+    every mob table that lists WorldLoot rolls it too (Manfish/Kobold/
+    Crimson, FaerieBee, Swarowl/Bagon at 0.01 solo / 0.05 party, item level
+    derived from the mob's level). Each piece is one of N zone pieces in its
+    region's pool (Z1 = 126, Z2 = 166, Z4 = 160), so every row carries the
+    source's real chance x the piece's 1/pool share."""
     # Z1U1 (Skover Island): the scan emits the clean four-source shape
     # natively — the joined mob groups row, Unique Foes, Zone activities,
     # plus the WorldCrate
     rows = idata.resolve_drops("Chest_Z1U1_Fig")
     by_src = {r["source"]: r for r in rows}
     assert len(rows) == 4
-    mobs = by_src["Crimson mobs · Kobold mobs · Manfish mobs"]
+    mobs = by_src[_ZONE_MOBS]
     assert mobs["kind"] == "unit"
     assert mobs["prob"] == pytest.approx(0.06 / 126)
     assert mobs["quiet"] is True
@@ -374,13 +380,19 @@ def test_zone_gear_drops_real_chances():
     rows = idata.resolve_drops("Chest_Z2U2_Fig")
     by_src = {r["source"]: r for r in rows}
     assert len(rows) == 4
-    assert by_src["Crimson mobs · Kobold mobs · Manfish mobs"]["prob"] \
-        == pytest.approx(0.06 / 166)
+    assert by_src[_ZONE_MOBS]["prob"] == pytest.approx(0.06 / 166)
     assert by_src["World Crates (x123)"]["prob"] == pytest.approx(0.35 / 166)
+    # Z4U2 (Obral Summit): pool 160 — Bagon L28-32 rolls WorldLoot up to
+    # level 34 via the +2 WorldLootLevel offset
+    rows = idata.resolve_drops("Chest_Z4U2_Fig")
+    by_src = {r["source"]: r for r in rows}
+    assert len(rows) == 4
+    assert by_src[_ZONE_MOBS]["prob"] == pytest.approx(0.06 / 160)
+    assert by_src["World Crates (x123)"]["prob"] == pytest.approx(0.35 / 160)
     # the zone jewelry joins its region's pool (both tiers of each region
     # share the same WorldLoot sources — the rolled level picks the piece)
     for iid in ("Finger_Z1_Vit", "Necklace_Z2_Cri", "Chest_Z1U2_Fig",
-                "Chest_Z2U1_Fig"):
+                "Chest_Z2U1_Fig", "Chest_Z4U1_Fig"):
         assert idata.resolve_drops(iid), iid
 
 
@@ -395,11 +407,17 @@ def test_scan_records_zone_rows_on_worldloot_gear():
     srcs = raw["_sources"]
     items = raw["items"]
     for iid in ("Chest_Z1U1_Fig", "Chest_Z1U2_Fig", "Chest_Z2U1_Fig",
-                "Chest_Z2U2_Fig", "Finger_Z1_Vit", "Necklace_Z2_Cri"):
+                "Chest_Z2U2_Fig", "Chest_Z4U1_Fig", "Chest_Z4U2_Fig",
+                "Finger_Z1_Vit", "Necklace_Z2_Cri"):
         drops = items[iid]["drops"]
         assert len(drops) == 4, iid
         sid = {srcs[d["s"]]["id"] for d in drops}
         assert "WorldCrate" in sid, iid
+        names = {srcs[d["s"]]["name"] for d in drops}
+        mob_row = next(n for n in names if n.startswith("Bagon mobs"))
+        for bit in ("Swarowl mobs (L26-29)", "Bagon mobs (L28-32)",
+                    "FaerieBee mobs (L10-20)"):
+            assert bit in mob_row, (iid, mob_row)
         # the three collapsed rows: joined mob groups + Unique Foes + Zone
         # activities, each quiet (no tooltip) and loc-less
         assert {"WorldLootMobs", "WorldLootUniqueFoes", "WorldActivities"} \
@@ -424,6 +442,7 @@ def test_player_scale_chest_acquisition_note():
     assert note and "Chaotic Gear Cache" in note
     assert "player-scale chest" in note
     assert "(1-25)" in note
+    assert "Chaotic Gear Cache II" in note and "level 35" in note
     # the note is the shortened form: it names the player-scale chest and
     # its level range — the redundant "rolls 1 piece at your level" count
     # phrasing is gone (the cache's own flavor text says "a Nightling
@@ -432,6 +451,7 @@ def test_player_scale_chest_acquisition_note():
     assert "2 piece" not in note and "piece(s)" not in note
     assert idata.acquisition_note("GA_Demon") and "Chaotic Weapon Cache" \
         in idata.acquisition_note("GA_Demon")
+    assert "Chaotic Weapon Cache II" in idata.acquisition_note("GA_Demon")
     assert "rolls" not in idata.acquisition_note("GA_Demon")
     # the non-leveled gift cache keeps a plain rolls note (proper plural,
     # no "1 piece(s)"); ordinary items have no note at all
@@ -678,7 +698,7 @@ def test_zone_gear_shown_drops_collapsed():
     rows = idata.shown_drops("Finger_Z2_Cri")      # Ringlet of Precision
     assert [r["source"] for r in rows] == [
         "World Crates (x123)",
-        "Crimson mobs · Kobold mobs · Manfish mobs",
+        _ZONE_MOBS,
         "Unique Foes",
         "Zone activities",
     ]
@@ -688,8 +708,12 @@ def test_zone_gear_shown_drops_collapsed():
     assert all("detail" not in r for r in rows[1:])
     # the zone armor sets collapse the same way
     rows = idata.shown_drops("Chest_Z2U2_Fig")
-    assert rows[1]["source"] == "Crimson mobs · Kobold mobs · Manfish mobs"
+    assert rows[1]["source"] == _ZONE_MOBS
     assert rows[-1]["source"] == "Zone activities"
+    # the Z4 zone sets show the same collapsed rows (Swarowl/Bagon/FaerieBee
+    # are the high-level WorldLoot mobs; Bagon's L32 +2 explains L34)
+    rows = idata.shown_drops("Chest_Z4U2_Fig")
+    assert rows[1]["source"] == _ZONE_MOBS
     # dungeon sets / Demon pieces show their faction's DUNGEON BOSSES ONLY:
     # one stamped row per same-family dungeon (alphabetical after the merge)
     kob = idata.shown_drops("Trinket_Kobold")
@@ -705,6 +729,36 @@ def test_zone_gear_shown_drops_collapsed():
     cloth = idata.shown_drops("Cloth_Z1")
     assert len(cloth) < len(idata.merge_drops("Cloth_Z1"))
     assert any(r["source"] == "Crimson mobs" for r in cloth)
+
+
+def test_shown_boss_sources_come_from_the_items_own_raw_drop_rows():
+    """A wrong join must fail here. For three items read straight from
+    the raw `item_drops.json`, every boss the app shows must be one of
+    the item's own raw drop sources (by unit id, from `_sources`).
+    The family expansion in `_family_boss_rows` once matched a dungeon
+    by ANY unit in it: the Rift arenas carry the world mob
+    Fly_Demon_Z3W, which rolls the Bee table, so every Bee gear piece
+    (e.g. Whirring Gem of Apix) wrongly showed the two Rift bosses,
+    which appear in none of its raw drop rows."""
+    import json
+    raw = json.loads(paths.item_drops_path().read_text(encoding="utf-8"))
+    srcs = raw["_sources"]
+    samples = ("Chest_RBee_Fig", "Trinket_Kobold", "GA_Demon")
+    for iid in samples:
+        entry = raw["items"][iid]
+        raw_unit_ids = {srcs[d["s"]].get("id")
+                        for d in (entry.get("drops") or [])
+                        if isinstance(d.get("s"), int)}
+        shown = idata.shown_drops(iid)
+        for row in shown:
+            if row.get("boss"):
+                assert row.get("source_id") in raw_unit_ids, (iid, row)
+    # the bug itself: the Bee piece shows its three Bee bosses only,
+    # and neither Rift boss — neither is a raw source of the item
+    names = {r["source"] for r in idata.shown_drops("Chest_RBee_Fig")}
+    assert names == {"Gatsbee", "Lady Bee", "Queen Honeyzabeth"}
+    assert not any("Rift" in (r.get("dungeon") or "")
+                   for r in idata.shown_drops("Chest_RBee_Fig"))
 
 
 def test_shown_drops_headlines_the_boss():
@@ -1884,13 +1938,14 @@ def test_item_source_max_level_real_sources():
 
 def test_item_vendor_levels():
     """Guild Merchant gear is sold at the town levels only (Tyrna L20 /
-    Lower Ramburg L25) — the item page restricts the level slider to
-    exactly these. The starter weapons and the town weapons are sold by
-    both towns; gear with no merchant source has no vendor levels."""
-    assert idata.item_vendor_levels("Daggers_Start") == (20, 25)
-    assert idata.item_vendor_levels("Sword_Start") == (20, 25)
-    assert idata.item_vendor_levels("Sword_Craft") == (20, 25)
-    assert idata.item_vendor_levels("GA_Craft") == (20, 25)
+    Lower Ramburg L25 / Saligos L35) — the item page restricts the level
+    slider to exactly these. The starter weapons and the town weapons are
+    sold by all three towns; gear with no merchant source has no vendor
+    levels."""
+    assert idata.item_vendor_levels("Daggers_Start") == (20, 25, 35)
+    assert idata.item_vendor_levels("Sword_Start") == (20, 25, 35)
+    assert idata.item_vendor_levels("Sword_Craft") == (20, 25, 35)
+    assert idata.item_vendor_levels("GA_Craft") == (20, 25, 35)
     # non-vendor gear — no merchant levels at all
     assert idata.item_vendor_levels("GA_Demon") == ()
     assert idata.item_vendor_levels("Chest_RDemon_Ass") == ()
@@ -1900,13 +1955,13 @@ def test_item_vendor_levels():
 
 def test_item_scale_max_level_vendor_gear():
     """The gear-scale slider opens on the vendor's TOP sale for Guild
-    Merchant gear — the Rare stats at L25 are what the vendor actually
-    sells — even when the piece also drops elsewhere (Judgement drops from
-    the L19 boss Munster Chuck, but the Guild Merchant sells it at L25).
-    Non-vendor gear keeps its real-source cap."""
-    assert idata.item_scale_max_level("Daggers_Start") == 25
-    assert idata.item_scale_max_level("Sword_Craft") == 25
-    assert idata.item_scale_max_level("GA_Craft") == 25   # vendor wins over the L19 boss
+    Merchant gear — the Rare stats at L35 are what the Saligos vendor
+    actually sells — even when the piece also drops elsewhere (Judgement
+    drops from the L19 boss Munster Chuck, but the Guild Merchant sells it
+    at L35). Non-vendor gear keeps its real-source cap."""
+    assert idata.item_scale_max_level("Daggers_Start") == 35
+    assert idata.item_scale_max_level("Sword_Craft") == 35
+    assert idata.item_scale_max_level("GA_Craft") == 35   # vendor wins over the L19 boss
     assert idata.item_scale_max_level("Sword_Swarm") == 13  # pure drop: real source
     assert idata.item_scale_max_level("GA_Demon") == 25
     assert idata.item_scale_max_level("Chest_Z1U1_Fig") == 2
@@ -1914,7 +1969,7 @@ def test_item_scale_max_level_vendor_gear():
 
 def test_item_display_rarity_shop_quality():
     """Guild Merchant gear displays the shop quality the vendor sells —
-    Rare (at L20/L25) — not the authored starter rarity. The starter
+    Rare (at L20/L25/L35) — not the authored starter rarity. The starter
     weapons are Uncommon in the item data (the character-creation handout
     quality), but the town vendors sell them as Rare, so the tiles / header
     show Rare. Non-gear merchant stock (materials) and non-vendor gear keep
@@ -1978,30 +2033,30 @@ def test_upgrade_ladder_own_rarity_is_display_rarity():
 
 def test_upgrade_ladder_default_level_vendor_gear():
     """Default-level ladders for Guild Merchant gear open at the vendor's
-    top level (L25) — the shop sale. Judgement also drops from the L19 boss
-    Munster Chuck, but the vendor sells it at L25, so its default ladder
-    (rarities, base values, material costs) is the L25 one — same as the
-    explicit-level ladder. The Void Jerkin (a player-scale chest, not
-    vendor gear) scales to the game's cap (35) by default."""
+    top level (Saligos L35) — the shop sale. Judgement also drops from the
+    L19 boss Munster Chuck, but the vendor sells it at L35, so its default
+    ladder (rarities, base values, material costs) is the L35 one — same
+    as the explicit-level ladder. The Void Jerkin (a player-scale chest,
+    not vendor gear) scales to the game's cap (35) by default."""
     jud = idata.item("GA_Craft")
     lad = idata.upgrade_ladder(jud)
-    at25 = idata.upgrade_ladder(jud, level=25)
-    # Judgement is sold L25 and drops from the L19 boss Munster Chuck, whose
+    at35 = idata.upgrade_ladder(jud, level=35)
+    # Judgement is sold L35 and drops from the L19 boss Munster Chuck, whose
     # level opens the sheet's Epic/Legendary roll bands — so the default
-    # ladder is the whole staircase, with the L25 sale values in column one
+    # ladder is the whole staircase, with the L35 sale values in column one
     assert [r["rarity"] for r in lad] == ["Rare", "Epic", "Legendary"]
-    assert lad[0]["steps"][0]["count"] == at25[0]["steps"][0]["count"]
+    assert lad[0]["steps"][0]["count"] == at35[0]["steps"][0]["count"]
     assert {b["label"]: b["value"] for b in lad[0]["base"]} == \
         {s["label"]: s["value"] for s in
-         idata.gear_stats(jud, level=25, rarity="Rare")["stats"]
+         idata.gear_stats(jud, level=35, rarity="Rare")["stats"]
          if s["value"]}
-    # Glory is vendor gear too — same L25 default
+    # Glory is vendor gear too — same L35 default
     glory = idata.item("Sword_Craft")
     gl = idata.upgrade_ladder(glory)
     assert {b["label"]: b["value"] for b in gl[0]["base"]} == \
         {s["label"]: s["value"] for s in
          idata.stat_rows(idata.gear_stats(
-             glory, level=25, rarity="Rare")["stats"])}
+             glory, level=35, rarity="Rare")["stats"])}
     # the Void Jerkin is player-scale, so its default is the game's cap (35):
     # Armor 376 (incl. the single-class Assassin factor), matching the
     # explicit level-35 ladder. Level 25's 230 is the retired cap.
@@ -2016,8 +2071,8 @@ def test_vendor_rows_split_per_offer():
     """Vendor rows merge per OFFER, not just per name: same-name vendors
     with identical offers (Mira's three hubs — same price, no town level)
     collapse into one row; the Guild Merchants' per-town offers stay split
-    so each town shows its own price and item level (Tyrna L20 / Lower
-    Ramburg L25)."""
+    so each town shows its own price and item level (Saligos L35, Lower
+    Ramburg L25, Tyrna L20 — highest level first)."""
     # the town weapons: both Guild Merchant towns charge the same but sell
     # at different town levels, so they split into per-town rows with levels
     m = idata.merge_drops("Sword_Craft")
@@ -2027,7 +2082,8 @@ def test_vendor_rows_split_per_offer():
     assert set(by_loc) == {"Tyrna", "Lower Ramburg", "Saligos"}
     assert by_loc["Tyrna"]["hub_level"] == 20
     assert by_loc["Lower Ramburg"]["hub_level"] == 25
-    assert by_loc["Saligos"]["hub_level"] is None
+    assert by_loc["Saligos"]["hub_level"] == 35
+    assert [r["hub_level"] for r in gms] == [35, 25, 20]
     assert all(r["cost"][0]["amount"] == 2000 for r in gms)
     # every Guild Merchant offer names its currency now (the drops index
     # carries the cost; the old scanned sheet authored none)
@@ -2044,7 +2100,8 @@ def test_vendor_rows_split_per_offer():
     assert by_loc["Saligos"]["cost"][0]["amount"] == 1000
     assert by_loc["Tyrna"]["hub_level"] == 20
     assert by_loc["Lower Ramburg"]["hub_level"] == 25
-    assert by_loc["Saligos"]["hub_level"] is None
+    assert by_loc["Saligos"]["hub_level"] == 35
+    assert [r["hub_level"] for r in gms] == [35, 25, 20]
     # Mira's Demon chest: the three hub names merge (same price, no town
     # level) — unchanged
     m = idata.merge_drops("Chest_RDemon_Ass")
@@ -2080,14 +2137,14 @@ def test_gear_tables_default_to_fixed_level():
     lad25 = idata.upgrade_ladder(it, level=25)
     assert {b["label"]: b["value"] for b in lad25[0]["base"]}["Armor"] == 344
     # shop-sold gear has no fixed level and no source cap — the town
-    # weapons (sold up to L25 in Lower Ramburg) default to the global max
+    # weapons (sold up to L35 in Saligos) default to the vendor's top sale
     glory = idata.item("Sword_Craft")
     assert idata.item_fixed_level(glory) is None
     assert idata.item_source_max_level("Sword_Craft") is None
     assert {b["label"]: b["value"] for b in
             idata.upgrade_ladder(glory)[0]["base"]} == \
         {b["label"]: b["value"] for b in
-         idata.upgrade_ladder(glory, level=25)[0]["base"]}
+         idata.upgrade_ladder(glory, level=35)[0]["base"]}
     # Mira's Rift chest scales to the PLAYER: its default ladder is the
     # max-level values (Armor 376 at the game's level-35 cap, not the L25 230)
     rift = idata.item("Chest_RDemon_Ass")
@@ -3486,11 +3543,13 @@ def test_chaotic_gear_cache_name_is_shared_by_two_different_boxes():
     assert not (a & b)
     # and each names what is actually known about where it comes from
     assert "Mira" in rift["via"] and "Rift currency" in rift["via"]
-    # The two Hero caches are recorded as SOLD, with no hand-written string:
-    # the shop listing was read live, so the seller is a fact and the prose is
-    # derived from it. The Demon box has no seller at all and therefore no
-    # string — it says UNRELEASED, which the data supports.
-    for cid in ("HM_Gear_Cache_25", "HM_Weapon_Cache_25"):
+    # Every HM_ box is recorded as SOLD, with no hand-written string: the
+    # shop listings were read live (UI scans of 2026-12-17), so the seller is
+    # a fact and the prose is derived from it. Shiro James sells both tiers of
+    # the Hero Gear and Hero Weapon Cache at 100 medals; Mira sells both Epic
+    # Chaotic Gear Caches at 10 Nightblood.
+    for cid in ("HM_Gear_Cache_25", "HM_Gear_Cache_35",
+                "HM_Weapon_Cache_25", "HM_Weapon_Cache_35"):
         spec = sources.heroic_cache_spec()[cid]
         assert "via" not in spec, cid          # derived, not hand-typed
         assert not sources.cache_is_unreleased(cid), cid
@@ -3498,17 +3557,25 @@ def test_chaotic_gear_cache_name_is_shared_by_two_different_boxes():
         assert "Shiro James" in v.get("source", ""), (cid, v)
         assert tuple((c["kind"], c["amount"]) for c in v.get("cost") or ()) \
             == (("BadgeOfGlory", 100),), (cid, v)
-    assert "via" not in hm
-    assert sources.cache_is_unreleased("HM_Demon_Cache_25")
+    for cid in ("HM_Demon_Cache_25", "HM_Demon_Cache_35"):
+        spec = sources.heroic_cache_spec()[cid]
+        assert "via" not in spec, cid          # derived, not hand-typed
+        assert not sources.cache_is_unreleased(cid), cid
+        v = sources.cache_vendor(cid) or {}
+        assert v.get("source") == "Mira, Demon Huntress", (cid, v)
+        assert tuple((c["kind"], c["amount"]) for c in v.get("cost") or ()) \
+            == (("Nightblood", 10),), (cid, v)
+        # her Z4 hub (Saligos) comes from the Riftstalker_Mira scan position
+        assert v.get("locs") == ["Navelin", "Tyrna", "Lower Ramburg",
+                                 "Saligos"], (cid, v)
     # every RELEASED box names a real seller — never a bare "a drop"
     for cid in sources.heroic_cache_spec():
-        if sources.cache_is_unreleased(cid):
-            continue
         via = sources.cache_via(cid)
         assert via and "a drop" not in via, (cid, via)
     # ...and the piece-level note agrees
     trinket = sources.no_source_reason("Trinket_Demon_E")
-    assert "unreleased" in trinket, trinket
+    assert "unreleased" not in trinket, trinket
+    assert "Mira" in trinket, trinket
 
 
 def test_cache_pieces_name_the_vendor_that_actually_sells_their_box():
@@ -3538,30 +3605,28 @@ def test_boxes_nothing_hands_out_are_labelled_unreleased():
     derived from the data, so a future scan that records a source clears the
     label with no code change.
 
-    Live evidence (2026-09-26): a rift scene holds 25 elements, every one a
-    chest / portal / trigger / spawn and zero NPCs, so there is no rift
-    vendor — but Shiro James's hub shop sells two of the `HM_` boxes outright,
-    which is why those two are not in the set.
+    Live evidence (2026-12-17 UI scans): Shiro James's Z4 shop (`Glory_Merchant`)
+    sells Hero Gear Cache II and Hero Weapon Cache II at 100 beside the level-25
+    pair at 100, and Mira's live shops (Z3 and Z4) sell the Epic Chaotic Gear
+    Cache I and II at 10 Nightblood. Every HM_ box therefore has a recorded
+    seller and none is unreleased.
     """
     from farever_companion.data.items import sources
     un = {cid for cid in sources.heroic_cache_contents()
           if sources.cache_is_unreleased(cid)}
-    # FOUR boxes: the level-25 Demon box and the three level-35 `HM_` boxes
-    # the 2026-12 refresh added. The two level-25 Hero caches were briefly
-    # mislabelled here: the sheet has no row for any of them, so the label
-    # read from absence — but they are both sitting in Shiro James's stock at
-    # 100 medals, which a recorded observation settles. A box we have watched
-    # being sold can never be reported as unreachable, so the recorded seller
-    # is checked BEFORE the piece rows. The level-35 Hero Weapon box is not
-    # saved by its template rows: those are craft starters with their own
-    # vendor rows, which describe the BASE weapon, not the box.
-    assert un == {"HM_Demon_Cache_25", "HM_Demon_Cache_35",
-                  "HM_Gear_Cache_35", "HM_Weapon_Cache_35"}
-    for cid in ("Rift_Gear_Cache", "Rift_Weapon_Cache", "Rift_Gift_Cache",
-                "Rift_Gear_Cache_35", "Rift_Weapon_Cache_35",
-                "Rift_Gift_Cache_35",
-                "HM_Gear_Cache_25", "HM_Weapon_Cache_25"):
+    # NONE: the sheet has no row for any `HM_` box, so the label used to read
+    # from absence — the level-25 Hero caches were mislabelled until Shiro
+    # James's open shop was read (2026-09-26), and the two level-35 Hero boxes
+    # plus the Epic Demon pair until the 2026-12-17 UI scans recorded their
+    # sellers. A box we have watched being sold can never be reported as
+    # unreachable, so the recorded seller is checked BEFORE the piece rows.
+    # The level-35 Hero Weapon box is not saved by its template rows: those
+    # are craft starters with their own vendor rows, which describe the BASE
+    # weapon, not the box.
+    assert un == set()
+    for cid in sources.heroic_cache_spec():
         assert not sources.cache_is_unreleased(cid), cid
+        assert sources.cache_vendor(cid), cid
     # the Hero Weapon Cache is the case that proves the ordering: its four
     # rows are the level-4 RARE craft starters, whose Guild Merchant rows
     # describe the BASE weapon, not the box. Nothing in the sheet points at
@@ -3587,7 +3652,7 @@ def test_cache_contents_with_no_other_source_list_the_box_as_a_drop():
     for r in rows:
         assert r["kind"] == "cache"
         assert r["table"] == "HM_DemonGear"
-        assert r["unreleased"] is True
+        assert r["unreleased"] is False
         assert r["locs"] == [] and r["prob"] == 0.0
 
     # a piece that ALREADY has a real source keeps it and does not also get
@@ -3992,9 +4057,10 @@ def test_cache_contents_name_the_box_they_come_from():
     # named by the LISTED name, so the piece points at the box a player can
     # actually find rather than at the name two different boxes share
     assert "Heroic Chaotic Gear Cache" in note and "25 pieces" in note, note
-    # the box's own source is unrecorded, and the note must SAY that rather
-    # than assert a Heroic boss drop the scan never captured
-    assert "unreleased" in note, note
+    # the box is sold by Mira (UI scan 2026-12-17), so the note names her
+    # instead of asserting a Heroic boss drop the scan never captured
+    assert "Mira" in note, note
+    assert "unreleased" not in note, note
     # The II tier shares its I tier's loot table, so a piece is honestly in
     # BOTH boxes. The card names the box the reverse map resolves (the first
     # by spec order), which may be either sibling; what must hold is that the
@@ -4030,11 +4096,156 @@ def test_merchants_view_lists_the_cache_vendors():
     secs = {e["vendor"]: e for e in sources.vendor_sections()}
     shiro = secs["Shiro James, the Medal of Glory vendor"]
     stock = {(r["item"], idata.vendor_charge(r)) for r in shiro["rows"]}
-    assert stock == {("HM_Gear_Cache_25", 100), ("HM_Weapon_Cache_25", 100)}
+    assert stock == {
+        ("HM_Gear_Cache_25", 100), ("HM_Weapon_Cache_25", 100),
+        ("HM_Gear_Cache_35", 100), ("HM_Weapon_Cache_35", 100)}
+    # Hero Gear Cache I's own card shows Shiro James as a real vendor row
+    rows = idata.shown_drops("HM_Gear_Cache_25")
+    assert any(r["kind"] == "npc" and "Shiro James" in r["source"]
+               for r in rows), rows
 
     mira_items = [r["item"] for r in secs["Mira, Demon Huntress"]["rows"]]
-    for cid in ("Rift_Gear_Cache", "Rift_Weapon_Cache", "Rift_Gift_Cache"):
+    for cid in ("Rift_Gear_Cache", "Rift_Weapon_Cache", "Rift_Gift_Cache",
+                "HM_Demon_Cache_25", "HM_Demon_Cache_35"):
         assert mira_items.count(cid) == 1, (cid, mira_items.count(cid))
+
+
+def test_scanned_shop_sales_record_seller_and_price_without_a_currency():
+    """Live scans with a readable price and an unreadable currency keep the
+    seller, place and amount, and never invent a currency.
+
+    2026-12-17 UI scans: Rumi, Demon Huntress (Riftstalker_Intendant, Z4) is a
+    second seller of Chaotic Gear Cache II at 20 and sells four mounts/gliders
+    at 10,000; Nelly Xyr (Pilgrim_Intendant, Z3) sells five items at
+    10,000 / 1,000. The scan shows a bare number, so `cost` stays empty and the
+    amount rides `shop_price`.
+    """
+    from farever_companion.data.items import sources
+
+    sellers = sources.cache_vendors("HM_Demon_Cache_35")
+    assert [v["source"] for v in sellers] == [
+        "Mira, Demon Huntress", "Rumi, Demon Huntress"], sellers
+    rumi = sellers[1]
+    assert not rumi.get("cost"), rumi
+    assert rumi.get("shop_price") == 20, rumi
+    assert rumi.get("locs") == ["Saligos"], rumi
+    assert rumi.get("source_id") == "Riftstalker_Intendant", rumi
+    rows = {r["source"]: r for r in sources.merge_drops("HM_Demon_Cache_35")}
+    assert rows["Rumi, Demon Huntress"]["shop_price"] == 20
+    assert not rows["Rumi, Demon Huntress"]["cost"]
+    assert not sources.cache_vendor("HM_Demon_Cache_35").get("shop_price")
+    # Mira's recorded towns include the Z4 hub from the Riftstalker_Mira scan
+    assert rows["Mira, Demon Huntress"]["locs"] == [
+        "Navelin", "Tyrna", "Lower Ramburg", "Saligos"]
+
+    for iid in ("Mount_Demon_07", "Glider_Demon_Hunters_01",
+                "Mount_Bear_Demon", "Glider_Feather_Demon"):
+        stock = [s for s in sources.vendor_stock_for(iid)
+                 if s["vendor"] == "Rumi, Demon Huntress"]
+        assert len(stock) == 1, (iid, stock)
+        assert stock[0]["price"] == 10000, (iid, stock)
+        assert not stock[0].get("cost"), (iid, stock)
+        assert sources.vendor_charge(stock[0]) == 10000, (iid, stock)
+        assert stock[0]["locs"] == [
+            "Z4_Almaz_HUB (Saligos) | (1448.8,-1442.0)"], (iid, stock)
+
+    # Mira's sigil was unreleased with no seller before the live scans.
+    assert sources.has_drops("DemonSigil_Rogue_Vampiric_Mark")
+    assert not sources.item_unreleased("DemonSigil_Rogue_Vampiric_Mark")
+    sigil = [s for s in sources.vendor_stock_for(
+        "DemonSigil_Rogue_Vampiric_Mark")
+        if s["vendor"] == "Mira, Demon Huntress"]
+    assert len(sigil) == 1, sigil
+    assert sigil[0]["price"] == 5 and not sigil[0].get("cost"), sigil
+    assert len(sigil[0]["locs"]) == 2, sigil
+
+    # Zoey's two scanned pets and the rest of her Z4 counter.
+    for iid, price in (("DemonDog_Blue", 5000), ("Goat_Demon", 5000)):
+        stock = [s for s in sources.vendor_stock_for(iid)
+                 if s["vendor"] == "Zoey, Demon Huntress"]
+        assert len(stock) == 1, (iid, stock)
+        assert stock[0]["price"] == price, (iid, stock)
+        assert stock[0]["unit"] == iid, (iid, stock)
+        assert any("Z4_Almaz_HUB" in loc for loc in stock[0]["locs"]), (iid, stock)
+    zoey = {s["item"]: s for s in sources.vendor_stock()
+            if s["vendor"] == "Zoey, Demon Huntress"}
+    assert {"DemonDog_Blue", "Goat_Demon", "Recipe_VesselPotion",
+            "Recipe_Cook_Demon_1", "TPRiftStone_Perma"} <= set(zoey), zoey.keys()
+
+    prices = {
+        "Mount_Goat_07": 10000,
+        "Glider_Crimson07": 10000,
+        "SparkCube": 1000,
+        "Mount_SnowPanther_04": 10000,
+        "Glider_Feather_Green": 10000,
+    }
+    for iid, price in prices.items():
+        assert sources.has_drops(iid), iid
+        found = [r for r in sources.shown_drops(iid)
+                 if r["source"] == "Nelly Xyr"]
+        assert len(found) == 1, (iid, found)
+        r = found[0]
+        assert r["kind"] == "npc", (iid, r)
+        assert r["source_id"] == "Pilgrim_Intendant", (iid, r)
+        assert not r.get("cost"), (iid, r)
+        assert r["shop_price"] == price, (iid, r)
+        assert r["locs"] == ["Lower Ramburg"], (iid, r)
+        stock = [s for s in sources.vendor_stock_for(iid)
+                 if s["vendor"] == "Nelly Xyr"]
+        assert len(stock) == 1, (iid, stock)
+        assert not stock[0].get("cost"), (iid, stock)
+        assert stock[0]["price"] == price, (iid, stock)
+        assert sources.vendor_charge(stock[0]) == price, (iid, stock)
+
+    # Major Frostbite (MountIdle scan, 2026-12-18): the Z4 event vendor.
+    frostbite_prices = {
+        "Mount_Bear_Beige": 1000,
+        "Mount_SnowPanther_06": 1000,
+        "Glider_Bagon_Grey_01": 500,
+        "Glider_CristalOwl_Brown_02": 500,
+    }
+    for iid, price in frostbite_prices.items():
+        assert sources.has_drops(iid), iid
+        found = [r for r in sources.shown_drops(iid)
+                 if r["source"] == "Major Frostbite"]
+        assert len(found) == 1, (iid, found)
+        r = found[0]
+        assert r["kind"] == "npc", (iid, r)
+        assert r["source_id"] == "MountIdle", (iid, r)
+        assert not r.get("cost"), (iid, r)
+        assert r["shop_price"] == price, (iid, r)
+        assert r["locs"] == ["Navelin", "Tyrna", "Lower Ramburg",
+                             "Saligos"], (iid, r)
+        assert r["n_locs"] == 4, (iid, r)
+
+    # Major Frostbite also sells the pet Cyan Crystaleetle, keyed by its
+    # real codex id so the row opens its Codex card.
+    pet = [r for r in sources.vendor_stock_for("Beetle_Ice_01")
+           if r["vendor"] == "Major Frostbite"]
+    assert len(pet) == 1, pet
+    assert pet[0]["name"] == "Cyan Crystaleetle", pet
+    assert pet[0]["price"] == 2000, pet
+    assert pet[0]["unit"] == "Beetle_Ice_01", pet
+    assert not pet[0].get("cost"), pet
+    assert pet[0]["locs"] == [
+        "Z1_Primevalley_Hub (Navelin) | (-338.8,1437.7)",
+        "Z2_Azuram_Hub (Tyrna) | (1340.5,230.3)",
+        "Z3_CrimsonIsland_South (Lower Ramburg) | (556.8,-92.7)",
+        "Z4_Almaz_HUB (Saligos) | (1343.6,-1479.1)",
+    ], pet
+
+    names = sources.vendor_names()
+    assert "Rumi, Demon Huntress" in names
+    assert "Nelly Xyr" in names
+    assert "Major Frostbite" in names
+    secs = {e["vendor"]: e for e in sources.vendor_sections()}
+    assert len(secs["Nelly Xyr"]["rows"]) == 5
+    rumi_rows = secs["Rumi, Demon Huntress"]["rows"]
+    assert len(rumi_rows) == 6, rumi_rows
+    assert {r["item"] for r in rumi_rows} == {
+        "HM_Demon_Cache_35", "Mount_Demon_07", "Glider_Demon_Hunters_01",
+        "Mount_Bear_Demon", "Glider_Feather_Demon", "TPRiftStone_Perma"}, rumi_rows
+    assert len(secs["Major Frostbite"]["rows"]) == 5
 
 
 def test_template_weapon_cache_releases_from_a_recorded_box_source(monkeypatch):
@@ -4058,6 +4269,8 @@ def test_template_weapon_cache_releases_from_a_recorded_box_source(monkeypatch):
                      "locs": [], "n_locs": 0}]
         return []
 
+    # drop the hand record for the duration so the fallback is what is tested
+    monkeypatch.delitem(sources._HEROIC_CACHE_VENDORS, "HM_Weapon_Cache_35")
     monkeypatch.setattr(sources, "resolve_drops", fake_resolve)
     sources._unreleased_cache_ids.cache_clear()
     sources.cache_vendor.cache_clear()
@@ -4078,22 +4291,28 @@ def test_shared_table_piece_card_names_both_box_tiers():
     Hero Gear Cache. Naming only the first dropped the II-tier box from every
     piece card, which is exactly where a player looks to learn where the
     level-35 set comes from. The note names both boxes and states each one's
-    disposition, so the released I box and unreleased II box are both visible.
+    seller, so both the released I box and II box are visible on the piece.
     """
     from farever_companion.data.items import sources
     note = sources.no_source_reason("Head_EBee_AssWiz")
     assert "Hero Gear Cache I" in note
     assert "Hero Gear Cache II" in note
     assert note.index("Hero Gear Cache II and") < note.index("Hero Gear Cache I ")
-    assert "Hero Gear Cache II is unreleased" in note
-    assert "Hero Gear Cache I from Shiro James" in note
+    assert "Hero Gear Cache II and Hero Gear Cache I from Shiro James" in note
+    assert "unreleased" not in note
 
     # Mira's pair is released by the same seller, so it reads once
     rift = sources.no_source_reason("Back_RDemon_Ass")
     assert "Chaotic Gear Cache II and Chaotic Gear Cache I from Mira" in rift
 
-    # both unreleased boxes are named too
+    # Mira sells both Epic boxes, so the pair reads once with one seller
     demon = sources.no_source_reason("Head_EDemon_FigWiz")
     assert "Heroic Chaotic Gear Cache II and Heroic Chaotic Gear Cache I" \
         in demon
-    assert "are unreleased" in demon
+    assert "from Mira, Demon Huntress" in demon
+    assert "unreleased" not in demon
+    # the piece's acquisition note names both boxes with their own levels
+    note = idata.acquisition_note("Head_EBee_AssWiz") or ""
+    assert "Hero Gear Cache I — level 25 chest" in note, note
+    assert "Hero Gear Cache II — level 35 chest." in note, note
+    assert "(unreleased)" not in note, note

@@ -100,6 +100,7 @@ allowlist of those declarations fails in turn when one goes stale.
 from __future__ import annotations
 
 import ast
+import hashlib
 import io
 import os
 import re
@@ -3198,8 +3199,28 @@ HAND_GAME_FACTS: tuple[dict, ...] = (
         "where": "farever_companion/data/items/sources.py",
         "guard": "tests/test_item_drops.py"
                  "::test_chaotic_gear_cache_name_is_shared_by_two_different_boxes",
-        "detail": "Shiro James sells the two Hero caches for 100 Medal of "
-                  "Glory — the seller, currency and PRICE no sheet row carries",
+        "detail": "Shiro James sells both tiers of the Hero Gear/Weapon "
+                  "Cache at 100 Medal of Glory; Mira sells the Epic Chaotic "
+                  "Gear Cache I and II at 10 Nightblood — the seller, currency "
+                  "and PRICE no sheet row carries",
+    },
+    {
+        "label": "_SCANNED_VENDOR_TOWNS",
+        "where": "farever_companion/data/items/sources.py",
+        "guard": "tests/test_item_drops.py"
+                 "::test_scanned_shop_sales_record_seller_and_price_without_a_currency",
+        "detail": "a seller's Z4 hub town from a live UI scan position "
+                  "(Riftstalker_Mira -> Saligos) when no npc_sources row "
+                  "places her there",
+    },
+    {
+        "label": "_SCANNED_VENDOR_OFFERS",
+        "where": "farever_companion/data/items/sources.py",
+        "guard": "tests/test_item_drops.py"
+                 "::test_scanned_shop_sales_record_seller_and_price_without_a_currency",
+        "detail": "live UI scan sales with a visible price and no readable "
+                  "currency (Rumi's Chaotic Gear Cache II at 20, Nelly Xyr's "
+                  "five items), kept as shop_price with no cost currency",
     },
     {
         "label": "_HEROIC_CACHE_SPECS",
@@ -3264,7 +3285,7 @@ HAND_GAME_FACTS: tuple[dict, ...] = (
         "where": "farever_companion/data/items/sources.py",
         "guard": "tests/test_item_drops.py::test_item_vendor_levels",
         "detail": "the item level each Guild Merchant town sells gear at "
-                  "(Tyrna L20, Lower Ramburg L25)",
+                  "(Tyrna L20, Lower Ramburg L25, Saligos L35)",
     },
     {
         "label": "_DUNGEON_POOL_SIZES",
@@ -4280,6 +4301,155 @@ def test_the_code_doc_ref_detector_actually_detects():
     assert code == ["build_tools/dev/preview.py",
                     "farever_companion/core/scene.py"]
     assert docs == ["AGENTS.md", "docs/index.md"]
+
+
+# --- game notes live in docs/GAME_NOTES.md, not source comments -------------
+# Long provenance, patch history and hand-recorded game details belong in
+# docs/GAME_NOTES.md (AGENTS.md). This narrow guard reads comments and
+# docstrings under data/, geo/ and ui/ for blocks with a date and two
+# provenance words. A new long block or stale date fails. The two baseline
+# entries are old UI layout notes; delete an entry when the block changes.
+GAME_NOTES_PATH = "docs/GAME_NOTES.md"
+_CURRENT_DATA_SNAPSHOT = "2026-12-09"
+_NOTE_DATE_RE = re.compile(r"\b20\d{2}-\d{2}-\d{2}\b")
+_NOTE_PROVENANCE_RE = re.compile(
+    r"\b(data regen|game-data|game data|open-shop|shop\.json|unit\.json|"
+    r"item\.json|sheet|dump|scan|measured|calibrat\w*|verified|live game|"
+    r"in game|hand-recorded|cache|vendor|provenance|patch|reclassified|"
+    r"compiled|database|extract\w*)\b",
+    re.I,
+)
+_NOTE_SCOPE = ("data", "geo", "ui")
+_LONG_NOTE_CHARS = 220
+_LONG_NOTE_LINES = 4
+_DATED_PROVENANCE_BASELINE = {
+    "f01882f17eca": "ui/pages/party_profile.py:127 (UI layout note)",
+    "c3cff2ad9601": "ui/pages/party_profile.py:106 (UI layout note)",
+}
+
+
+def _note_comment_blocks(src: str) -> list[tuple[int, str]]:
+    """`(line, text)` for each comment run and docstring in `src`."""
+    lines = src.splitlines()
+    out: list[tuple[int, str]] = []
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        tree = None
+    if tree is not None:
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef,
+                                     ast.AsyncFunctionDef)):
+                continue
+            body = getattr(node, "body", None)
+            if not body:
+                continue
+            first = body[0]
+            if (isinstance(first, ast.Expr)
+                    and isinstance(first.value, ast.Constant)
+                    and isinstance(first.value.value, str)):
+                start = first.lineno
+                end = getattr(first, "end_lineno", start)
+                out.append((start, "\n".join(lines[start - 1:end])))
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(src).readline))
+    except tokenize.TokenError:
+        tokens = []
+    run: list[tuple[int, str]] = []
+    last = None
+    for tok in tokens:
+        if tok.type != tokenize.COMMENT:
+            continue
+        line = tok.start[0]
+        if last is not None and line > last + 1:
+            start = run[0][0]
+            out.append((start, "\n".join(lines[start - 1:run[-1][0]])))
+            run = []
+        run.append((line, tok.string))
+        last = line
+    if run:
+        start = run[0][0]
+        out.append((start, "\n".join(lines[start - 1:run[-1][0]])))
+    return out
+
+
+def _note_text(block: str) -> str:
+    """Normalise comment markers and spacing so hashes survive line moves."""
+    stripped = "\n".join(
+        line.strip().lstrip("#:").strip() for line in block.splitlines()
+    )
+    return re.sub(r"\s+", " ", stripped).strip()
+
+
+def _dated_provenance_findings(
+        files: dict[str, str],
+        baseline: dict[str, str] = _DATED_PROVENANCE_BASELINE) -> list[str]:
+    """Problems for new long dated provenance blocks and stale dates."""
+    seen: set[str] = set()
+    problems: list[str] = []
+    for rel, src in sorted(files.items()):
+        for line, block in _note_comment_blocks(src):
+            text = _note_text(block)
+            if not _NOTE_DATE_RE.search(text):
+                continue
+            words = {match.group(1).lower()
+                     for match in _NOTE_PROVENANCE_RE.finditer(text)}
+            if len(words) < 2:
+                continue
+            digest = hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
+            if digest in baseline:
+                seen.add(digest)
+                continue
+            dates = sorted(set(_NOTE_DATE_RE.findall(text)))
+            stale = [d for d in dates if d < _CURRENT_DATA_SNAPSHOT]
+            if stale:
+                problems.append(
+                    f"{rel}:{line} has stale provenance date(s) "
+                    f"{', '.join(stale)} (data snapshot "
+                    f"{_CURRENT_DATA_SNAPSHOT}); move the detail to "
+                    f"{GAME_NOTES_PATH} or drop the old date")
+            if (len(text) >= _LONG_NOTE_CHARS
+                    and len(block.splitlines()) >= _LONG_NOTE_LINES):
+                problems.append(
+                    f"{rel}:{line} has a long dated provenance block "
+                    f"({len(text)} chars, {len(block.splitlines())} lines); "
+                    f"move it to {GAME_NOTES_PATH} and leave a short why "
+                    f"comment")
+    for digest in sorted(set(baseline) - seen):
+        problems.append(
+            f"STALE RATCHET: _DATED_PROVENANCE_BASELINE entry {digest} "
+            f"({baseline[digest]}) no longer matches a current block; "
+            f"delete the entry")
+    return problems
+
+
+def test_no_new_long_dated_provenance_comments():
+    """Enforce the GAME_NOTES rule on data, geo and UI comments.
+
+    The two baseline entries are legacy UI layout notes. A new long block, a
+    new stale date, or a baseline entry that no longer matches a block fails.
+    """
+    notes = ROOT / GAME_NOTES_PATH
+    assert notes.is_file(), f"{GAME_NOTES_PATH} is the central notes file"
+    assert not _ignored_refs({GAME_NOTES_PATH}, ROOT), (
+        f"{GAME_NOTES_PATH} must not be git-ignored")
+
+    files: dict[str, str] = {}
+    for sub in _NOTE_SCOPE:
+        for path in sorted((PKG / sub).rglob("*.py")):
+            rel = path.relative_to(ROOT).as_posix()
+            files[rel] = source_guard.read_text(
+                path, encoding="utf-8", errors="replace")
+    assert len(files) >= 100, (
+        f"only {len(files)} files scanned under {_NOTE_SCOPE}; the scope "
+        f"filter changed or the guard is scanning nothing")
+
+    problems = _dated_provenance_findings(files)
+    assert not problems, (
+        f"{len(problems)} dated provenance comment problem(s):\n  "
+        + "\n  ".join(problems)
+        + f"\nPut the detail in {GAME_NOTES_PATH}; keep source comments short "
+          f"and current.")
 
 
 BUILD_SCRIPT = "build-mod.bat"

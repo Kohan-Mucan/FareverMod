@@ -531,7 +531,8 @@ class LiveModel:
         try:
             units = self.units()
             heroes = {u.addr: u for u in units
-                      if getattr(u, "is_hero", False)}
+                      if getattr(u, "is_hero", False)
+                      and not udata.is_codex_unit(getattr(u, "unit_id", None))}
             if not heroes:
                 return None, None
 
@@ -755,8 +756,13 @@ class LiveModel:
     def nearest_group_members(self, xyz: XYZ, n: int, max_dist: float = 0.0,
                               player_zone: str | None = None,
                               use_2d: bool = False):
+        # A known enemy unit is never a player, even when the scene walk
+        # marks it as a hero (live 2026-12-13: Golem_Z4W_Crystal reached the
+        # PLAYERS list as a raw unit id). Real heroes have no codex enemy
+        # id, so the codex check keeps them and drops only known mobs.
         pool = [e for e in self.units()
-                if e.is_hero and e.addr != self.player_addr]
+                if e.is_hero and e.addr != self.player_addr
+                and not udata.is_codex_unit(e.unit_id)]
         # For group members, we ignore player_zone filtering if they are close enough (within max_dist)
         # as zone boundaries shouldn't hide teammates.
         # Group members ignore player_zone filtering when close enough (within
@@ -790,15 +796,20 @@ class LiveModel:
                     if "fightstone" in elem_id.lower():
                         # Live fight-spot chests use the GENERIC id "FightStone"
                         # — the same for every fight chest.  Resolve it to the
-                        # nearest static anchor (…_FightStone_N) so done-marking
-                        # is per-chest and the label is meaningful.  Anchors are
-                        # the fight spots themselves, so a live chest always
-                        # spawns right on one; 60 m is a generous tolerance.
-                        # ⛔ ORB-CHEST ACTIVITY LOGIC — DO NOT EDIT (see
-                        # docs/CHEST_ORB_LOGIC.md).
-                        fs_chests = [c for c in self.chests if "fightstone" in c.chest_id.lower()]
-                        if fs_chests:
-                            closest_static = min(fs_chests, key=lambda c: math.hypot(c.x - e.x, c.y - e.y))
+                        # fight-spot base (…_FightStone_N) so done-marking is
+                        # per-chest and the label is meaningful.  The generic
+                        # chest point is never the target: when the pair sits
+                        # more than 30 m apart the bare point is closer to the
+                        # live chest and would win, marking a point no view
+                        # shows.  The base may sit up to 60 m away (verified:
+                        # the _18/_19 pairs sit 31.5 m / 44.7 m from theirs).
+                        # ⛔ ORB-CHEST ACTIVITY LOGIC — user-approved edit
+                        # 2026-12-11 (see docs/CHEST_ORB_LOGIC.md).
+                        fs_bases = [c for c in self.chests
+                                    if "fightstone" in c.chest_id.lower()
+                                    and c.chest_id != "FightStone"]
+                        if fs_bases:
+                            closest_static = min(fs_bases, key=lambda c: math.hypot(c.x - e.x, c.y - e.y))
                             if math.hypot(closest_static.x - e.x, closest_static.y - e.y) < 60.0:
                                 elem_id = closest_static.chest_id
 
@@ -887,12 +898,19 @@ class LiveModel:
         except ProcError:
             return []
 
-    def live_chest_orbs(self, player_zone: str | None = None, max_dist: float = 0.0, use_2d: bool = False) -> list[Element]:
+    def live_chest_orbs(self, player_zone: str | None = None, max_dist: float = 0.0, use_2d: bool = False) -> list[Element] | None:
         """Chest orbs (ent.Element) and TimerCollectRun orbs in the loaded scene.
 
         ⛔ ORB-CHEST ACTIVITY LOGIC — DO NOT EDIT.  Filtered exclusively by
         chest_resolver.is_event_orb_id(); see docs/CHEST_ORB_LOGIC.md.  Do not
-        change unless explicitly asked because a GAME UPDATE broke it."""
+        change unless explicitly asked because a GAME UPDATE broke it.
+
+        Returns None when the scene read itself fails (ProcError), so a
+        caller can tell a failed read from a scene that truly holds no
+        chest orbs ([]). Only the error answer changed; the filtering
+        above is untouched. Callers that only draw rows treat None as
+        empty; the grouping tick treats None as "no read this tick" and
+        prunes nothing."""
         try:
             from ..geo import zones as geo_zones
             pxyz = self.player_xyz()
@@ -913,7 +931,7 @@ class LiveModel:
                 out.append(e)
             return out
         except ProcError:
-            return []
+            return None        # read failed: NOT a genuinely empty scene
 
     def teleporters(self) -> list[Element]:
         """Dungeon entrances / teleporters in the loaded scene."""
@@ -940,8 +958,12 @@ class LiveModel:
         except ProcError:
             return []
 
-    def world_orb_fx(self) -> list[tuple[str, bool, float, float]]:
-        """(elem_id, glow-fx present, x, y) for loaded world secret orbs. The
+    def world_orb_fx(self) -> list[tuple[str, bool, float, float, str]]:
+        """(elem_id, glow-fx present, x, y, element state) for loaded world
+        secret orbs. The element `state` ('Enabled'/'Disabled') is the game's
+        own live/collected flag and corroborates the fx read: a collected
+        orb loads Disabled with no fx, a live one Enabled with fx (verified
+        live 2026-12-10). The
         fx pointer is the reliable collected signal (collected = no fx); the
         position lets callers resolve the live element to the STATIC placement
         id (instance ids don't correspond to prefab ids) done lists key on.
@@ -952,7 +974,7 @@ class LiveModel:
         every orb ( junk-pointer-in-range) or fx-less after a patch shifted
         layouts - either lie then walks the done list (the 2026-09-18
         hide-collected regression: marked dungeon orbs reappearing red)."""
-        out: list[tuple[str, bool, float, float]] = []
+        out: list[tuple[str, bool, float, float, str]] = []
         try:
             for e in self.scene.elements(self.player_addr):
                 if not (e.elem_id and e.elem_id.startswith("RedOrb_World")):
@@ -960,7 +982,7 @@ class LiveModel:
                 fx = self.orb_fx_present(e)
                 if fx is None:
                     continue
-                out.append((e.elem_id, fx, e.x, e.y))
+                out.append((e.elem_id, fx, e.x, e.y, str(getattr(e, "state", "") or "")))
         except ProcError:
             return []
         return out
@@ -1071,7 +1093,9 @@ class LiveModel:
         """
         try:
             scene = self.units()
-            heroes = {e.addr: e for e in scene if getattr(e, "is_hero", False)}
+            heroes = {e.addr: e for e in scene
+                      if getattr(e, "is_hero", False)
+                      and not udata.is_codex_unit(getattr(e, "unit_id", None))}
             roster = self.cached_group_roster()
             roster_heroes: set[int] = set()
             if roster is not None:
@@ -1159,6 +1183,14 @@ class LiveModel:
         """True inside any dungeon or rift instance (dungeon overlay gate)."""
         return self.is_in_dungeon() or self.is_in_rift()
 
+    def in_event_zone(self) -> bool:
+        """True in an event zone (Z4_Event / Snowflakes Realms). Overlays are
+        disabled there for now; it is not a dungeon/rift instance."""
+        try:
+            return self.scene.event_zone(self.player_addr)
+        except ProcError:
+            return False
+
     def instance_state(self) -> tuple[bool, bool] | None:
         """`(in_dungeon, in_rift)`, or None when the scene can't be read.
 
@@ -1235,7 +1267,8 @@ class LiveModel:
                               player_zone: str | None = None,
                               use_2d: bool = False) -> list[ChestRow]:
         live = self.live_chests(player_zone, max_dist, use_2d=use_2d)
-        live += self.live_chest_orbs(player_zone, max_dist, use_2d=use_2d)
+        live += self.live_chest_orbs(player_zone, max_dist,
+                                     use_2d=use_2d) or []
         return self.chests_resolver.nearest_chests_merged(
             xyz, n, self.dungeon_boss, live,
             max_dist, player_zone, use_2d=use_2d)

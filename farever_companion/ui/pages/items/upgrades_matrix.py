@@ -18,13 +18,12 @@ from ....data import items as idata
 VALUE_COL_FLOOR = 24
 # stat-name column: LOCKED to one fixed width (never grown per item) so the
 # matrix doesn't shift when the selected item's widest stat name changes.
-# Sized to the WRAPPED shape, not the full phrase: two-word names split onto
-# two lines ("Armor / Penetration"), so the widest LINE is "Penetration" at
-# 69px (the app's bundled Inter, 12px DemiBold) — plus its 6px QSS padding
-# and slack. The full one-line phrase needs ~115px; the wrap keeps this
-# column at the second-line width, and 82px keeps the widest ladder inside
-# the detail pane with no horizontal scrollbar.
-NAME_COL_FLOOR = 82
+# Sized for the widest stat name on ONE line ("Armor Penetration" /
+# "Magic Penetration" = 102px in the app's bundled Roboto Condensed at 12px
+# DemiBold, including its QSS padding) plus slack, so no stat name wraps or
+# clips. The widest ladder still fits the detail pane at the minimum window
+# width, and a narrower pane scrolls horizontally.
+NAME_COL_FLOOR = 110
 
 
 # font metrics are cached (the matrix rebuilds on every level change, so
@@ -289,18 +288,11 @@ def build_upgrades_matrix(ladder: list[dict],
 
     for r_idx, label in enumerate(order):
         row = top + 2 + r_idx
-        # long two-word names (Armor Penetration…) break onto two lines
-        # deterministically — a 150px single-line name used to get crushed
-        # into a 30px column (Qt's wordWrap can't break a long word, so a
-        # manual line break is the only reliable wrap)
-        disp = label.replace(" ", "\n") if (" " in label
-                and len(label) > 8) else label
-        rl = QtWidgets.QLabel(disp)
-        # the name column is a LOCKED standard width — the label is pinned to
-        # it so the column can never be pushed wider by a long stat name (and
-        # never shrinks when the item changes), keeping the matrix from
-        # shifting. NAME_COL_FLOOR fits the widest line ("Penetration"), so
-        # no name clips.
+        # one-line stat names in the LOCKED name column: no manual line
+        # break, and the fixed width fits the widest name ("Armor
+        # Penetration") so the label never wraps onto a second line
+        rl = QtWidgets.QLabel(label)
+        rl.setWordWrap(False)
         rl.setFixedWidth(NAME_COL_FLOOR)
         rl.setStyleSheet(
             f"color:{theme.TEXT};font-weight:600;font-size:12px;background:transparent;padding:4px 4px 4px 2px;")
@@ -472,7 +464,7 @@ def build_upgrades_matrix_scroll(ladder: list[dict],
                                  show_steps=show_steps)
     host = QtWidgets.QWidget()
     host.setLayout(grid)
-    grid.activate()   # finalize the minimum sizes (two-line names, etc.)
+    grid.activate()   # finalize the minimum sizes (stat names, etc.)
     # the host shrinks to the pane but never below its content width — a
     # scrollbar appears only when the pane is genuinely narrower than the
     # widest ladder, instead of squeezing the cells (squeezing clips the

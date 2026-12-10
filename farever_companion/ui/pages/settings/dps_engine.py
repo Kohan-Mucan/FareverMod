@@ -170,7 +170,13 @@ Live Diagnostics card."""
         # so the first poll tick repaints from this cache instead of scanning
         # twice in a row.
         self._dps_diag_tab_visible = True   # opened / building: treat as on-screen
-        QtCore.QTimer.singleShot(0, self._refresh_dps_diagnostics)
+        # Bound to `self` as QTimer's context object: if the panel is destroyed
+        # before the event loop turns (Settings page evicted, window closed),
+        # Qt drops the callback instead of calling into a deleted widget.
+        if isinstance(self, QtCore.QObject):
+            QtCore.QTimer.singleShot(0, self, self._refresh_dps_diagnostics)
+        else:
+            QtCore.QTimer.singleShot(0, self._refresh_dps_diagnostics)
 
         # Live poll timer: repaint diagnostics labels every 1s. The tick is
         # gated on the DPS tab being on screen (see _on_dps_live_diag_tick),

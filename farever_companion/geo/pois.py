@@ -28,13 +28,9 @@ class POI:
         return math.hypot(self.x - x, self.y - y)
 
 # Kinds whose POI rows include per-instance scenery, not just the world
-# marker. The 2026-09-11 game-data regen reclassified every interior prop
-# (DungeonExit_*, POI_Dungeon_*_CheckpointZone_*, BeeHive_HoneyStackPlatform*,
-# Rift_Gate_*, Rift_Bonus_Chest_*, Monolith_*, …) as `dungeon`/`rift`, taking
-# those kinds from 14 rows (12 dungeon + 2 rift entrances) to 243. The extras
-# carry instance-local coordinates that overlap the overworld map, so plotting
-# them plastered the minimap with dungeon/rift icons. A real entrance is the
-# row that names the activity it opens (or at least a display name).
+# marker. The extras carry instance-local coordinates that overlap the
+# overworld map, so a real entrance is the row that names the activity it
+# opens (or at least a display name). Detail: docs/GAME_NOTES.md.
 _ENTRANCE_KINDS = ("dungeon", "rift")
 
 

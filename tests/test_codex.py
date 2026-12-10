@@ -239,9 +239,9 @@ class _UntrackPage(SoulstoneMixin, CodexMapUiMixin):
     """Page with the real track handlers: toggles the tracker and plots /
     clears the map pin."""
 
-    def __init__(self, tracker):
+    def __init__(self, tracker, settings=None):
         self.overlay_mgr = _Ov(tracker)
-        self.s = _Settings()
+        self.s = settings if settings is not None else _Settings()
         self.model = None
         self._codex_map_widget = _FakeMapWidget()
         self._map_info_lbl = _Label()
@@ -263,6 +263,36 @@ class _Settings:
     hud_accent = "#38bdf8"
     track_kind = ""
     track_id = ""
+
+    # Dumb storage: membership only, no done logic. Done-wins for
+    # chest/orb rows lives in the code under test (map_ui); the real
+    # store's refusal is covered in test_settings_page.py.
+    def __init__(self):
+        self._done = set()
+        self._tracked_saved = set()
+        self._types = {}
+
+    def is_done(self, pid, profile=None):
+        return pid in self._done
+
+    def get_poi_done(self, profile=None):
+        return sorted(self._done)
+
+    def get_poi_tracked(self, profile=None):
+        return sorted(self._tracked_saved)
+
+    def poi_type_of(self, pid, profile=None):
+        return self._types.get(pid, "unknown")
+
+    def is_tracked(self, pid, profile=None):
+        return pid in self._tracked_saved
+
+    def set_poi_tracked(self, pid, want, profile=None):
+        if want:
+            self._tracked_saved.add(pid)
+        else:
+            self._tracked_saved.discard(pid)
+        return want
 
 
 class _FakePage:
@@ -417,8 +447,8 @@ def test_dungeon_list_hides_rows_that_name_no_dungeon():
     assert dungeons.is_listable({"id": "x", "boss_id": "Nepsilon"})
     assert dungeons.is_listable({"id": "x", "boss_name": "Nepsilon"})
 
-    rows = dungeons.load_dungeons()
-    listed_ok = {d["id"] for d in rows if dungeons.is_listable(d)}
+    rows = dungeons.listable_groups()
+    listed_ok = {d["id"] for d in rows}
     view = DungeonListView(_UntrackPage(_ToggleTracker()))
     listed = {c.dungeon["id"] for c in view._cells}
     assert listed == listed_ok
@@ -429,6 +459,38 @@ def test_dungeon_list_hides_rows_that_name_no_dungeon():
     for c in view._cells:
         assert c.dungeon.get("boss_name") or c.dungeon.get("boss_id") \
             or c.dungeon.get("name"), c.dungeon["id"]
+
+
+def test_two_dungeons_of_one_boss_are_one_trackable_row():
+    """Yet'Ina guards two dungeons (Crystalline Galleries and Yetina's Den).
+    The Dungeon List showed a row for each - the same boss twice - and the
+    Yetina's Den row has no entrance POI, so it could not be tracked. One
+    row per boss carries both doors and tracks the plottable entrance; the
+    boss card in the Dungeon Mobs grid is that plottable row too."""
+    from farever_companion.data import dungeons, codex
+    from farever_companion.ui.pages.codex.dungeon_list import DungeonListView
+
+    page = _UntrackPage(_ToggleTracker())
+    view = DungeonListView(page)
+    yet = [c for c in view._cells if c.dungeon.get("boss_id") == "Yetina"]
+    assert len(yet) == 1
+    cell = yet[0]
+    assert cell.dungeon["id"] == "Z4_POI_Dungeon_RailsCrystal"
+    assert cell.dungeon["boss_name"] == "Yet'Ina Turr'ner"
+    assert sorted(cell.dungeon["doors"]) == ["Crystalline Galleries",
+                                            "Yetina's Den"]
+    assert cell.key is not None
+    assert "Crystalline Galleries" in cell._sub_lbl.text()
+    assert "Yetina's Den" in cell._sub_lbl.text()
+    page._track_dungeon(cell.dungeon)
+    kind, key = cell.key
+    assert page.overlay_mgr.tracker.is_tracked(kind, key)
+
+    card = next(e for e in codex.units_by_region("Bosses", ingame_order=True)
+                if e["id"] == "Yetina")
+    assert card["name"] == "Yet'Ina Turr'ner"
+    assert card["type"] == "Crystalline Galleries"
+    assert card.get("dungeon_loc")
 
 
 def test_dungeons_are_built_from_both_sheets():
@@ -1520,12 +1582,13 @@ def test_the_collection_family_bar_wraps_six_to_a_row():
     width. It is a
     fixed six-wide grid now: the first six keys are the first line, the seventh
     starts the second, and a chip never moves because the window moved. Mounts
-    (13) and Gliders (16) share the same six so all three sub-views break at
-    the same place.
+    (14) and Gliders (17) share the same six so all three sub-views break at
+    the same place (vendor-sold mounts/gliders group under their species
+    family, not Shop).
     """
     page = _FakeGridPage()
     page._build_codex_group_sub_bar()
-    for sub_tag, expected in (("pets", 14), ("gliders", 16), ("mounts", 13)):
+    for sub_tag, expected in (("pets", 14), ("gliders", 17), ("mounts", 14)):
         page._rebuild_codex_group_bar(sub_tag)
         lay = page._group_sub_lay
         assert lay.count() == expected, sub_tag
@@ -2882,7 +2945,10 @@ def test_the_vendor_pin_only_tries_sprite_names_the_atlas_really_has():
                                                 theme.GOLD)
     assert vendor is not None and not vendor.isNull()
     assert bytes(vendor.toImage().constBits()) != bytes(dot.constBits()), \
-        "the vendor pin must be the shop sprite, not the degraded accent dot"
+        "the vendor pin must be a real sprite, not the degraded accent dot"
+    npc = icons.marker("npc", 22, accent=theme.GOLD).toImage()
+    assert bytes(vendor.toImage().constBits()) == bytes(npc.constBits()), \
+        "the vendor pin must use the npc person sprite"
 
 
 def test_the_pin_marker_walk_skips_a_name_the_atlas_does_not_have():
@@ -3093,3 +3159,201 @@ def test_a_zone_tab_reuses_the_grid_it_built(region_cache_page):
     assert styled and set(styled).isdisjoint(back), \
         "a compact toggle must not reuse the old cards"
     assert len(styled) == len(back), "same region, same card count"
+
+
+def test_chest_orb_row_track_button_saves_and_done_wins():
+    """The Chest/Orb row Track button flips the SAVED mark
+    (`set_poi_tracked`) and the row shows it; a done row never shows
+    tracked and the button refuses to mark it."""
+    from farever_companion.ui.pages.codex.chest_orb_list import ChestOrbListCell
+
+    item = {"kind": "orb", "id": "RedOrb_World_37", "label": "Secret Orb 37",
+            "x": 1.0, "y": 2.0, "z": 3.0, "zone": "Z2"}
+    page = _UntrackPage(_ToggleTracker())
+    cell = ChestOrbListCell(page, item)
+    cell.save_track.connect(page._toggle_chest_orb_saved_tracked)
+    cell.save_track.connect(lambda _it: cell.refresh_tracked())
+    assert cell._save_btn.text() == "Track"
+    assert cell._track_lbl.isHidden()
+    assert "RedOrb_World_37" not in page.s.get_poi_tracked(None)
+
+    cell._save_btn.click()
+    assert "RedOrb_World_37" in page.s._tracked_saved
+    assert page._is_chest_orb_tracked(item)
+    assert not cell._track_lbl.isHidden()
+    assert cell._save_btn.text() == "Untrack"
+
+    cell._save_btn.click()
+    assert "RedOrb_World_37" not in page.s._tracked_saved
+    assert cell._track_lbl.isHidden()
+    assert cell._save_btn.text() == "Track"
+
+    # done wins: the saved mark refuses a collected row
+    page.s._done.add("RedOrb_World_37")
+    page.s._tracked_saved.add("RedOrb_World_37")
+    cell.refresh_tracked()
+    assert cell._track_lbl.isHidden()
+    assert cell._save_btn.text() == "Track"
+    assert page._toggle_chest_orb_saved_tracked(item) is False
+    assert page.s.is_done("RedOrb_World_37")
+
+
+def _picked_dungeon(page):
+    """(dungeon dict, track key) for the first listable non-rift
+    dungeon with an entrance - the row the dungeon tracking tests use."""
+    from farever_companion.data import dungeons
+    for d in dungeons.load_dungeons():
+        if not dungeons.is_listable(d) or d.get("entrance_zone") == "Rifts":
+            continue
+        key = page._dungeon_track_key(d)
+        if key:
+            return d, key
+    raise AssertionError("no listable dungeon with an entrance")
+
+
+def test_dungeon_row_left_click_tracks_only_one_at_a_time():
+    """No Track button: left-click a dungeon row tracks it, clicking another
+    row moves tracking to it (the old row's TRACKING label goes away), and
+    clicking the tracked row again untracks it. The entrance POI id is a
+    secret-orb row, and the done list is never read here."""
+    from farever_companion.data import dungeons
+    from farever_companion.ui.pages.codex.dungeon_list import DungeonListCell
+
+    page = _UntrackPage(_ToggleTracker())
+    picked, picked_key = _picked_dungeon(page)
+    pid = picked["id"]
+
+    cell = DungeonListCell(page, picked, picked_key)
+    cell.pick.connect(page._track_dungeon)
+    assert not hasattr(cell, "_save_btn")
+    assert cell._track_lbl.isHidden()
+
+    cell.pick.emit(picked)
+    cell.refresh_tracked()
+    assert pid in page.s._tracked_saved
+    assert not cell._track_lbl.isHidden()
+
+    other, other_key = next(
+        (d, k) for d in dungeons.load_dungeons()
+        if dungeons.is_listable(d) and d.get("id") != pid
+        and d.get("entrance_zone") != "Rifts"
+        for k in [page._dungeon_track_key(d)] if k)
+    other_cell = DungeonListCell(page, other, other_key)
+    other_cell.pick.connect(page._track_dungeon)
+    other_cell.pick.emit(other)
+    assert other["id"] in page.s._tracked_saved
+    assert pid not in page.s._tracked_saved
+    cell.refresh_tracked()
+    assert cell._track_lbl.isHidden()
+
+    # click the tracked row again: untracks and clears the label
+    other_cell.pick.emit(other)
+    assert other["id"] not in page.s._tracked_saved
+    other_cell.refresh_tracked()
+    assert other_cell._track_lbl.isHidden()
+
+    # The done list is never read: even with the dungeon id in
+    # the done set, the row tracks normally.
+    page.s._done.add(pid)
+    cell.pick.emit(picked)
+    cell.refresh_tracked()
+    assert pid in page.s._tracked_saved
+    assert not cell._track_lbl.isHidden()
+
+
+def test_chest_orb_list_tracked_rows_show_type_and_tracked_only_filter():
+    """The Chests list reads the saved tracked marks (`poi_tracked`)
+    and stored row types: a tracked row shows 'TRACKING · <type>'
+    from its stored word, and the Tracked only toggle narrows the
+    list to saved tracked rows."""
+    from farever_companion.ui.pages.codex.chest_orb_list import (
+        ChestOrbListView, remaining_items)
+
+    from farever_companion.geo.poi_types import classify_poi_id
+    page = _UntrackPage(_ToggleTracker())
+    page._codex_chest_orb_kind = lambda: "chests"
+    chests = remaining_items(page, {"chest"})
+    assert chests
+    # remaining_items now takes the type from the live classifier, so
+    # pick a row whose classifier word is worth showing.
+    cid = next(c["id"] for c in chests if classify_poi_id(c["id"]) != "unknown")
+    ptype = classify_poi_id(cid)
+    page.s._tracked_saved.add(cid)
+
+    view = ChestOrbListView(page)
+    cell = next(c for c in view._cells if c.item["id"] == cid)
+    assert cell.item.get("tracked") is True
+    assert cell.item.get("poi_type") == ptype
+    assert not cell._track_lbl.isHidden()
+    assert "TRACKING" in cell._track_lbl.text()
+    assert ptype in cell._track_lbl.text()
+    assert cell._save_btn.text() == "Untrack"
+
+    page._codex_tracked_only = True
+    view2 = ChestOrbListView(page)
+    assert view2.row_count >= 1
+    assert all(c.item.get("tracked") for c in view2._cells)
+    assert any(c.item["id"] == cid for c in view2._cells)
+
+    view2._tracked_only_btn.click()
+    assert not page._codex_tracked_only
+
+
+def test_dungeon_list_tracked_rows_show_type_and_tracked_only_filter():
+    """The Dungeon list reads the saved tracked marks: a tracked row
+    shows 'TRACKING · <type>', the Tracked only toggle narrows the
+    list to saved tracked rows, and the done list is never read - a
+    collected entrance id shows nothing and hides nothing."""
+    from farever_companion.data import dungeons
+    from farever_companion.ui.pages.codex.dungeon_list import DungeonListView
+
+    page = _UntrackPage(_ToggleTracker())
+    picked, picked_key = _picked_dungeon(page)
+    pid = picked["id"]
+    page.s._tracked_saved.add(pid)
+    page.s._types[pid] = "dungeon"
+
+    view = DungeonListView(page)
+    cell = next(c for c in view._cells if c.dungeon.get("id") == picked["id"])
+    assert not cell._track_lbl.isHidden()
+    assert "TRACKING" in cell._track_lbl.text()
+    assert "dungeon" in cell._track_lbl.text()
+
+    page._codex_tracked_only = True
+    view2 = DungeonListView(page)
+    assert view2.row_count == 1
+    assert view2._cells[0].dungeon.get("id") == picked["id"]
+
+    view2._tracked_only_btn.click()
+    assert not page._codex_tracked_only
+
+    # The done list is never read: with the dungeon id collected,
+    # the row still lists, still tracks, and shows no DONE mark.
+    page._codex_tracked_only = False
+    page.s._done.add(pid)
+    page.s._tracked_saved.discard(pid)
+    view3 = DungeonListView(page)
+    cell3 = next(c for c in view3._cells if c.dungeon.get("id") == picked["id"])
+    assert cell3._track_lbl.text() != "DONE"
+    assert cell3._track_lbl.isHidden()
+
+def test_vendor_sold_items_are_obtainable_not_unreleased():
+    """Scanned vendor-sold items are buyable now, so they must not carry a
+    leftover `kind: unreleased` flag that hides or locks them."""
+    ed = codex.enemies_data()
+    for uid in ("Glider_Feather_Demon", "Glider_Feather_Green",
+                "Glider_CristalOwl_Brown_02", "Mount_Goat_07"):
+        e = ed[uid]
+        assert codex.is_vendor_item(e), uid
+        assert not codex.is_shop_item(e), uid
+        assert not codex.is_unreleased(e), uid
+        assert (e.get("kind") or "").lower() not in ("unreleased", "todo"), uid
+        assert not codex.belongs_in_others(e), uid
+    # A synthetic leftover flag is still ignored for vendor and shop items.
+    assert not codex.is_unreleased({"id": uid, "kind": "unreleased",
+                                    "vendor_npc": [{"x": 1, "y": 1}]})
+    assert not codex.is_unreleased({"id": "Mount_Shop_Yack",
+                                    "kind": "unreleased", "shop": True})
+    assert codex.is_unreleased({"id": "Beetle_Cristal_01",
+                                "kind": "unreleased"})
+

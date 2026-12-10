@@ -1464,10 +1464,10 @@ def test_the_three_shop_kinds_draw_three_different_minimap_kiosks():
            for k in shops}
     assert len(set(art.values())) == 3, \
         "the three shop kinds still draw one kiosk"
-    # ... and each is the `shop` sprite ringed in ITS kind's colour, not merely
-    # three pixmaps that happen to differ
+    # ... and each is the `npc` person sprite ringed in ITS kind's colour, not
+    # merely three pixmaps that happen to differ
     for k in shops:
-        want = icons.marker("shop", 18, accent=theme.KIND_COLOR[k])
+        want = icons.marker("npc", 18, accent=theme.KIND_COLOR[k])
         assert art[k] == bytes(want.toImage().constBits()), k
 
     chest = bytes(mr.poi_pixmap(None, "chest", "x", 18).toImage().constBits())

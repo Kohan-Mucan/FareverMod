@@ -9,7 +9,6 @@ reference back to the panel. Read-only: the overlays only consume the model.
 """
 from __future__ import annotations
 
-import re
 import sys
 
 from PySide6 import QtCore, QtWidgets
@@ -17,8 +16,7 @@ from shiboken6 import isValid
 
 from .tracker import TrackController, _VolatileTrackSettings
 from ..geo import orb_sync
-from ..core.chest_resolver import ORB_DONE_STATES, is_event_orb_id
-from ..data import names
+from .orb_groups_tick import OrbGroupTickMixin
 from ..core.game_state import (GameState, TickReads, in_instance,
                                read_instance)
 from ..core.game_state import _instance_gate_line  # noqa: F401  (re-exported: tests import it through here)
@@ -36,57 +34,6 @@ from .game_window import (_click_through_decision, _cursor_lock_state,
 # playing) but keeps its own always-visible rule in the visibility loop below.
 HUD_OVERLAYS = ("entity", "map", "speedrun", "dungeon", "dps", "dummy",
                 "devscanner")
-
-# --- goldorb chains (TimerCollectRun / ChestOrb) ---------------------------
-# A chain's orbs read Enabled only while its run is live, and Disabled once
-# taken or before the run starts (docs/CHEST_ORB_LOGIC.md). Tracking one is a
-# walk along the chain, so a tracked orb that reads Done hands the needle to
-# the lowest-numbered orb still Enabled in the same chain. The done-state list
-# is `chest_resolver.ORB_DONE_STATES`, shared with the minimap's show/hide rule.
-# The name segment that turns a chain's base id into one of its orbs.
-_ORB_PART_RE = re.compile(r"_(?:startorb|orb|start)(?:_\d+)?$", re.IGNORECASE)
-_ORB_NUM_RE = re.compile(r"_(\d+)$")
-
-
-def goldorb_base(orb_id: str | None) -> str:
-    """The chain id an orb belongs to (`..._TimerCollectRun_14`)."""
-    return _ORB_PART_RE.sub("", orb_id or "")
-
-
-def goldorb_number(orb_id: str | None) -> int:
-    """The orb's own number in its chain, 0 when it has none."""
-    m = _ORB_NUM_RE.search(orb_id or "")
-    return int(m.group(1)) if m else 0
-
-
-def _is_start_orb(orb_id: str | None) -> bool:
-    """A chain's entry point (`_StartOrb_1`, `_Start_2`, bare `_Start`)."""
-    return bool(re.search(r"_(?:startorb|start)(?:_\d+)?$", orb_id or "", re.IGNORECASE))
-
-
-def next_goldorb(live, tracked_id: str | None) -> tuple[str, float, float, float] | None:
-    """The next orb of `tracked_id`'s chain to walk to, or None when none is up.
-
-    `live` is the live scene's event orbs. The chain is matched by base id, and
-    only collectible orbs that are not in a done state qualify: the start orb
-    is the entry point, never the next target, and the lowest number wins.
-    """
-    base = goldorb_base(tracked_id)
-    best = None
-    for e in live:
-        eid = getattr(e, "elem_id", None)
-        if not eid or goldorb_base(eid) != base or _is_start_orb(eid):
-            continue
-        if (getattr(e, "state", "") or "").lower() in ORB_DONE_STATES:
-            continue
-        num = goldorb_number(eid)
-        if best is None or num < best[0]:
-            best = (num, eid, e)
-    if best is None:
-        return None
-    _num, eid, e = best
-    return eid, e.x, e.y, e.z
-
 
 # Overlay key -> (module, class). Resolved lazily in _make() so opening the
 # app idle doesn't import overlay modules' worth of code + PySide
@@ -441,6 +388,7 @@ class OverlayRestoreMixin:
 
 
 class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
+                     OrbGroupTickMixin,
                      QtCore.QObject):
     log = QtCore.Signal(str)            # status-log line for the panel
     request_page = QtCore.Signal(str)   # an overlay asked to raise a specific control panel page
@@ -499,6 +447,19 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
         self._combat_timer.timeout.connect(self._combat_tick)
         self._last_prof = None
         self._last_had_addr = False
+        # Chest-orb gold-orb grouping state (see core/chest_orb_groups.py):
+        # last tick's live event orbs, the opened chests still watching
+        # for their burst orbs, and the groups attached this session
+        # (expanded in the Chest / Orb list). All session memory except
+        # the groups themselves, which persist in the profile; a reset
+        # drops the watches and the tick memory, never a saved group.
+        self._orb_group_prev: list = []
+        self._orb_group_prev_chests: list = []
+        self._orb_group_watches: list = []
+        self._orb_group_profile = None
+        self._orb_group_quiet_since = 0.0
+        self._orb_group_summary_at = 0.0
+        self._orb_group_marker_sig = None
         self._last_map_id = None
 
     def update_combat_timer_rate(self) -> None:
@@ -519,7 +480,11 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
         if model:
             prof = model.player_profile()
             if self._last_prof and prof and prof != self._last_prof:
-                self.tracker.clear()
+                self.tracker.clear(reason="character-change")
+                # The watch list belongs to the old character's scene:
+                # clear it now, not only on the next tick's profile
+                # check, so one watch entry per chest always holds.
+                self._reset_orb_groups()
                 entity_ov = getattr(self, "overlays", {}).get("entity")
                 if entity_ov:
                     entity_ov._sel = None
@@ -553,8 +518,8 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
                     ov.model = model
 
         if model is None:
-            self.tracker.clear()
-            self.dungeon_tracker.clear()
+            self.tracker.clear(reason="detach")
+            self.dungeon_tracker.clear(reason="detach")
             map_ov = getattr(self, "overlays", {}).get("map")
             if map_ov and hasattr(map_ov, "canvas"):
                 map_ov.canvas._pan_x = map_ov.canvas._pan_y = 0.0
@@ -565,6 +530,7 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
                 if hasattr(panel, "_last_hidden_comp"): panel._last_hidden_comp = None
             self._orb_timer.stop()
             self._combat_timer.stop()
+            self._reset_orb_groups()
             self._reads.reset()          # a new session must not inherit these
             if self._combat_lock_active:
                 self._restore_click_through()
@@ -572,36 +538,6 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
             self._orb_sync = orb_sync.FxSync()
             self._orb_timer.start(1000)
             self._combat_timer.start(getattr(self.s, "mouse_snap_rate", 500))
-
-    def _goldorb_tick(self) -> None:
-        """Walk a tracked goldorb chain: a taken orb hands off to the next one.
-
-        A goldorb is saved as a position key under kind "chest"
-        (tracker.track). The live scene says the tracked orb is taken only
-        while it is loaded, so nothing happens while it is out of range - the
-        needle keeps pointing at its saved spot until the orb loads again.
-        """
-        tr = getattr(self, "tracker", None)
-        m = self.model
-        if tr is None or m is None:
-            return
-        if self.s.track_kind != "chest" or not self.s.track_id:
-            return
-        parts = str(self.s.track_id).split("|")
-        if len(parts) < 3 or not is_event_orb_id(parts[2]):
-            return
-        live = m.live_chest_orbs()
-        tracked = parts[2]
-        cur = next((e for e in live if e.elem_id == tracked), None)
-        if cur is None or (cur.state or "").lower() not in ORB_DONE_STATES:
-            return
-        nxt = next_goldorb(live, tracked)
-        if nxt is None:
-            tr.clear()
-            return
-        oid, x, y, z = nxt
-        tr.track("chest_orb",
-                 f"{x:.1f},{y:.1f},{z:.1f}|{names.goldorb_label(oid)}|{oid}")
 
     def _orb_tick(self) -> None:
         """Mark loaded world orbs with no glow fx as collected.
@@ -614,16 +550,29 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
         if m is None:
             return
         try:
-            self._goldorb_tick()
+            _group_profile = m.player_profile()
         except Exception:
-            pass
+            _group_profile = None
+        if _group_profile is not None:
+            # (the group tick logs and swallows its own faults: TICK ERROR)
+            self._chest_orb_group_tick(_group_profile)
         try:
+            # Land any batch whose 5-minute window closed since the last
+            # tick (this 1 s timer is the steady drumbeat for flushes),
+            # and flush at once when the character changed.
             profile = m.player_profile()
-            # Base on the DISK file, never on possibly-stale/empty memory: a
-            # second instance (or a fresh Settings) that never loaded the
-            # profile must not sync-wipe a populated file to whatever the
-            # live scan currently sees (the 17:33 partial-memory wipe).
-            done_list = self.s.get_poi_done_authoritative(profile)
+            try:
+                self.s.flush_profile_on_switch(profile)
+            except Exception:
+                pass
+            try:
+                self.s.flush_due_profile_writes()
+            except Exception:
+                pass
+            # Memory copy, loaded from disk once when this profile was
+            # first seen (no per-tick disk read). The guard below still
+            # refuses an empty base over a populated file (the wipe guard).
+            done_list = self.s.get_poi_done_memory(profile)
             if not self.s.sync_done_list_safe(profile, done_list):
                 return   # disk has data but our base is empty - refuse
             # resolve each live element to the nearest STATIC placement —
@@ -631,12 +580,16 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
             # not the live instance ids
             from ..geo import orbs as geo_orbs
             live = []
-            for oid, fx, ox, oy in m.world_orb_fx():
+            _pxyz = m.player_xyz()
+            for oid, fx, ox, oy, ostate in m.world_orb_fx():
                 # id first (see geo_orbs.resolve): position matching credited a
                 # collected orb to a NEARBY new placement, marking it done.
                 o = geo_orbs.resolve(oid, ox, oy)
                 if o is not None:
-                    live.append((o.orb_id, fx))
+                    _d = None
+                    if _pxyz is not None:
+                        _d = ((ox - _pxyz[0]) ** 2 + (oy - _pxyz[1]) ** 2) ** 0.5
+                    live.append((o.orb_id, fx, ostate, _d))
             mark, unmark = self._orb_sync.update(live, set(done_list))
         except Exception:
             return
@@ -652,7 +605,9 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
         done_list.clear()
         done_list.extend(sorted(done))
         if profile:
-            self.s.save_profile_progress(profile, done_list)
+            # Burst write (see queue_profile_progress): a zone-edge burst
+            # of orb marks becomes ONE file write, 2 s after the last one.
+            self.s.queue_profile_progress(profile, done_list)
         else:
             self.s.save()
         for oid in mark:                    # collected the needle's target
@@ -1034,12 +989,19 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
         # training dummy in range. The dummy HUD's row and each window's own
         # empty state share this one answer, which is how they can't disagree.
         at_dummy = _at_training_dummy(m, self.s)
+        # Event zones (e.g. Snowflakes Realms): overlays are disabled for now.
+        try:
+            _ez = getattr(m, "in_event_zone", None)
+            event_zone = bool(_ez()) if callable(_ez) else False
+        except Exception:
+            event_zone = False
         # Build the one window a RULE wants but that does not exist yet (the
         # staggered queue's second producer — see _queue_missing_huds). It reads
         # the same placement answers as the loop below and queues at most one
         # per tick, so zoning into a rift builds its HUDs one tick at a time
         # instead of all of them in the tick the instance read flips.
-        self._queue_missing_huds(st, at_dummy)
+        if not event_zone:
+            self._queue_missing_huds(st, at_dummy)
         items = list(self.overlays.items())
         if self.tracker._needle is not None:
             items.append(("compass", self.tracker._needle))
@@ -1053,6 +1015,12 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
                 if key == "devscanner":
                     if not ov.isVisible():
                         ov.show()
+                    continue
+                # Event zone (Snowflakes Realms): hide every overlay here for
+                # now, regardless of its placement row, menu or app focus.
+                if event_zone:
+                    if ov.isVisible():
+                        ov.hide()
                     continue
                 # Player-locate gate for the PRE-BUILT overlays: windows are
                 # constructed hidden at app start (so they open instantly once

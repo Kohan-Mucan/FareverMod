@@ -404,3 +404,16 @@ def test_focus_loss_still_fails_closed(monkeypatch):
                    app_focused=False)     # neither the game nor the app is up
     mgr._combat_tick()
     assert _hidden(mgr) - {"dungeon"} == {"entity", "map", "speedrun", "dps"}
+
+def test_an_event_zone_hides_every_overlay_for_now(monkeypatch):
+    """Z4_Event (Snowflakes Realms): no overlays show in the zone."""
+    model = _Model()
+    mgr = _manager(monkeypatch, _settings(auto_hide_menus=True), model)
+    mgr._combat_tick()
+    assert _hidden(mgr) <= {"dungeon", "speedrun"}
+    model.in_event_zone = lambda: True
+    mgr._combat_tick()
+    assert _hidden(mgr) == {"entity", "map", "speedrun", "dps", "dungeon"}
+    model.in_event_zone = lambda: False
+    mgr._combat_tick()
+    assert _hidden(mgr) <= {"dungeon", "speedrun"}

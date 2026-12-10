@@ -69,21 +69,25 @@ _STATELESS_GROUPS = ("Tools", "Consumables", "Extras")
 # skipped because it looks uninteresting, so "there is nothing in this
 # category" and "this category is not drawn" can never be confused again.
 #
-# Two deliberate gaps, both because they are not pieces:
+# Three deliberate gaps, each because it is not a worn piece:
 #   * the pet is NOT a slot at all — the id lives on `st.Loadout.pet`, so its
 #     tile is built by the read and led into Extras;
-#   * `Slot_Bag1-6` (22-27) are drawn NOWHERE: they hold containers, so a tile
+#   * `Slot_WeaponTemporary` (2) is drawn NOWHERE: the card draws the three
+#     weapon tiles, Weapon 1, Offhand and Weapon 2. The slot keeps its name, so
+#     a live row that reports it reads "Temp Weapon" and the slots after it are
+#     still named correctly. `is_temp_slot` is the authority for the gap;
+#   * `Slot_Bag1-6` (23-28) are drawn NOWHERE: they hold containers, so a tile
 #     could only name the container (`Bag_Z2`) and never its contents, which are
 #     per-character and readable only for your own character (`is_bag_slot`).
 # `test_every_equip_slot_is_in_one_group` pins that gap explicitly, so adding a
 # container slot to the sheet fails there instead of going unnoticed on the page.
 _SLOT_GROUPS: tuple[tuple[str, tuple[int, ...]], ...] = (
-    ("Weapons", (0, 2, 1)),                        # Weapon 1, Offhand, Weapon 2
-    ("Armor", (3, 13, 5, 6, 7, 8, 9, 10, 11)),     # Head, Trinket, Shoulders .. Feet
-    ("Jewelry", (12, 4, 14)),                      # Ring 1, Neck, Ring 2
-    ("Tools", (15, 16, 17)),                       # Job Tool, Pickaxe, Sickle
-    ("Consumables", (18, 19, 20, 21)),
-    ("Extras", (28, 29)),                      # Glider, Mount (+ the pet)
+    ("Weapons", (0, 3, 1)),                        # Weapon 1, Offhand, Weapon 2
+    ("Armor", (4, 14, 6, 7, 8, 9, 10, 11, 12)),    # Head, Trinket, Shoulders .. Feet
+    ("Jewelry", (13, 5, 15)),                      # Ring 1, Neck, Ring 2
+    ("Tools", (16, 17, 18)),                       # Job Tool, Pickaxe, Sickle
+    ("Consumables", (19, 20, 21, 22)),
+    ("Extras", (29, 30)),                      # Glider, Mount (+ the pet)
 )
 
 # Tiles per row inside one category card. ONE number for every card (2026-09-26):
@@ -139,8 +143,11 @@ _DEFAULT_TILE_COLS = 3
 # so an axe or a staff would be asserting something neither slot knows.
 #
 # The slot numbers are the game's own array indices (`equip_slot_label`): 0 and
-# 1 are Weapon 1 and Weapon 2, and 2 is the OFFHAND. Index -> slot name is
-# `_EQUIP_SLOTS` in data/items/labels, which is the only authority for it.
+# 1 are Weapon 1 and Weapon 2, 2 is the TEMP WEAPON and 3 is the OFFHAND.
+# Index -> slot name is `_EQUIP_SLOTS` in data/items/labels, which is the only
+# authority for it.
+#
+# There is no glyph for slot 2 (`Slot_WeaponTemporary`): that slot has no tile.
 #
 # This table was written once against the mockup and drifted off it: gloves
 # landed on Chest, jeans on Hands and Feet, and all three jewelry slots shared
@@ -157,16 +164,16 @@ _DEFAULT_TILE_COLS = 3
 # A real sprite always wins over the glyph — the sprite is what tells two rings
 # apart. Only when the item has no drawable sprite does the glyph stay.
 _SLOT_EMOJI: dict[int, str] = {
-    0: "\U0001F5E1", 1: "\u2694\ufe0f", 2: "\U0001F6E1",   # w1 / w2 / offhand
-    3: "\U0001F9E2", 5: "\U0001F455", 6: "\U0001F9E5",     # head / shoulders / chest
-    7: "\U0001F9E3", 8: "\U0001F932\U0001F3FC", 9: "\U000027B0",  # back / hands / waist
-    10: "\U0001F456", 11: "\U0001F463",                    # legs / feet
-    4: "\U0001F4FF", 12: "\U0001F48D", 13: "\U0001F48E",   # neck / ring / trinket
-    14: "\U0001F48D",                                      # ring 2
-    15: "\U0001F528", 16: "\U0001F528", 17: "\U0001F528",  # job tool / tools
-    18: "\U0001F9EA", 19: "\U0001F9EA", 20: "\U0001F9EA",  # potions
-    21: "\U0001F356",                                      # food
-    28: "\U0001F43E", 29: "\U0001F43E",                    # glider / mount
+    0: "\U0001F5E1", 1: "\u2694\ufe0f", 3: "\U0001F6E1",   # w1 / w2 / offhand
+    4: "\U0001F9E2", 6: "\U0001F455", 7: "\U0001F9E5",     # head / shoulders / chest
+    8: "\U0001F9E3", 9: "\U0001F932\U0001F3FC", 10: "\U000027B0",  # back / hands / waist
+    11: "\U0001F456", 12: "\U0001F463",                    # legs / feet
+    5: "\U0001F4FF", 13: "\U0001F48D", 14: "\U0001F48E",   # neck / ring / trinket
+    15: "\U0001F48D",                                      # ring 2
+    16: "\U0001F528", 17: "\U0001F528", 18: "\U0001F528",  # job tool / tools
+    19: "\U0001F9EA", 20: "\U0001F9EA", 21: "\U0001F9EA",  # potions
+    22: "\U0001F356",                                      # food
+    29: "\U0001F43E", 30: "\U0001F43E",                    # glider / mount
 }
 _SLOT_EMOJI_DEFAULT = "▪"
 
@@ -240,6 +247,59 @@ class _BadgePlacer(QtCore.QObject):
         self._badge.move(
             max(0, box.right() - self._badge.width() - inset + 1),
             max(0, box.bottom() - self._badge.height() - inset + 1))
+
+
+class _PartySlotCard(QtWidgets.QFrame):
+    """One paper-doll tile; the "no stats" mark and count badge are lazy.
+
+    Every slot tile is built when the page opens, but the mark and the badge
+    start hidden and most tiles never show either, so building them on first
+    use keeps 48 extra labels out of the first open (checked on demand, so
+    callers still read `_party_slot_mark` / `_party_slot_badge` as before).
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._slot_mark: QtWidgets.QLabel | None = None
+        self._slot_badge: QtWidgets.QLabel | None = None
+        self._slot_placer: _BadgePlacer | None = None
+
+    @property
+    def _party_slot_mark(self) -> QtWidgets.QLabel:
+        if self._slot_mark is None:
+            mark = QtWidgets.QLabel("no stats", self)
+            mark.setAlignment(QtCore.Qt.AlignCenter)
+            mark.setStyleSheet(f"color:{theme.DIM};font-size:11px;")
+            mark.hide()
+            lay = self.layout()
+            if lay is not None:
+                lay.addWidget(mark)
+            self._slot_mark = mark
+        return self._slot_mark
+
+    @property
+    def _party_slot_badge(self) -> QtWidgets.QLabel:
+        if self._slot_badge is None:
+            icon = self._party_slot_icon          # type: ignore[attr-defined]
+            badge = QtWidgets.QLabel(icon)
+            badge.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignBottom)
+            badge.setStyleSheet(
+                f"color:{theme.TEXT};background:rgba(0,0,0,170);"
+                f"font-size:12px;font-weight:800;padding:0px 3px;"
+                f"border-radius:3px;")
+            badge.hide()
+            placer = _BadgePlacer(badge)
+            icon.installEventFilter(placer)
+            self._slot_badge = badge
+            self._slot_placer = placer
+        return self._slot_badge
+
+    @property
+    def _party_badge_placer(self) -> _BadgePlacer:
+        if self._slot_placer is None:
+            self._party_slot_badge
+        assert self._slot_placer is not None
+        return self._slot_placer
 
 
 class PartyGridMixin:
@@ -331,7 +391,7 @@ class PartyGridMixin:
         """One empty-by-default box of the paper-doll grid; filled by
         _party_profile_fill from the fresh gear walk."""
         from ...data.items import labels as glabels
-        card = QtWidgets.QFrame()
+        card = _PartySlotCard()
         card.setFixedSize(_TILE_W, _TILE_H)
         card.setObjectName("Card")
         # a normal tile, not the dim one — see the icon above: only a walk that
@@ -373,46 +433,17 @@ class PartyGridMixin:
         name.setStyleSheet(f"color:{theme.DIM};font-size:13px;")
         name.setWordWrap(True)
         lay.addWidget(name)
-        # The "no computed stats" marker (2026-09-26): a filled tile whose
-        # piece resolves no stat rows at all looks identical to a good one on
-        # the doll — same sprite, same rarity border, and the piece panel then
-        # says "No computed stats for this piece". So a statless piece is
-        # dimmed (darker cell, grey border, faded sprite) and marked here.
-        # Hidden, not absent, until a fill proves it applies.
-        mark = QtWidgets.QLabel("no stats")
-        mark.setAlignment(QtCore.Qt.AlignCenter)
-        mark.setStyleSheet(f"color:{theme.DIM};font-size:11px;")
-        mark.hide()
-        lay.addWidget(mark)
-        # The stack count, as a badge on the sprite's corner (2026-09-26): a
-        # consumable slot holds N of the thing, and the tile could not say so —
-        # four identical-looking potion sprites, none of which told you whether
-        # it was the last one. `hero_gear` already returns the amount per row
-        # (core.inspect._record_count, guarded by the item's own stackSize), so
-        # this is a rendering of a live read, not a new one. Hidden until a
-        # count above 1 arrives: a single item needs no badge, and the reader
-        # returns exactly 1 for every non-stackable piece.
-        badge = QtWidgets.QLabel(icon)
-        badge.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignBottom)
-        badge.setStyleSheet(
-            f"color:{theme.TEXT};background:rgba(0,0,0,170);"
-            f"font-size:12px;font-weight:800;padding:0px 3px;"
-            f"border-radius:3px;")
-        badge.hide()
-        placer = _BadgePlacer(badge)
-        icon.installEventFilter(placer)
+        # The "no computed stats" mark and the stack-count badge start hidden
+        # and most tiles never show either: `_PartySlotCard` builds each one
+        # on first use (see `_party_slot_mark` / `_party_slot_badge`), so the
+        # page open does not pay for 48 hidden labels.
         card._party_slot_icon = icon        # type: ignore[attr-defined]
         card._party_slot_kind = ""          # type: ignore[attr-defined]
-        card._party_slot_mark = mark        # type: ignore[attr-defined]
         card._party_slot_name = name        # type: ignore[attr-defined]
-        card._party_slot_badge = badge      # type: ignore[attr-defined]
         # False until a gear walk has answered for this slot. It is what lets
         # the fill tell "never read" from "read, and it is empty" — the first
         # is drawn neutral, the second dim (2026-09-26).
         card._party_slot_read = False       # type: ignore[attr-defined]
-        # the filter has no owner but its badge, and an unparented QObject is
-        # collected before the next paint — so the card holds it too
-        card._party_badge_placer = placer    # type: ignore[attr-defined]
         self._party_grid_cards[slot] = card
         return card
 
@@ -469,9 +500,12 @@ class PartyGridMixin:
         pm = None
         if gicons.item_sprite_resolvable(kind, nm):
             try:
+                # `rungs=()`: a worn piece has ONE rarity, so its frame is
+                # that colour, not a ring through every rung it can drop at
+                # (2026-12-12).
                 pm = gicons.item_tile(kind, nm, _TILE_ICON_PX,
                                       theme.DIM if statless else col,
-                                      strong=True)
+                                      strong=True, rungs=())
             except Exception:
                 pm = None
         drew_emoji = pm is None or pm.isNull()
@@ -486,7 +520,9 @@ class PartyGridMixin:
         # above — before the "same item" early return, so a stack that ticked
         # down still updates — but the placement there had no pixmap to measure
         # and left the badge against the bare label.
-        card._party_badge_placer.place(icon)           # type: ignore[attr-defined]
+        placer = getattr(card, "_slot_placer", None)
+        if placer is not None:
+            placer.place(icon)
         # fade the sprite on a statless piece; setGraphicsEffect(None) clears
         # it again when a stat-bearing piece takes the slot. The effect is
         # PARENTED to the label — an unparented one has no Python owner left
@@ -509,8 +545,10 @@ class PartyGridMixin:
         card._party_slot_name.setStyleSheet(                    # noqa: SLF001
             f"color:{theme.DIM if statless else theme.MUTED};"
             f"font-size:13px;")
-        mark: QtWidgets.QLabel = card._party_slot_mark  # type: ignore[attr-defined]
-        mark.setVisible(bool(statless))
+        if statless:
+            card._party_slot_mark.setVisible(True)     # noqa: SLF001
+        elif getattr(card, "_slot_mark", None) is not None:
+            card._slot_mark.setVisible(False)          # noqa: SLF001
         card._party_slot_kind = kind             # type: ignore[attr-defined]
         # No tooltip anywhere on this page (2026-09-26) — the name, the rarity
         # and the upgrade are all readable elsewhere: the sprite, the piece
@@ -533,14 +571,16 @@ class PartyGridMixin:
         item's own stackSize ceiling (core.inspect._record_count), so a
         nonsense amount never reaches here.
         """
-        badge: QtWidgets.QLabel = card._party_slot_badge  # type: ignore[attr-defined]
+        badge = getattr(card, "_slot_badge", None)
         if isinstance(n, int) and n > 1:
+            if badge is None:
+                badge = card._party_slot_badge
             if badge.text() != str(n):
                 badge.setText(str(n))
                 card._party_badge_placer.place(          # type: ignore[attr-defined]
                     card._party_slot_icon)              # type: ignore[attr-defined]
             badge.setVisible(True)
-        elif not badge.isHidden() or badge.text():
+        elif badge is not None and (not badge.isHidden() or badge.text()):
             badge.setText("")
             badge.hide()
 
@@ -563,9 +603,12 @@ class PartyGridMixin:
         # a slot emptied in game is not a statless piece: clear the fade and
         # the marker with it
         icon.setGraphicsEffect(None)
-        card._party_slot_mark.setVisible(False)  # type: ignore[attr-defined]
-        card._party_slot_badge.setText("")        # type: ignore[attr-defined]
-        card._party_slot_badge.hide()             # type: ignore[attr-defined]
+        if getattr(card, "_slot_mark", None) is not None:
+            card._slot_mark.setVisible(False)     # noqa: SLF001
+        badge = getattr(card, "_slot_badge", None)
+        if badge is not None:
+            badge.setText("")
+            badge.hide()
         if not name.text():
             from ...data.items.labels import equip_slot_label
             name.setText(equip_slot_label(slot) or f"S{slot}")

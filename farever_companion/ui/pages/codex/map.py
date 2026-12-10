@@ -3,24 +3,14 @@ from __future__ import annotations
 
 from PySide6 import QtCore, QtGui, QtWidgets
 from ... import theme
-from ....data import icons
+from ....data import codex, icons
 from .... import constants as APP_C
 from .... import paths
 
 
-# The vendor pin's sprite, in the order to try. `shop` is the one shop sprite
-# the atlas ships; `npc` - the plain person - is the honest substitute if that
-# ever stops resolving, because a vendor IS an NPC and the pin still has to say
-# "someone stands here" rather than nothing.
-#
-# The chain this replaced was `shop` -> `currency` -> `vendor`, and it could
-# never have fired: the atlas has never had `currency` or `vendor`
-# (`atlas.find_entry("minimap", name)` is None for both), and the
-# `isNull()` test guarding each attempt could not fire either - `icons.marker`
-# never returns None or a null pixmap, it degrades a missing asset to a bare
-# accent dot by design. Two phantom fallbacks plus an unreachable guard meant a
-# renamed atlas sheet would silently turn every vendor pin into a gold dot.
-_VENDOR_SPRITES = ("shop", "npc")
+# The vendor pin's sprite. A vendor is an NPC, so the pin uses the `npc`
+# person marker; the `shop` ($) sprite is kept for cash-shop badges and filters.
+_VENDOR_SPRITES = ("npc",)
 
 
 def _first_resolvable_marker(names: tuple[str, ...], size: int,
@@ -58,8 +48,16 @@ class CodexZoneMapCanvas(QtWidgets.QWidget):
         # (track it), and on a right click that hits it (stop tracking it).
         self.on_pin_clicked = None
         self.on_pin_right_clicked = None
-        self._load_map_texture()
+        # the texture is loaded on the first paint (see _ensure_map_texture),
+        # not when the page is built: a hidden map never pays for it
+        self._map_texture_loaded = False
         self.setMouseTracking(True)
+
+    def _ensure_map_texture(self):
+        """Load the map texture once, when the map is first drawn."""
+        if not self._map_texture_loaded:
+            self._map_texture_loaded = True
+            self._load_map_texture()
 
     def _load_map_texture(self):
         try:
@@ -85,7 +83,7 @@ class CodexZoneMapCanvas(QtWidgets.QWidget):
         item = item or {}
 
         is_chest = bool(item.get("chest_loc") or item.get("chest_locs"))
-        is_vendor = bool(item.get("vendor_npc") or item.get("vendor_npcs"))
+        is_vendor = codex.is_vendor_item(item)
         is_rift = bool(item.get("is_rift"))
         is_dung = bool(item.get("is_dungeon") and not is_rift and not is_vendor and not is_chest)
 
@@ -145,6 +143,7 @@ class CodexZoneMapCanvas(QtWidgets.QWidget):
         self.update()
 
     def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        self._ensure_map_texture()
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing)
         w, h = self.width(), self.height()

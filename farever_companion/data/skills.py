@@ -291,8 +291,7 @@ _CLASS_TOKENS = ("warrior", "rogue", "mage", "priest")
 # Two summon families whose WEAPON is not in the shipped item catalog, so the
 # family token above cannot recognise them. Named here rather than guessed:
 # `SummonBee_*` is the bee harvester's bolt and `Summon_Imp_Auto` the imp's,
-# both weapon-summon rotations (live report 2026-10-03: "i only want weapon
-# summons").
+# both weapon-summon rotations.
 _CATALOG_BLIND_WEAPON_SUMMONS = ("summonbee", "summon")
 
 
@@ -309,19 +308,12 @@ def _family_token(skill_id: str) -> str:
 def is_summon(skill_id: str) -> bool:
     """True when `skill_id` belongs to a WEAPON's summon family.
 
-    Scoped to weapon summons deliberately (reported live 2026-10-03: "why is it
-    talking about pet, i only want weapon summons"). A bare "summon" substring
-    also matches the BOSS encounters' own scripts — `Ulserous_Summon`,
-    `Phrixes_Demon_Summon`, `Faerie_Demon_Summon`, `Cleodora_ChampionSummon` —
-    and tagging those "summon" told the player their own summon did damage the
-    boss, which is false: they are the fight's spawn.
-
-    So the family must ALSO be a weapon: the id's leading token is a weapon
-    family (`Staff_SummonDemon_*` is the Silhouette of Almaz staff), or it is
-    one of the two catalog-blind weapon summons above. Matched on the id and
-    the sheet's name, because the families spell it differently, and derived
-    rows are covered by walking to `parent_skill_id` — the same ancestor walk
-    `item_proc_source` uses, because a summon attack often arrives on a child.
+    Scoped to weapon summons deliberately: a bare "summon" substring also
+    matches boss encounter scripts (`Ulserous_Summon`, `Phrixes_Demon_Summon`,
+    `Faerie_Demon_Summon`, `Cleodora_ChampionSummon`), which are the fight's
+    spawn, not the player's summon. The family must also be a weapon: a
+    weapon leading token or one of the two catalog-blind weapon summons above,
+    checked on the id, the sheet name, and `parent_skill_id`.
     """
     sid = skill_id or ""
     for cand in (sid, names.parent_skill_id(sid) or ""):

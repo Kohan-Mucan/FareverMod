@@ -15,8 +15,9 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from ... import theme
 from ....data import icons
 from ....data import items as idata
+from ...layout import FlowLayout
 from .support import FACTION_EMOJI as _FACTION_EMOJI, faction_label  # noqa: F401
-from .support import rarity_passes, slot_label
+from .support import built_view, rarity_passes, slot_label
 from .cache_box import vendor_line
 
 __all__ = [
@@ -112,7 +113,7 @@ def show_faction(page, g: dict, boss_id: str = "") -> None:
             f"{_FACTION_EMOJI.get(fac, '🏰')} DUNGEONS · {n_bosses}",
             clickable=False)
         lv.addWidget(_dungeon_grid(
-            page, g, fac, getattr(page, "_items_dungeon_view", None)))
+            page, g, fac, built_view(page, "_items_dungeon_view")))
         lay.addWidget(lw)
         tw, _tv = _pool_block(
             page, fac,
@@ -125,7 +126,7 @@ def show_faction(page, g: dict, boss_id: str = "") -> None:
 
     shared = [iid for iid in g["shared"]
               if _usable(page, iid, ignore_rarity=True)]
-    dv = getattr(page, "_items_dungeon_view", None)
+    dv = built_view(page, "_items_dungeon_view")
     # Where the pool really comes from — read from its own drop rows, never
     # assumed. Four of the five families' Rares roll their bosses'/chests',
     # so they ARE a shared set and the dungeon list is where they come from:
@@ -142,12 +143,8 @@ def show_faction(page, g: dict, boss_id: str = "") -> None:
         price = " · ".join(
             f"{amount:,} {idata.currency_label(kind)}"
             for kind, amount in ss.get("cost") or ())
-        # NAME THE BOXES. The header used to say "VENDOR GEAR · 25 pieces ·
-        # sold by Mira" and stop there, so the pane claimed 25 pieces from
-        # somewhere that never said which boxes they come out of — and the
-        # boxes are the whole point of buying them, since each rolls its own
-        # table at your level. The title keeps who and how much; the note
-        # under it says which boxes, which is the part that was missing.
+        # Name the boxes under the title so the buyer sees which boxes the
+        # shared pieces come from.
         boxes = idata.faction_caches(fac)
         names = [b.get("name") or b.get("cache") or "" for b in boxes]
         names = [n for n in names if n]
@@ -278,7 +275,7 @@ def _pool_block(page, fac: str, title: str, clickable: bool = True,
             "letter-spacing:1.5px;background:transparent;}"
             f"QLabel:hover{{color:{theme.TEXT};}}")
         lbl.mouseReleaseEvent = lambda ev, _p=page, f=fac: (
-            _p._items_dungeon_view.select(f, ""), ev.accept())
+            built_view(_p, "_items_dungeon_view").select(f, ""), ev.accept())
     v.addWidget(lbl)
     if note:
         nl = QtWidgets.QLabel(note)
@@ -348,7 +345,6 @@ def _locked_grid(page, ids) -> QtWidgets.QWidget:
     for i, iid in enumerate(ids):
         tile = _item_tile(page, iid, wt=slot_label(
             (idata.item(iid) or {}).get("type") or ""))
-        tile.setMinimumHeight(64)
         gl.addWidget(tile, i // cols, i % cols)
     for c in range(cols):
         gl.setColumnStretch(c, 1)
@@ -436,12 +432,48 @@ def _section_label(text: str) -> QtWidgets.QLabel:
     return lbl
 
 
+class _ChipFlow(QtWidgets.QWidget):
+    """The tile's bottom chip row: slot label + class tags side by side,
+    wrapping onto another line only when the tile is too narrow to hold them.
+    Its minimum height follows the width the layout gives it, so a wrapped
+    line is never clipped."""
+
+    #: One chip row's height: a class tag (8.5px text + padding + border)
+    #: sets the floor, so a slot-only row or a pattern's label does not make
+    #: its card shorter than the others.
+    ROW_PX = 15
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._flow = FlowLayout(self, margin=0, spacing=3)
+        self.setMinimumHeight(self.ROW_PX)
+
+    def add(self, w: QtWidgets.QWidget) -> None:
+        self._flow.addWidget(w)
+
+    def _need(self, width: int) -> int:
+        return self._flow.heightForWidth(max(1, width))
+
+    def sizeHint(self):
+        w = self.width() if self.width() > 1 else 140
+        return QtCore.QSize(w, self._need(w))
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        need = self._need(self.width())
+        if need > 0 and self.minimumHeight() != need:
+            self.setMinimumHeight(need)
+            self.updateGeometry()
+
+
 def _item_tile(page, iid: str, wt: str) -> QtWidgets.QFrame:
     """Compact clickable tile: icon + name both in the item's TIER colour
     (the class colour is not the piece's own — a faction name has no class,
-    so it painted every tile MUTED grey); right side has the slot type over
-    the usable-class tags (class colors like the Farm rows). The class
-    filter hides pieces upstream (`_usable`)."""
+    so it painted every tile MUTED grey); the slot and usable-class chips sit
+    on a full-width bottom row under the icon and name, in their own colours
+    (class colors like the Farm rows). The full-width row keeps every chip
+    set on one line, so every card is the same height. The class filter hides
+    pieces upstream (`_usable`)."""
     it = idata.item(iid) or {}
     name = it.get("name") or iid
     is_pattern = (it.get("type") or "") == "InfusionPattern"
@@ -456,65 +488,72 @@ def _item_tile(page, iid: str, wt: str) -> QtWidgets.QFrame:
     ncol = theme.rarity_color(idata.item_display_rarity(iid))
     classes = it.get("classes") or []
     frame = QtWidgets.QFrame()
-    h = QtWidgets.QHBoxLayout(frame)
     frame.setObjectName("Card")
-    h.setContentsMargins(8, 6, 8, 6)
-    h.setSpacing(8)
+    outer = QtWidgets.QVBoxLayout(frame)
+    outer.setContentsMargins(8, 6, 8, 6)
+    outer.setSpacing(2)
+    top = QtWidgets.QHBoxLayout()
+    top.setSpacing(8)
     icon = QtWidgets.QLabel()
     icon.setPixmap(icons.item_tile(iid, name, 38, ncol))
-    h.addWidget(icon, 0, QtCore.Qt.AlignTop)
+    top.addWidget(icon, 0, QtCore.Qt.AlignTop)
     col = QtWidgets.QVBoxLayout()
     col.setSpacing(2)
-    col.setAlignment(QtCore.Qt.AlignTop)
     nm = QtWidgets.QLabel(name)
     nm.setStyleSheet(
         f"color:{ncol};font-weight:700;font-size:12.5px;background:transparent;")
     nm.setWordWrap(True)
+    if not is_pattern:
+        # reserve two name lines on every gear card, so the chip row always
+        # sits on the same bottom row and every card has one height
+        nm.ensurePolished()
+        nm.setMinimumHeight(nm.fontMetrics().lineSpacing() * 2)
     col.addWidget(nm, 0, QtCore.Qt.AlignTop)
+    if is_pattern and skill:
+        sk = QtWidgets.QLabel(skill)
+        sk.setStyleSheet(
+            f"color:{theme.GOLD};font-size:11px;background:transparent;")
+        sk.setWordWrap(True)
+        col.addWidget(sk, 0, QtCore.Qt.AlignTop)
+    top.addLayout(col, 1)
+    outer.addLayout(top)
+    # bottom row: the slot type and the usable classes side by side, each
+    # class tag in its class color, same treatment as the Farm rows. A
+    # pattern has no slot/classes and states its type in this row instead.
     if is_pattern:
-        if skill:
-            sk = QtWidgets.QLabel(skill)
-            sk.setStyleSheet(
-                f"color:{theme.GOLD};font-size:11px;background:transparent;")
-            sk.setWordWrap(True)
-            col.addWidget(sk, 0, QtCore.Qt.AlignTop)
+        chips = _ChipFlow()
         tp = QtWidgets.QLabel("Infusion Pattern")
         tp.setStyleSheet(
             f"color:{theme.ACCENT};font-size:11px;background:transparent;")
-        tp.setWordWrap(True)
-        col.addWidget(tp, 0, QtCore.Qt.AlignTop)
-    h.addLayout(col, 1)
-    # right side: the slot type on top, the usable classes stacked under it —
-    # each tag in its class color, same treatment as the Farm rows. Patterns
-    # spell type + skill under their name instead, so no side tag here.
-    if wt or classes:
-        side = QtWidgets.QVBoxLayout()
-        side.setSpacing(3)
+        tp.setMinimumHeight(_ChipFlow.ROW_PX)
+        tp.setAlignment(QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft)
+        chips.add(tp)
+        outer.addWidget(chips, 0, QtCore.Qt.AlignTop)
+    elif wt or classes:
+        chips = _ChipFlow()
         if wt:
             tp = QtWidgets.QLabel(wt.upper())
             tp.setStyleSheet(
                 f'color:{theme.ACCENT};font-family:"{theme.MONO_FONT}", '
-                "monospace;font-size:9.5px;letter-spacing:1px;"
+                "monospace;font-size:9px;letter-spacing:0.5px;"
                 "background:transparent;")
-            tp.setAlignment(QtCore.Qt.AlignHCenter)
-            side.addWidget(tp)
+            tp.setMinimumHeight(_ChipFlow.ROW_PX)
+            tp.setAlignment(QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft)
+            chips.add(tp)
         for c in classes:
             c_col = theme.class_color(c)
             tag = QtWidgets.QLabel(idata.class_label(c))
             tag.setStyleSheet(
                 f"color:{c_col};background:{theme.with_alpha(c_col, 22)};"
                 f"border:1px solid {theme.with_alpha(c_col, 80)};"
-                "border-radius:3px;padding:1px 6px;font-size:9px;"
+                "border-radius:3px;padding:1px 4px;font-size:8.5px;"
                 "font-weight:700;background-clip:padding;")
-            tag.setAlignment(QtCore.Qt.AlignHCenter)
-            side.addWidget(tag)
-        side.addStretch(1)
-        h.addLayout(side, 0)
+            chips.add(tag)
+        outer.addWidget(chips, 0, QtCore.Qt.AlignTop)
     frame.setCursor(QtCore.Qt.PointingHandCursor)
 
     def _open(ev, _p=page, _i=iid):
         _p._items_show_id(_i)
         ev.accept()
     frame.mouseReleaseEvent = _open
-    frame.setMaximumHeight(74)
     return frame

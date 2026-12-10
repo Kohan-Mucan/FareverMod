@@ -5,7 +5,7 @@ replicated st.Group roster). Middle: the paper doll (worn | carried) with the
 selected piece, live buffs and gear notes stacking under the carried column,
 read by core/inspect.py out of the hero's st.Loadout (see hero_gear there for why
 a slot's item sits behind a per-slot record, and hero_pet for why the pet is a
-String on the loadout rather than one of the game's 30 slots). Read-only; an empty section means
+String on the loadout rather than one of the game's 31 slots). Read-only; an empty section means
 the read didn't verify, never fabricated rows. Auto-refreshes ~every 2 s
 while visible.
 """
@@ -18,6 +18,7 @@ import time
 from PySide6 import QtCore, QtWidgets
 
 from .. import theme
+from ...data.units import is_codex_unit
 
 from .party_profile import PartyProfileMixin
 from .party_rows import (_buff_label, _buff_tail, _gear_slot_labels,  # noqa: F401  (re-exported: tests import it through here)
@@ -49,29 +50,15 @@ _GEAR_ICON_PX = 24
 
 def _party_sprite_tile(sheet: str, sid: str, size: int):
     """A sheet sprite on the app's STANDARD accent tile — the same
-    `icons.tile` square the loot table and both HUDs use for every row's
-    leading icon, rather than the bare pixmap.
-
-    Why the bare pixmap read as "washed out" (2026-09-26, the Water Infusion
-    buff row). An atlas cell is fully OPAQUE: the game's sprites carry their
-    own painted background, and a third of the skills sheet is dark. Measured
-    on `Shield_OrbitWater_P_StatusBlockBuffed` at the row's 22px, the cell's
-    corner is RGB(10,25,59) — luma 23 against this card's PANEL #1b2024 at
-    luma 32. So the sprite had no edge to read against: a near-invisible dark
-    square holding a few dim strokes, which is what "washed" is. Only 5% of
-    that cell is bright at all, and it is not an isolated case — 217 of the
-    652 skill cells average under luma 90.
-
-    The tile is the remedy this codebase already reached for on the paper
-    doll, where the note reads "the dark consumable artwork had nothing to
-    read against": an accent fill plus a 1px accent border at 55% gives the
-    sprite a defined frame whatever its own background is, and `trim=True`
-    scales sprites that float small in their cell up to fill it. The accent
-    is the same ACCENT the no-sprite fallback glyph beside it is drawn in, so
-    an icon looks the same either way.
+    `icons.tile` square the loot table and both HUDs use, rather than the bare
+    pixmap. Atlas cells are opaque and often dark, so the accent tile gives
+    them a frame; `trim=True` fills small sprites. Detail:
+    docs/GAME_NOTES.md.
     """
     from ...data import icons as gicons
-    return gicons.tile(sheet, sid, size, theme.ACCENT, trim=True)
+    # `rungs=()`: a row shows a thing already in hand, so its frame is ACCENT,
+    # not a ring through every rung the id can drop at (2026-12-12).
+    return gicons.tile(sheet, sid, size, theme.ACCENT, trim=True, rungs=())
 
 
 class PartyPageMixin(PartyProfileMixin):
@@ -265,6 +252,8 @@ class PartyPageMixin(PartyProfileMixin):
         me = getattr(model, "player_addr", None)
         for u in units:
             if not getattr(u, "is_hero", False):
+                continue
+            if is_codex_unit(getattr(u, "unit_id", None)):
                 continue
             addr = getattr(u, "addr", 0)
             if not addr or addr in seen:
@@ -492,12 +481,8 @@ class PartyPageMixin(PartyProfileMixin):
             else:
                 self._party_row_set_name(row, nm)
                 self._party_row_set_tail(row, tail)
-            # The raw status id used to be printed UNDER every buff as a dim
-            # mono second line ('ItemStatus', 'Axe_Boomerang_Skill_Passive_
-            # Status', 'SomeExtremelyLongBuffStatusNameThatKeepsGoing'). It is
-            # the sheet's key, not information about the hero: the row above
-            # already names the status through the sheet, and the id is the
-            # row's tooltip. Removed, not hidden (2026-09-26).
+            # The raw status id is the sheet's key, not helpful text: the row
+            # already names the status, so the id is not printed here.
         self._party_buffs_drop_left()
         # the gear rows are few and their text is a per-hero constant, so they
         # still rebuild wholesale on a change (the spec above is what makes
@@ -637,26 +622,11 @@ class PartyPageMixin(PartyProfileMixin):
     @staticmethod
     def _party_buff_row(kind: str, name: str, tail: str,
                         source_item: str | None = None) -> QtWidgets.QWidget:
-        """One buff row: the real atlas icon (the buff's source item, e.g.
-        Whetstone_Status -> the Whetstone item sprite; for a SHARED status, the
-        live item that granted it — the sheet's own answer for 'ItemStatus'
-        would be one arbitrary item's sprite, the same mistake the name made;
-        then the buff id on the skills sheet) + the readable name, with the
-        parenthetical (stacks, granting item) on its OWN line under the name
-        (2026-09-26) — run together they read as one long sentence ("Bloodrage
-        Aura  (from Cheese Moon)") and wrapped at the card's edge, which is
-        what put the source on a half line of its own.        The name is one line
-        too (elided): "Some Extremely Long Buff Status Name That Keeps Going"
-        used to wrap over three and ate three rows of the pinned Buffs block.
-        Falls back to a glyph when the id has no sprite.
-
-        The row is a small Card of its own (2026-09-26), the same treatment the
-        equipment tiles and the stat blocks already get: bare icon-plus-text
-        lines inside the Buffs card read as a paragraph while everything
-        beside them was a bordered block, so the one list the eye scanned was
-        the one with no structure. The frame is the SAME 8/6 padding and
-        PANEL/BORDER paint as every other card, so a buff now stacks the way
-        the tiles do."""
+        """One buff row: the real atlas icon — the granting item first, then
+        the buff id on the skills sheet — plus the readable name and the
+        parenthetical on its own line. Falls back to a glyph when the id has no
+        sprite. The row is its own Card, with the same padding and paint as
+        the other cards. Detail: docs/GAME_NOTES.md."""
         from ...data import icons as gicons
         from ...data import names as gnames
         from .party_profile import _ElideLabel
@@ -698,13 +668,9 @@ class PartyPageMixin(PartyProfileMixin):
                                                theme.ACCENT))
         lay.addWidget(icon, 0, QtCore.Qt.AlignVCenter)
         lay.addLayout(col, 1)
-        # No tooltip: the raw status id is the SHEET's key, not information
-        # about the hero, and it is not printed under the row either (see the
-        # refresh loop). With hover popups gone page-wide (2026-09-26) it is
-        # simply not on this page — the name above is the readable half.
-        # what a later fill needs to update this row IN PLACE (2026-09-26):
-        # the row is keyed by the status it shows, and only the parenthetical
-        # can change under a status that is still the same status.
+        # No tooltip: the raw status id is the sheet's key, not information
+        # about the hero. The row is keyed by the status it shows so a later
+        # fill can update it in place.
         wrap._party_kind = kind                        # type: ignore[attr-defined]
         wrap._party_name_lbl = lbl                     # type: ignore[attr-defined]
         wrap._party_sub_lbl = sub                      # type: ignore[attr-defined]

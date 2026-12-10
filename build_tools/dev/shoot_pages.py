@@ -172,10 +172,17 @@ class _Shooter:
 
     # --- naming and filtering --------------------------------------------
     def _wanted(self, name: str) -> bool:
-        """A bare page name also takes its children (`gear` -> `gear-*`)."""
+        """A bare page name also takes its children (`gear` -> `gear-*`), and
+        a bare HUD key takes its own shot (`entity` -> `overlay-entity`).
+
+        Without the second form `--only entity` matched nothing at all: the
+        overlay shot is named `overlay-entity`, which is neither equal to
+        `entity` nor prefixed by `entity-`, so the walk came back empty.
+        """
         if not self.only:
             return True
-        return any(name == k or name.startswith(k + "-") for k in self.only)
+        return any(name == k or name.startswith(k + "-")
+                   or name == f"overlay-{k}" for k in self.only)
 
     def _goto(self, target: str) -> None:
         self.panel._select_nav(target)

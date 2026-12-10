@@ -7,7 +7,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from shiboken6 import isValid as _is_valid
 
 from ... import theme
-from ....core import game_state
+from ....core import chest_resolver, game_state
 from ....core.updater import is_frozen
 from ....data import codex, units as udata
 from .map import CodexZoneMapCanvas
@@ -16,6 +16,12 @@ from .page import CODEX_PANE_GAP
 # Secret-orb pins on the codex preview map plot red; everywhere else
 # (list icons, HUD, minimap) the orb stays its blue KIND_COLOR.
 ORB_PIN_COLOR = "#ef4444"
+
+
+def _dev_track_log(line: str) -> None:
+    """Dev start only: one [chest-track] line (crash_log.dev_line)."""
+    from ....runtime import crash_log
+    crash_log.dev_line("chest-track", line)
 
 
 class CodexMapUiMixin:
@@ -277,17 +283,19 @@ class CodexMapUiMixin:
         # Dungeons-tab list view: there are no cards to pin, so plot every
         # dungeon entrance (matches the 'Dungeon Locations (N)' button count
         # and tooltip). The card-grid views fall through to the pin loop.
+        # specs cover every card (lazy rows too); fall back for test doubles
+        cards = self.__dict__.get("_codex_card_specs") or getattr(self, "_codex_cards", None) or []
         if (current_rid == "Bosses" or tab_label == "Dungeons") \
-                and (getattr(self, "_dungeon_list_mode", False) or not self._codex_cards):
+                and (getattr(self, "_dungeon_list_mode", False) or not cards):
             self._plot_all_dungeon_pins()
             return
-        if not hasattr(self, "_codex_cards") or not self._codex_cards:
+        if not cards:
             return
 
         all_pins = []
         mob_count = 0
 
-        for card in self._codex_cards:
+        for card in cards:
             if not card.active:
                 continue
 
@@ -298,7 +306,7 @@ class CodexMapUiMixin:
             item = card.data
             is_dung = bool(item.get("is_dungeon") or item.get("is_rift"))
             # Same color rules as the single-click map (map.py)
-            if item.get("vendor_npc") or item.get("vendor_npcs"):
+            if codex.is_vendor_item(item):
                 m_col = QtGui.QColor(theme.ACCENT)
             elif item.get("chest_loc") or item.get("chest_locs"):
                 m_col = QtGui.QColor(theme.GOLD)
@@ -449,7 +457,7 @@ class CodexMapUiMixin:
         if tr is None:
             return False
         if tr.is_tracked("pos", uid):
-            tr.clear()
+            tr.clear(reason="child-mark-done")
             return False
         key = self._mob_track_key(item, uid, coords)
         if key is None:
@@ -489,7 +497,9 @@ class CodexMapUiMixin:
         if isinstance(ach, dict) and ach.get("name"):
             ach_line = f" — Achievement: {ach['name']}"
 
-        if mob_ids:
+        if codex.is_vendor_item(item) and coords:
+            label = f"{mname} — {d_title}" if d_title else f"{mname} (Vendor)"
+        elif mob_ids:
             label = f"{mname} (Dropped by {len(mob_ids)} Mobs)"
         elif coords:
             if d_title:
@@ -529,9 +539,10 @@ class CodexMapUiMixin:
         """Open the Codex entry for a drop source / item — the source-row and
         mount/glider links on the Items/Craft pages. Routes by what the
         target is: a boss -> the Dungeons tab's dungeon list (scrolls +
-        clicks its row); a mount/glider or other unit with a card -> that
-        card in the Collection / zone / Others grid; a single chest -> its
-        row in the Collection Chests list."""
+        clicks its row); a placed vendor -> the Other tab's NPC list row
+        (pins that vendor's spot on the map); a mount/glider or other
+        unit with a card -> that card in the Collection / zone / Others
+        grid; a single chest -> its row in the Collection Chests list."""
         self._select_nav("codex")
         if not hasattr(self, "_codex_tabs"):
             return
@@ -543,6 +554,12 @@ class CodexMapUiMixin:
                 return
         rid = codex.find_unit_region(unit_id)
         if rid is None:
+            from .npc_list import placed_npc_row
+            if placed_npc_row(unit_id) is not None:
+                # a placed world NPC (vendor drop source) -> its NPC-list
+                # row, which tracks and pins that exact vendor spot
+                self._codex_open_npc(unit_id)
+                return
             # a single chest (no unit card) -> the Collection Chests list
             self._codex_open_chest(unit_id)
             return
@@ -601,6 +618,8 @@ class CodexMapUiMixin:
                 all_btn.blockSignals(True)
                 all_btn.setChecked(True)  # exclusive group unchecks the rest
                 all_btn.blockSignals(False)
+        # A jump target must never hide behind the tracked-only filter.
+        self._codex_tracked_only = False
         self._clear_codex_map_selection()
 
     def _codex_jump_to_boss(self, unit_id: str, name: str) -> None:
@@ -656,8 +675,13 @@ class CodexMapUiMixin:
         No-op when the card isn't rendered (filtered out / not in view)."""
         cards = getattr(self, "_codex_cards", None) or []
         card = next((c for c in cards if c.uid == unit_id), None)
+        if card is None and callable(getattr(self, "_codex_build_card_for", None)):
+            card = self._codex_build_card_for(unit_id)   # off-screen lazy row
         if card is None:
             return
+        grid = self.__dict__.get("_codex_grid")
+        if grid is not None:
+            grid.activate()
         self._codex_scroll.ensureWidgetVisible(card, 0, 60)
         card.selected.emit(card.uid)
 
@@ -736,6 +760,7 @@ class CodexMapUiMixin:
         # pins button retitles there too (all other Collection sub-views keep
         # the plain 'Missing (N)' button).
         is_list_tab = is_dungeon_tab or ((current_rid in ("Pets", "Z0") or tab_label == "Collection") and self._codex_chest_orb_view_active())
+        cards = self.__dict__.get("_codex_card_specs") or getattr(self, "_codex_cards", None) or []
         if is_list_tab:
             if self._codex_chest_orb_view_active():
                 from .chest_orb_list import remaining_items
@@ -743,6 +768,8 @@ class CodexMapUiMixin:
                 kinds = {"chest"} if kind == "chests" else {"orb"}
                 zone = getattr(self, "_dungeon_zone", "All") or "All"
                 items = [it for it in remaining_items(self, kinds) if zone == "All" or it["zone"] == zone]
+                if self._codex_tracked_only_active():
+                    items = [it for it in items if it.get("tracked")]
                 n = len(items)
                 label = "Chests" if kind == "chests" else "Orbs"
                 if n == 0:
@@ -758,12 +785,12 @@ class CodexMapUiMixin:
                 self._btn_plot_all_pins.setText(f"Soulstones ({n})")
                 self._btn_plot_all_pins.setToolTip("Plot every soulstone summon spot")
                 return
-            elif getattr(self, "_dungeon_list_mode", False) or not self._codex_cards:
+            elif getattr(self, "_dungeon_list_mode", False) or not cards:
                 # List view replaces the cards, so count dungeons from the data
                 from ....data import dungeons as dg
                 location_count = len(dg.load_dungeons())
             else:
-                unique_dungeons = {c.data.get("type") for c in self._codex_cards if c.active and c.data.get("type")}
+                unique_dungeons = {c.data.get("type") for c in cards if c.active and c.data.get("type")}
                 location_count = len(unique_dungeons)
             if location_count == 0:
                 self._btn_plot_all_pins.setVisible(False)
@@ -772,7 +799,7 @@ class CodexMapUiMixin:
                 self._btn_plot_all_pins.setText(f"Dungeon Locations ({location_count})")
                 self._btn_plot_all_pins.setToolTip("Plot entrance pins for all dungeons and rifts")
         else:
-            active_cards_count = len([c for c in self._codex_cards if c.active])
+            active_cards_count = len([c for c in cards if c.active])
             if active_cards_count == 0:
                 self._btn_plot_all_pins.setVisible(False)
             else:
@@ -892,13 +919,83 @@ class CodexMapUiMixin:
                 f"|{item['label']}|{item['id']}")
 
     def _is_chest_orb_tracked(self, item: dict) -> bool:
-        """True when the tracker target is this orb/chest row."""
-        tr = getattr(getattr(self, "overlay_mgr", None), "tracker", None)
-        if tr is None:
+        """True when the SAVED tracked mark is on this chest/orb row.
+
+        The saved mark (`set_poi_tracked`) is what the row's label shows;
+        the live waypoint (`Tracker.is_tracked`) is a separate, session
+        thing a row click also sets. Done wins: a collected row is never
+        shown tracked.
+        """
+        profile = self._codex_profile()
+        if self._saved_is_done(item["id"], profile):
             return False
-        if item["kind"] == "orb":
-            return tr.is_tracked("orb", item["id"])
-        return tr.is_tracked("chest", self._chest_track_key(item))
+        return self._saved_is_tracked(item["id"], profile)
+
+    def _codex_profile(self) -> str | None:
+        """Attached profile name, or None; never raises."""
+        model = getattr(self, "model", None)
+        if model is None:
+            return None
+        try:
+            return model.player_profile()
+        except Exception:
+            return None
+
+    def _saved_is_done(self, pid: str, profile) -> bool:
+        """Done check that stays false on a settings object with no
+        done store (a test fake): done wins only on a real answer."""
+        fn = getattr(self.s, "is_done", None)
+        return bool(fn(pid, profile)) if callable(fn) else False
+
+    def _saved_is_tracked(self, pid: str, profile) -> bool:
+        """Saved-track check; false when the settings object has no
+        tracked store (a test fake)."""
+        fn = getattr(self.s, "is_tracked", None)
+        return bool(fn(pid, profile)) if callable(fn) else False
+
+    def _saved_set_tracked(self, pid: str, want: bool, profile) -> bool:
+        """Write the saved mark; False when no setter exists."""
+        fn = getattr(self.s, "set_poi_tracked", None)
+        return bool(fn(pid, want, profile)) if callable(fn) else False
+    def _dungeon_poi_type(self, d: dict) -> str:
+        """Type word for one dungeon row."""
+        return "rift" if d.get("entrance_zone") == "Rifts" else "dungeon"
+    def _codex_tracked_only_active(self) -> bool:
+        """True when the lists show saved tracked rows only."""
+        return bool(getattr(self, "_codex_tracked_only", False))
+    def _set_codex_tracked_only(self, on: bool) -> None:
+        """Set the tracked-only filter and rebuild the grid."""
+        self._codex_tracked_only = bool(on)
+        refresh = getattr(self, "_refresh_codex_grid", None)
+        if callable(refresh):
+            try:
+                refresh()
+            except Exception:
+                pass
+
+    def _toggle_chest_orb_saved_tracked(self, item: dict) -> bool:
+        """Flip the SAVED tracked mark on one chest/orb row (done refused)."""
+        profile = self._codex_profile()
+        if self._saved_is_done(item["id"], profile):
+            return False
+        return self._saved_set_tracked(item["id"], not self._saved_is_tracked(item["id"], profile), profile)
+
+    def _dungeon_save_id(self, d: dict) -> str:
+        """The id a dungeon row saves its tracked mark under (row's own id)."""
+        return str(d.get("id") or "")
+
+    def _is_dungeon_saved_tracked(self, d: dict) -> bool:
+        """True when the SAVED tracked mark is on this dungeon row."""
+        pid = self._dungeon_save_id(d)
+        return bool(pid) and self._saved_is_tracked(pid, self._codex_profile())
+
+    def _toggle_dungeon_saved_tracked(self, d: dict) -> bool:
+        """Flip the SAVED tracked mark on one dungeon row."""
+        pid = self._dungeon_save_id(d)
+        if not pid:
+            return False
+        profile = self._codex_profile()
+        return self._saved_set_tracked(pid, not self._saved_is_tracked(pid, profile), profile)
 
     def _codex_chest_orb_pin(self, item: dict) -> dict:
         """One codex-map pin for a chest/orb row. Both the single-row track
@@ -912,14 +1009,53 @@ class CodexMapUiMixin:
     def _track_chest_orb(self, item: dict) -> None:
         """Track a chest/orb row exactly like clicking its minimap marker
         (compass needle + Entity HUD waypoint row), and plot the same spot as
-        a pin on the codex map. Click again to stop."""
+        a pin on the codex map. Click again to stop.
+
+        A plain chest row tracks the chest ONLY: its own id in the key,
+        kind chest, never a child. A child can become the target only by
+        clicking a gold_orb child row (attached after a real open) or by
+        hand pick on a gold_orb child row - never from a chest row click.
+
+        The click sets the SAVED mark (`set_poi_tracked`) to the live
+        result as well, so the label other surfaces read is set from
+        the list."""
         tr = getattr(getattr(self, "overlay_mgr", None), "tracker", None)
         if tr is None:
             return
+        if item["kind"] == "gold_orb":
+            # A grouped burst orb (attached only after a real open):
+            # track its saved spot like a minimap goldorb click (kind
+            # chest, event-orb id in the key).
+            key = self._chest_track_key(item)
+            tr.toggle("chest_orb", key)
+            _dev_track_log(
+                f"row={item['id']} target={key} what=child live={tr.is_tracked('chest_orb', key)}")
+            canvas = self._codex_map_canvas()
+            if canvas is not None:
+                canvas.set_multi_pins(item["label"], [self._codex_chest_orb_pin({**item, "kind": "chest"})])
+            lbl = self._codex_info_label()
+            if lbl is not None:
+                lbl.setText(item["label"])
+            return
         if item["kind"] == "orb":
             tr.toggle("orb", item["id"])
+            live = tr.is_tracked("orb", item["id"])
+            _dev_track_log(f"row={item['id']} what=chest target={item['id'] if live else '(none)'} live={live} kind=orb")
         else:
-            tr.toggle("chest", self._chest_track_key(item))
+            # A plain chest (orb kind is handled above): the target is
+            # the chest itself. An event-orb id here would mean the row
+            # was misfiled - keep the chest anyway, name it as a chest,
+            # and let the log line show it.
+            key = self._chest_track_key(item)
+            tr.toggle("chest", key)
+            live = tr.is_tracked("chest", key)
+            _what = ('child' if chest_resolver.is_event_orb_id(item['id'])
+                     else 'chest')
+            _dev_track_log(
+                f"row={item['id']} target={key if live else '(none)'} "
+                f"what={_what} live={live}")
+        # The saved mark follows the live result, so the two never disagree.
+        self._saved_set_tracked(item["id"], live, self._codex_profile())
         canvas = self._codex_map_canvas()
         if canvas is not None:
             canvas.set_multi_pins(item["label"],
@@ -939,9 +1075,9 @@ class CodexMapUiMixin:
         if tr is not None:
             if item["kind"] == "orb":
                 if tr.is_tracked("orb", item["id"]):
-                    tr.clear()
+                    tr.clear(reason="row-mark-done")
             elif tr.is_tracked("chest", self._chest_track_key(item)):
-                tr.clear()
+                tr.clear(reason="row-mark-done")
         if hasattr(self, "_zone_pins_active"):
             self._zone_pins_active = False
         canvas = self._codex_map_canvas()
@@ -956,6 +1092,41 @@ class CodexMapUiMixin:
             self._last_hidden_chest_orb = (item["id"], item["label"], item["kind"])
         if hasattr(self, "_update_last_hidden_widget"):
             self._update_last_hidden_widget()
+        self._refresh_codex_grid()
+
+    def _mark_child_done(self, item: dict) -> None:
+        """Right-click on a grouped burst-orb child row: remove it from
+        its parent's group (the tick would prune a live-collected orb the
+        same way) and re-render. The static done list is never written
+        under a burst orb's instance id."""
+        profile = self._codex_profile()
+        fn = getattr(self.s, "get_chest_orb_groups", None)
+        setter = getattr(self.s, "set_chest_orb_groups", None)
+        if callable(fn) and callable(setter):
+            try:
+                import copy as _copy
+                groups = _copy.deepcopy(fn(profile) or {})
+                hit = False
+                for cid in list(groups):
+                    kept = [k for k in groups[cid]
+                            if k.get("id") != item["id"]]
+                    if len(kept) != len(groups[cid]):
+                        hit = True
+                    if kept:
+                        groups[cid] = kept
+                    else:
+                        groups.pop(cid, None)
+                if hit:
+                    setter(groups, profile)
+            except Exception:
+                pass
+        tr = getattr(getattr(self, "overlay_mgr", None), "tracker", None)
+        if tr is not None and tr.is_tracked("chest_orb",
+                                            self._chest_track_key(item)):
+            tr.clear(reason="child-mark-done")
+        lbl = self._codex_info_label()
+        if lbl is not None:
+            lbl.setText(f"Collected: {item['label']}")
         self._refresh_codex_grid()
 
     def _plot_remaining_chest_orbs(self, zone: str | None) -> None:
@@ -973,6 +1144,8 @@ class CodexMapUiMixin:
         for it in remaining_items(self, kinds):
             if zone and it["zone"] != zone:
                 continue
+            if self._codex_tracked_only_active() and not it.get("tracked"):
+                continue
             pins.append(self._codex_chest_orb_pin(it))
         label = f"{zone} Remaining" if zone else "Remaining Chests & Orbs"
         canvas.set_multi_pins(label, pins)
@@ -985,7 +1158,11 @@ class CodexMapUiMixin:
         (compass needle + Entity HUD WAYPOINT row), and plot the same spot as
         a pin on the codex map. Click again to stop — the pin clears too.
         Rifts track the ACTIVE / next-due rift via the RiftTracker instead of
-        the static gate, falling back to the gate if no rift spot resolves."""
+        the static gate, falling back to the gate if no rift spot resolves.
+
+        The click sets the SAVED mark (`set_poi_tracked`) to the live
+        result as well, so the label other surfaces read is set from
+        the list."""
         result = None
         if d.get("entrance_zone") == "Rifts":
             result = self._rift_live_track_key()
@@ -999,8 +1176,29 @@ class CodexMapUiMixin:
             return
         # The list view (when open) refreshes its highlight via tracker.changed.
         tr.toggle(kind, key)
+        live = tr.is_tracked(kind, key)
+        # The saved mark follows the live result (see _track_chest_orb).
+        # Only one dungeon is tracked at a time: tracking another row
+        # clears the previous row's saved mark, so its TRACKING label goes
+        # away when the new one is tracked.
+        save_id = self._dungeon_save_id(d)
+        profile = self._codex_profile()
+        if save_id:
+            if live:
+                from ....data import dungeons as _dungeons
+                for other in _dungeons.load_dungeons():
+                    oid = str(other.get("id") or "")
+                    if oid and oid != save_id and self._saved_is_tracked(oid, profile):
+                        self._saved_set_tracked(oid, False, profile)
+            self._saved_set_tracked(save_id, live, profile)
+        # Refresh the list labels now: the tracker emitted `changed` before
+        # the saved mark was updated, so that signal alone leaves the old
+        # row's TRACKING label on screen until the next rebuild.
+        view = getattr(self, "_codex_dungeon_list", None)
+        if view is not None and hasattr(view, "refresh_tracked"):
+            view.refresh_tracked()
         # Plot the tracked spot as a pin — or clear it when this click untracked.
-        if tr.is_tracked(kind, key):
+        if live:
             self._plot_dungeon_on_map(d, kind, key)
         else:
             self._clear_codex_map_selection()

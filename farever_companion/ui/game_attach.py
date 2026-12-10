@@ -24,7 +24,8 @@ from ..core.model import LiveModel
 from ..core.autoattach import AutoAttach, Act
 from .inject_retry import RETRY_TICK_S, InjectRetryState
 from .inject_watchdog import InjectWatchdogMixin
-from .workers import register as _register_worker, retire as _retire_worker
+from .workers import register as _register_worker
+from .workers import retire_by_finished as _retire_by_finished_worker
 
 logger = logging.getLogger("farever_companion")
 
@@ -423,7 +424,7 @@ class GameAttachmentController(InjectWatchdogMixin, QtCore.QObject):
                 pass
             # `stop()` may have timed out with the thread still scanning; keep
             # a reference until it really ends rather than freeing it now.
-            _retire_worker(self._worker)
+            _retire_by_finished_worker(self._worker)
             self._worker = None
 
     # --- locate progress feedback ---------------------------------------
@@ -776,11 +777,11 @@ class GameAttachmentController(InjectWatchdogMixin, QtCore.QObject):
     def _swap_worker(self, worker: "_LocateWorker") -> None:
         """Install a fresh locate worker, retiring the one it replaces.
 
-        The previous worker is released only through `workers.retire()`: if its
-        stop timed out it is still running, and letting go of a running QThread
-        frees Qt's internals under it (see `workers.retire` for the 2026-10-03
-        crash this fixed). Not stopped here on purpose — `stop()` waits up to
-        1.5 s, which would block the UI thread that builds the replacement.
+        The previous worker is released only through `workers.retire_by_finished()`:
+        if its stop timed out it is still running, and letting go of a running
+        QThread frees Qt's internals under it. `done` can also run while the
+        old thread is still finishing, at which point `isRunning()` is false
+        but the Qt object is not safe to delete yet.
         """
         previous = self._worker
         self._worker = worker
@@ -789,7 +790,7 @@ class GameAttachmentController(InjectWatchdogMixin, QtCore.QObject):
                 previous.done.disconnect()
             except Exception:
                 pass
-            _retire_worker(previous)
+            _retire_by_finished_worker(previous)
 
     def _relocate(self) -> None:
         """Quietly re-run the locate worker (attached but not yet in-world)."""
@@ -845,7 +846,7 @@ class GameAttachmentController(InjectWatchdogMixin, QtCore.QObject):
                 pass
             # A timed-out stop() leaves the thread running; keep it alive until
             # it finishes instead of freeing a live QThread (workers.retire).
-            _retire_worker(self._worker)
+            _retire_by_finished_worker(self._worker)
             self._worker = None
         self.detaching.emit()              # panel closes overlays + clears their model
         # The hook DLL writes farever_dps.log next to Farever.exe while it

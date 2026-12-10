@@ -8,6 +8,7 @@ import html
 import os
 
 from PySide6 import QtCore, QtWidgets
+from shiboken6 import isValid as _qt_valid
 
 from ... import theme
 from ... import components as C
@@ -53,6 +54,14 @@ _USE_ITEM_SOURCE_CAPS = os.environ.get("FAREVER_SOURCE_CAPS") == "1"
 # the same ladder reads at on a surface that scrolls
 _INFUSION_PX = 14
 
+# The page handles a cached item card carries. One container widget per card
+# (see _items_show) lets the pane take a card out and put it back without
+# touching its children; these names are the handles restored with it, so a
+# restored card behaves exactly like a freshly built one.
+_CARD_REFS = ("_items_stat_block", "_items_skill_bar", "_items_inrecipe_rows",
+              "_items_recipe_drawer", "_items_recipe_drawer_ref",
+              "_items_stat_mode_btn", "_items_level", "_items_item_id")
+
 
 # The 2026-11 patch raised the game's level cap to 35, so gear is read at 35:
 # it is both the top of the gear-scale slider and the level a piece OPENS on.
@@ -76,8 +85,95 @@ def _item_scale_cap(item_id: str) -> int:
     return _GEAR_LEVEL_CAP
 
 
+#: The crafted Z4 jewellery pieces whose recipe scrolls drop in Z4. Their
+#: recipe scroll drop rows are shown directly in Drops From so the new
+#: rings/neck do not read "0 SOURCES" on their item cards.
+_Z4_JEWELLERY_PREFIXES = ("Finger_Z4", "Necklace_Z4")
+
+
+def _is_z4_jewellery(it: dict) -> bool:
+    return (it.get("id") or "").startswith(_Z4_JEWELLERY_PREFIXES)
+
+
+def _z4_recipe_drop_rows(it: dict, recipe: dict | None) -> list[dict]:
+    """Drop sources of a crafted Z4 ring/neck's recipe scroll, else []."""
+    if not recipe or not _is_z4_jewellery(it):
+        return []
+    unlock = recipe.get("unlock")
+    if not unlock:
+        return []
+    return list(idata.with_recorded_shop(idata.shown_drops(unlock), unlock))
+
+
 class ItemDetailMixin:
     # --- detail ----------------------------------------------------------
+    def _items_take_card(self):
+        """Detach the shown card and return it with its handles as
+        (item id, stat mode, card, refs), or None when the pane shows
+        something else (the empty hint, a Dungeons card) or the card is
+        already gone. The pane then holds nothing until the next card is
+        added."""
+        card = getattr(self, "_items_card_widget", None)
+        iid = getattr(self, "_items_shown_id", None)
+        self._items_card_widget = None
+        if card is None or not iid or not _qt_valid(card):
+            return None
+        lay = self._items_detail_lay
+        idx = lay.indexOf(card)
+        if idx < 0:
+            return None
+        lay.takeAt(idx)
+        card.hide()
+        card.setParent(None)
+        refs = tuple(getattr(self, name, None) for name in _CARD_REFS)
+        return (iid, idata.stat_display_mode(), card, refs)
+
+    def _items_restore_card(self, entry, iid: str) -> bool:
+        """Put a detached card back when it is the same item, was built in
+        the current stat display mode, its widget is still alive and the
+        item still exists. A stale entry is simply refused."""
+        if not entry:
+            return False
+        cid, mode, card, refs = entry
+        if cid != iid or mode != idata.stat_display_mode() \
+                or not _qt_valid(card) or not (idata.item(iid) or {}):
+            return False
+        self._items_detail_lay.addWidget(card)
+        card.show()
+        self._items_card_widget = card
+        for name, value in zip(_CARD_REFS, refs):
+            setattr(self, name, value)
+        self._items_shown_id = iid
+        bar = self._items_skill_bar
+        if bar is not None:
+            bar.update_highlight(self._items_matched_skill_names(
+                idata.item(iid) or {}))
+        self._items_refresh_scroll()
+        return True
+
+    def _items_clear_card_cache(self) -> None:
+        """Drop the cached card and the one on screen. Item data is loaded
+        once at startup, so this is only for callers that swap it underneath
+        the pane (tests, a future reload)."""
+        self._items_prev_card = None
+        card = getattr(self, "_items_card_widget", None)
+        self._items_card_widget = None
+        if card is not None and _qt_valid(card):
+            lay = self._items_detail_lay
+            idx = lay.indexOf(card)
+            if idx >= 0:
+                lay.takeAt(idx)
+            card.hide()
+            card.setParent(None)
+            card.deleteLater()
+        self._items_shown_id = None
+        self._items_stat_block = None
+        self._items_skill_bar = None
+        self._items_inrecipe_rows = []
+        self._items_recipe_drawer = None
+        self._items_recipe_drawer_ref = None
+        self._items_stat_mode_btn = None
+
     def _items_show_id(self, iid: str | None) -> None:
         """Detail render for an arbitrary item id — the Dungeons tab's
         tiles jump here instead of going through the list selection."""
@@ -98,6 +194,7 @@ class ItemDetailMixin:
             return
         iid = current.data(ID_ROLE) if current is not None else None
         if not iid:
+            self._items_prev_card = self._items_take_card()
             self._items_shown_id = None
             self._items_clear_layout(self._items_detail_lay)
             lbl = QtWidgets.QLabel("Select an item to see its drops and "
@@ -108,11 +205,26 @@ class ItemDetailMixin:
             self._items_detail_lay.addStretch(1)
             self._items_refresh_scroll()
             return
-        if getattr(self, "_items_shown_id", None) == iid and self._items_detail_lay.count() > 1:
+        card = getattr(self, "_items_card_widget", None)
+        if getattr(self, "_items_shown_id", None) == iid and card is not None \
+                and _qt_valid(card) and card.parentWidget() is not None:
+            return
+        # the card just left becomes the one cached card; if the cached
+        # card was the item being opened, it is the one restored
+        taken = self._items_take_card()
+        self._items_clear_layout(self._items_detail_lay)
+        prev = getattr(self, "_items_prev_card", None)
+        self._items_prev_card = taken
+        if self._items_restore_card(prev, iid):
             return
         self._items_shown_id = iid
-        self._items_clear_layout(self._items_detail_lay)
-        lay = self._items_detail_lay
+        # one container per card: the pane holds a single widget, so a cached
+        # card can be taken out and put back without touching its children
+        card = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(card)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(10)
+        self._items_card_widget = card
         self._items_stat_block = None   # stale ref after the teardown
         # any open In Recipes drawer dies with the rebuild too
         self._items_recipe_drawer = None
@@ -285,14 +397,17 @@ class ItemDetailMixin:
         # place — rebuilding the whole detail pane on every change made the
         # UI flash.
         if idata.is_gear(it):
-            # the ladder opens on the CAP (35 — the game's level cap since the
-            # Obral Summit patch), so a piece reads at what the endgame can
-            # actually wear. Crafted gear is locked at its FIXED level instead,
-            # handled inside _items_render_stat_block.
+            # the card opens on the piece's max drop level, the same rule the
+            # gear tables read (`support.table_level`): dungeon gear at the
+            # cap (its Veteran and Heroic runs drop it there), zone gear at
+            # its authored tier, starter clothes at level 1. The slider still
+            # previews the 1/5/10/... steps up to the cap. Crafted gear is
+            # locked at its FIXED level instead, handled inside
+            # _items_render_stat_block.
             max_lvl = _item_scale_cap(it["id"])
             if not hasattr(self, "_items_level") \
                     or self._items_item_id != it["id"]:
-                self._items_level = max_lvl
+                self._items_level = support.table_level(it)
                 self._items_item_id = it["id"]
             stat_block = self._items_render_stat_block(it, max_lvl)
             self._items_stat_block = stat_block
@@ -379,6 +494,13 @@ class ItemDetailMixin:
         # the Riftstalkers' mount card lists mobs only (see
         # sources.with_recorded_shop)
         drops = idata.with_recorded_shop(drops, it["id"])
+        fixed = idata.item_fixed_level(it)
+        recipe = idata.recipe(it["id"])
+        # crafted Z4 rings/neck: pull the recipe scroll drops into the
+        # Drops From body so the card counts and shows them directly.
+        recipe_drops = _z4_recipe_drop_rows(it, recipe)
+        if not drops and recipe_drops:
+            drops = recipe_drops
         db = QtWidgets.QWidget()
         dl2 = QtWidgets.QVBoxLayout(db)
         dl2.setContentsMargins(0, 0, 0, 0)
@@ -386,14 +508,16 @@ class ItemDetailMixin:
         # the tag counts the sources the body actually shows (node size
         # variants merged) and pluralizes
         shown = len(_deduped_drops(drops))
-        dl2.addWidget(C.SectionHeader(
-            "Drops From",
-            tag=f"{shown} SOURCE{'S' if shown != 1 else ''}"))
+        if shown:
+            tag = f"{shown} SOURCE{'S' if shown != 1 else ''}"
+        elif recipe and _is_z4_jewellery(it):
+            tag = "CRAFT ONLY"
+        else:
+            tag = "0 SOURCES"
+        dl2.addWidget(C.SectionHeader("Drops From", tag=tag))
         # crafted gear: the CRAFTED · L tag (itself the craft jump) and the
         # job that makes the piece live UNDER the header, in the drop
         # location window — not on the title row.
-        fixed = idata.item_fixed_level(it)
-        recipe = idata.recipe(it["id"])
         if fixed or recipe:
             crow = QtWidgets.QHBoxLayout()
             crow.setSpacing(10)
@@ -431,6 +555,24 @@ class ItemDetailMixin:
                 crow.addWidget(job, 0, QtCore.Qt.AlignVCenter)
             crow.addStretch(1)
             dl2.addLayout(crow)
+            if recipe and recipe_drops:
+                # the recipe scroll's drops are already shown in Drops From
+                # below; name the scroll here so the rows read in context.
+                src_note = QtWidgets.QLabel(
+                    f"Recipe scroll drops · {recipe['name']} Scroll")
+                src_note.setObjectName("Muted")
+                src_note.setWordWrap(True)
+                dl2.addWidget(src_note)
+            elif recipe:
+                # the recipe scroll that unlocks this piece, with its drop
+                # sources one click away — the same line the Craft page's card
+                # footer draws. Named after the piece because the sheets give
+                # the scroll no readable name of its own. Guarded: a bare
+                # Items harness has no craft mixin. See docs/GAME_NOTES.md.
+                foot = getattr(self, "_craft_recipe_footer", None)
+                if foot is not None:
+                    foot(dl2, recipe,
+                         scroll_label=f"{recipe['name']} Scroll")
         # the acquisition note the scan stamps on cache-obtained gear (the
         # Rift Demon set, the Demon weapons, the Corrupted Gifts): the piece
         # is opened from a PLAYER-SCALE chest that rolls at your level, not
@@ -575,6 +717,7 @@ class ItemDetailMixin:
             lay.addWidget(rb)
 
         lay.addStretch(1)
+        self._items_detail_lay.addWidget(card)
         self._items_refresh_scroll()
 
     def _items_matched_skill_names(self, it: dict) -> set[str]:
@@ -796,7 +939,8 @@ class ItemDetailMixin:
         old = getattr(self, "_items_stat_block", None)
         if old is None:
             return
-        lay = self._items_detail_lay
+        lay = (old.parentWidget().layout() if old.parentWidget() is not None
+               else self._items_detail_lay)
         idx = lay.indexOf(old)
         if idx < 0:
             return

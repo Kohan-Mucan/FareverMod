@@ -19,12 +19,9 @@ from .catalog import _data, item, items
 from .craft import is_craftable, recipe
 from .labels import category, is_gear, is_two_handed, own_stats
 
-# The game's level cap: 35 since the 2026-11 Obral Summit patch (it was 25
-# through Z3). Every loadout-side read — stat previews, BiS scoring, the
-# off-hand ranking — defaults to the CAP, because that is the level a piece is
-# actually worn at endgame; reading at the retired 25 understated every
-# preview. The gear card's slider uses the same number (see
-# ui/pages/items/detail.py, which takes it from here).
+# The game's level cap: 35 (25 before Obral Summit). Every loadout-side read —
+# stat previews, BiS scoring, the off-hand ranking — defaults to the cap; the
+# gear card's slider uses the same number. See docs/GAME_NOTES.md.
 GEAR_LEVEL = 35
 
 # rarity -> its GearUpgrades material FAMILY, low tier first. The sheet ships
@@ -172,7 +169,7 @@ def _atb_budget(item_row: dict) -> dict:
     budget (itemType.json — every generated-stats item of a type shares the
     same split). Authored gear (fixed affixes, no curves) has none — except
     Guild Merchant gear, which is SHOP gear: the town vendors sell the
-    starter weapons scaled to each town (Rare at L20/L25), never as the
+    starter weapons scaled to each town (Rare at L20/L25/L35), never as the
     fixed character-creation affixes, so it scales via its type's budget
     even when the handout row carries authored stats."""
     atb = item_row.get("atb") or {}
@@ -191,7 +188,7 @@ def _is_authored_affixes(item_row: dict) -> bool:
     """True for gear whose stats are FIXED authored affixes (no scaling
     curves): crafted pieces and non-vendor fixed-stat gear. Guild Merchant
     gear is excluded — the town vendors sell the starter weapons scaled to
-    each town (Rare at L20/L25), so they scale like shop gear even though
+    each town (Rare at L20/L25/L35), so they scale like shop gear even though
     the handout row carries fixed starter affixes."""
     return bool(item_row.get("stats")) \
         and not _has_guild_merchant(item_row.get("id") or "")
@@ -218,7 +215,8 @@ def item_fixed_level(item_row: dict) -> int | None:
     any recipe-bearing GEAR is crafted). The town weapons (Credence,
     Glory, Radiance, Judgement, ...) are `_Craft` ids too but are SHOP
     gear — the Guild Merchants sell them scaled to each town (Tyrna L20 /
-    Lower Ramburg L25), so a Guild Merchant source overrides the token and
+    Lower Ramburg L25 / Saligos L35), so a Guild Merchant source overrides
+    the token and
     they stay scalable. Recipes only mark GEAR as crafted: consumables and
     materials are craftable too but still drop normally. Drop templates
     (start gear, the Rift Demon set) are stamped level 1 and stay
@@ -255,7 +253,7 @@ def _table_level(item_row: dict, level: int | None) -> int:
     if fixed:
         return fixed
     # the item's scale top — Guild Merchant gear opens at the vendor's top
-    # sale (L25), not the authored level or a lower boss drop
+    # sale (Saligos L35), not the authored level or a lower boss drop
     from .sources import item_scale_max_level
     return item_scale_max_level(item_row.get("id") or "")
 
@@ -497,29 +495,9 @@ def granted_rank(rarity: str, max_rank: int = 5) -> int:
     passive to a piece of `rarity`: ONE BELOW that rarity's upgrade cap, 0 for
     a rarity that cannot upgrade.
 
-    CALIBRATED IN GAME (2026-09-15): a Cheese Moon (Axe_Boomerang) tooltip
-    reads Critical Chance 2% (Rare) / 3% (Epic) / 4% (Legendary) — the sheet
-    ladder's ranks 2 / 3 / 4 — where the sheet's own min/maxRank conditions
-    would key a +3 piece to rank 3 (3%). The reading sits one rank under each
-    rarity's cap (Rare 3 -> 2, Epic 4 -> 3, Legendary 5 -> 4), on every
-    rarity, so the mapping is the cap minus one and the VALUES stay the
-    sheet's, untouched.
-
-    SETTLED IN GAME (2026-09-15), by an independent observable: the engine
-    stores the granted rank ON the skill instance it grants, so the mapping
-    can be READ rather than inferred from a tooltip. A live read of the
-    hero's granted skills returned kind="GreatAxe_Upgrade" with
-    internalRank=4 (and, in the same session, "GreatSword_Upgrade" with
-    internalRank=4), each with its originItem (st.item.Weapon) reading
-    rarity="Legendary" and upgradeLevel=5.
-
-    Legendary's cap is 5, so the engine granted rank 4 — cap minus one — and
-    the ceiling step is exactly the step that separates the candidates:
-    cap-minus-one (this rule) says 4, `rank = the upgrade level` says 5, and
-    `level + cap - 4` says 5. The engine says 4, so both level-driven
-    readings are out. ai/workspace/buffy/upgrade_rank_probe.py re-reads the
-    same triple live (kind / internalRank / originItem rarity+upgradeLevel)
-    if a patch ever moves it."""
+    Calibrated in game: the granted rank is one below each rarity's upgrade
+    cap; the sheet's values stay untouched and only the rank index shifts.
+    See docs/GAME_NOTES.md for the readings."""
     cap = upgrade_cap(rarity)
     return max(1, min(cap - 1, max_rank)) if cap > 1 else 0
 
@@ -572,43 +550,12 @@ def upgrade_materials(level: int | None = None) -> list[dict]:
     return out
 
 
-# --- MEASURED costs (live game, 2026-09-26) ---------------------------------
-# The sheet's `base x level^levelExponent` does NOT match what the game
-# charges, and no single power law reproduces the measurements either. What
-# the data DOES support, hand-read off the live upgrade UI:
-#
-#   * CRYSTAL is EXACT and LEVEL-INDEPENDENT. It matched the sheet's base
-#     array (0,0,0,3,15) to the unit at every step and every level, so
-#     `base[rank - 1]` is the right indexing, the zero-cost early steps are
-#     real, and the figures are per-step (not cumulative).
-#   * DUST and SHARD keep the shipped per-step RATIO (measured dust:shard
-#     tracks the sheet's 6.00 / 4.50 / 4.00 at every level measured), so the
-#     per-step SHAPE in the sheet is right and only the scale is wrong.
-#   * A step charges SEVERAL materials at once, which the sheet never
-#     implied: rare +2 is dust AND shard, epic +4 adds crystal.
-#   * There is a per-rarity multiplier nothing in the shipped cost path
-#     applies: Epic ~1.21x Rare, Legendary ~1.34x Rare.
-#   * The LEVEL term is real but is NOT a power law. The 20->25 ratio differs
-#     per step (1.293 / 1.287 / 1.275 for rare +1/+2/+3), and epic +3 goes
-#     12->14 by only 1.053 but 14->25 by 1.798. A single exponent cannot
-#     produce that, and a separable `f(step) x g(level)` cannot either.
-#
-# So there is no formula here to derive - only measurements. The table is
-# keyed (rarity, step, level); a level between two measured ones is
-# interpolated log-linearly (held-out check: predicting epic +3 at level 14
-# from levels 12 and 25 lands within 8.6%, where the shipped formula is off
-# by 57%). Outside the measured range there is no evidence at all, so the
-# sheet formula answers and the caller is told that is what happened.
-#
-# RE-MEASURING after a game update: docs/UPGRADE_COSTS.md is the how-to (how
-# to read a step off the live upgrade panel, which rows to add, which numbers
-# in the UI and the tests move as a result, and the validation tests that must
-# stay green). Add the rows you read - every derived/extrapolated cell at that
-# level collapses into a measured one on its own.
-#
-# Rare was measured at levels 20 and 25; epic at 12, 14 and 25; legendary only
-# at 25. Rows are ((material, count), ...) in the order the game lists them,
-# with zero-cost materials omitted - a step lists exactly what is needed.
+# --- MEASURED costs ---------------------------------------------------------
+# The sheet's `base x level^levelExponent` does not match live costs. This
+# table holds measured rows keyed (rarity, step, level); a level between two
+# measured ones is interpolated log-linearly, and outside the measured range
+# the sheet formula answers. See docs/GAME_NOTES.md for the measurements and
+# docs/UPGRADE_COSTS.md for the re-measuring steps.
 _MEASURED_UPGRADES: dict[tuple[str, int, int], tuple[tuple[str, int], ...]] = {
     # --- Rare -------------------------------------------------------------
     ("Rare", 1, 20): (("Spark Dust", 41),),
@@ -1058,33 +1005,9 @@ def upgrade_gains(item_row: dict, level: int | None = None) -> list[dict] | None
 
 
 # iLevel a WORN piece sits above what `upgrade_path` derives for it, by
-# rarity. MEASURED against the game's own tooltips (2026-09-26), not
-# authored: the compiled `rarity_ilevel` is 10 short for Legendary.
-#
-# `upgrade_path` puts a L25 Legendary at +5 on iLevel 370
-# (10*25 + rarity_ilevel 70 + 5 * upgrade_ilevel 10). Four worn pieces were
-# read off their own tooltips and every stat of every one was solved back
-# through the curves:
-#
-#   piece                          gems  solved iLevel  rarity  exact?
-#   Silhouette of Almaz  (Staff)     +5           380  Legend.  yes
-#   Twin Fangs of Ratsar (Daggers)   +5           380  Legend.  yes
-#   Cheese Moon           (Axe)      +5           380  Legend.  yes
-#   Ghost Clams of the Low Tide      +4           340  Epic     yes
-#
-# The 340 is what makes this a per-rarity table and not the flat +1 step it
-# first looked like: an Epic at +4 is EXACTLY right with no bonus at all
-# (250 + 50 + 40 = 340), so a blanket extra step overstates it by 10. Only
-# Legendary needs the +10. Every match is exact on all of a piece's stats,
-# splits included — Cheese Moon's Dex 35 + Str 29 and ArPen 55 + Crit 55 are
-# our model's 64 and 110 shown as the two lines the tooltip prints.
-#
-# SUSPECTED ROOT CAUSE, deliberately not fixed here: the game's Legendary
-# rarity_ilevel looks like 80, not the 70 the compiled sheet carries. That
-# is a data correction, and it moves the Items-page planner and the upgrade
-# ladder for every Legendary piece in the game, not just worn ones — a
-# bigger change than the worn-piece maths, and `data/raw_*.py` is being
-# regenerated underneath this. Kept local and named until that is settled.
+# rarity. Measured: only Legendary needs the +10 step; Epic at +4 is exact.
+# Kept local because a global fix would move the planner and every upgrade
+# ladder. See docs/GAME_NOTES.md.
 _WORN_ILEVEL_BONUS = {"Legendary": 10}
 
 # The rarity bands a worn piece can be in, cheapest first. Used only to work
@@ -1095,20 +1018,10 @@ _RARITY_ORDER = UPGRADABLE_RARITIES
 def _effective_rarity(rarity: str | None, upgrade: int | None) -> str | None:
     """The rarity band a worn piece is costed at.
 
-    `core/inspect._read_item` reads a live `rarity` string off the piece and
-    FALLS BACK to the sheet's AUTHORED rarity when it cannot — and every one
-    of the pieces measured on 2026-09-26 is authored `Rare` while being worn
-    at +5, which the game itself calls Legendary (Rare caps at +3, Epic at
-    +4). So on the fallback path the band is wrong, and the iLevel with it:
-    the staff costs iLevel 310 instead of 380 and reads 84 Critical where its
-    own tooltip says 110.
-
-    The upgrade rank settles it without trusting the string. A band cannot
-    hold more ranks than its cap, so a +5 piece can only be Legendary and a
-    +4 piece can only be Epic or better. The returned band is therefore the
-    LATER of what was read and the lowest band that can hold the rank — the
-    string can still promote a piece (a Legendary at +2 stays Legendary),
-    it just cannot demote one past what its own gems prove.
+    `core/inspect._read_item` can fall back to the sheet's authored rarity.
+    A band cannot hold more ranks than its cap, so the returned band is the
+    later of what was read and the lowest band that can hold the upgrade
+    rank; a read can promote a piece but not demote one.
     """
     rank = int(upgrade or 0)
     read = (rarity or "").title()
@@ -1129,21 +1042,9 @@ def equipped_stats(item_row: dict, level: int | None = None,
                    upgrade: int | None = None) -> dict | None:
     """`gear_stats` for a piece as the hero actually WEARS it.
 
-    The gear walk reads each equipped item's live `upgradeLevel` rank and
-    live `rarity` string by name (core/inspect._read_item), and the selected
-    piece already printed the rank as "+5" in its caption — but both the
-    totals sum and the piece panel handed `gear_stats` only level+rarity, so
-    every worn piece was costed as if freshly dropped at +0. A maxed staff
-    read 69 Critical where its tooltip says 110: a 60% undercount on the
-    largest item the hero owns, on the block the page leads with.
-
-    `rarity` is the band to trust no further than its caps allow — see
-    _effective_rarity, which is what makes this correct whether or not the
-    live string came back. `upgrade` is in rank steps, not iLevel: each step
-    is `upgrade_ilevel` (10) on the real item, expressed as one step of
-    `level` so the existing curve maths is untouched, plus
-    `_WORN_ILEVEL_BONUS` for the band. Falls back to plain `gear_stats` when
-    there is no level to advance.
+    `rarity` is the band `_effective_rarity` trusts; `upgrade` is rank steps,
+    each expressed as one `level` step plus `_WORN_ILEVEL_BONUS`, so the
+    curve maths is untouched. Falls back to plain `gear_stats` with no level.
     """
     if not level:
         return gear_stats(item_row, None, rarity)
@@ -1155,38 +1056,13 @@ def equipped_stats(item_row: dict, level: int | None = None,
 
 
 # Critical rating -> Critical Chance (%).
-#
-# MEASURED against the game's own character sheet on 2026-09-26, not
-# authored in any shipped table — no sheet we carry holds a divisor, and the
-# live process never stores the sheet's numbers (the game computes them when
-# the sheet draws; a differential scan of the hero with gear on vs off moved
-# the UI's layout boxes and the character's position, and not one attribute).
-#
-# Three readings of one character pin it, and they cross-check:
-#
-#   state          sheet    implied gear Critical rating
-#   naked           6.0%           0
-#   weapon off     13.6%         144.4
-#   fully geared   19.4%         254.6
-#
-# The two absolute readings differ by 110.2, and the staff that separates
-# them grants exactly +110 Critical — so the divisor is not fitted to one
-# delta, it is the same number three ways. The sheet rounds to one decimal,
-# which bounds the divisor to [18.80, 19.13]; 19 is the only round value in
-# that window (18 predicts 6.1, 20 predicts 5.5).
-#
-# The BASE is not zero: a completely naked level-25 character reads 6.0%, so
-# the rule is additive. It is also class-independent — the Mage (Int 40 /
-# Dex 34) and the Rogue (Int 34 / Dex 40) have SWAPPED primaries and both
-# read 6.0% — which is what rules the primaries out of the conversion and
-# leaves a single per-rating divisor.
+# Measured against the game's character sheet, not authored in a shipped
+# table: additive per-level base plus rating / CRIT_CHANCE_DIVISOR.
+# See docs/GAME_NOTES.md for the readings.
 CRIT_CHANCE_DIVISOR = 19.0
 
-# The naked-character base chance, per level. MEASURED — 25 is the only
-# level read so far, and a level that is not in here returns None rather
-# than an extrapolated number. The gear walk's own `level` is the
-# character's level (the tooltip prints "Level 25" beside a level-25 item),
-# so this keys off the same number the sheet does.
+# Naked-character base chance per level. Only level 25 is measured; a missing
+# level returns None rather than an extrapolated number.
 _CRIT_BASE_BY_LEVEL: dict[int, float] = {25: 6.0}
 
 
@@ -2044,18 +1920,9 @@ LOADOUT_ROLES = ("tank", "healer", "damage")
 _ROLE_LABELS = {"tank": "Tank", "healer": "Healer", "damage": "Damage"}
 
 # Which roles a class can actually PLAY, user-confirmed against the live
-# game (2026-09-28): a Warrior or a Rogue cannot heal, a mage can; a mage or
-# a Rogue cannot tank, only a Warrior can. Every class damages.
-#
-# This is game knowledge, NOT something the sheets can supply, and the
-# catalog actively disagrees: 4 Fighter and 2 Assassin weapons carry healing
-# text (GA_Demon's "heal yourself for 50% of the damage dealt", Sword_Swarm's
-# "Hive Bite ... healing you and all nearby allies", Crescent's "Bloom: all
-# damage you deal heals allies"). Those are self-heals and damage-to-heal
-# conversions riding a damage kit — incidental, not a healer — which is
-# exactly why the role has to be stated per class instead of read off the
-# weapon text. `weapon_role_fit` still scans the text; this table decides
-# whether the role is even on offer.
+# game: a Warrior or a Rogue cannot heal, a mage can; a mage or a Rogue
+# cannot tank, only a Warrior can. Every class damages. This is game
+# knowledge the sheets do not supply; see docs/GAME_NOTES.md for the examples.
 _CLASS_ROLES = {
     "Fighter": ("tank", "damage"),
     "Assassin": ("damage",),

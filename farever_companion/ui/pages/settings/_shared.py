@@ -101,7 +101,7 @@ _LAYER_SPRITES = {
     "orbs": "orb",
     "obelisks": "respawnpoint",
     "dungeons": "dungeon",
-    "vendors": "shop",
+    "vendors": "npc",
     "soulstones": "soulstone",
     "players": "player",
     "loot": "box",

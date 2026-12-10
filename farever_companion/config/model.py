@@ -90,6 +90,13 @@ class Settings(_ProfileAccessors):
     # test suite — must not touch the network unless a dev asks for it.
     check_updates: str = "Packaged only"
 
+    # ===================== Gear page =====================
+    # Last Rarity button choice per Gear tab: {tab: [tier, ...]}. There is
+    # no control on the Settings page - the Rarity buttons themselves are
+    # the control. A missing, empty or unavailable saved choice falls back
+    # to Rare + Epic on load (see support.rarity_choice_for_tab).
+    gear_rarity_by_tab: dict = field(default_factory=dict)
+
     # ===================== Codex =====================
     codex_options: list = field(default_factory=lambda: ["pets_compact"])
     # The NPC directory's rail filters (`ui/pages/codex/npc_list.py`). The family
@@ -148,6 +155,12 @@ class Settings(_ProfileAccessors):
     # is opt-in on both surfaces, not something the HUD adds on its own.
     entity_last_death: bool = False
     hud_row_markers: str = ROW_MARKER_DEFAULT
+    # The compass needle's track line (SOURCE RUNS ONLY - see
+    # ui.nav_needle): the minimap's dashed line-and-arrowhead cue, drawn from
+    # the player to the tracked target in the needle's own window. A developer
+    # aid, so the Overlays card offers the pill only in a Run.bat / run-log.bat
+    # launch and the needle refuses to draw it in a packaged build.
+    compass_track_line: bool = False
     # Targeting
     track_kind: str = ""
     track_id: str = ""
@@ -325,6 +338,15 @@ class Settings(_ProfileAccessors):
     speedrun_boss_best: dict = field(default_factory=dict)
     speedrun_history: list = field(default_factory=list)
     poi_done: list = field(default_factory=list)
+    # Tracked-but-not-done POIs (the no-profile fallback list; per-character
+    # lists live in the profile database as tracked rows - see
+    # config.profiles.get_poi_tracked). An id here is never in poi_done.
+    poi_tracked: list = field(default_factory=list)
+    # Gold-orb groups for the no-profile fallback (mirrors poi_tracked):
+    # {chest orb id: [{id, x, y, z}, ...]} of burst orbs attached to an
+    # opened chest. Per-character groups live in the profile database as
+    # one record (see config.profiles.get_chest_orb_groups).
+    chest_orb_groups: dict = field(default_factory=dict)
     dungeon_orb_done: list = field(default_factory=list)
     entity_hidden_units: list = field(default_factory=list)
     pet_hidden_units: list = field(default_factory=list)
@@ -418,6 +440,18 @@ class Settings(_ProfileAccessors):
     def __post_init__(self):
         # Runtime-only cache of loaded profile progress lists
         self._profile_progress: dict[str, dict] = {}
+        # (mtime_ns, size) of each progress file as last read/written by
+        # this process: the cheap "did anyone else change it" check that
+        # lets saves use the memory copy safely (see config/profiles.py).
+        self._profile_stamps: dict[str, tuple] = {}
+        # Last trusted copy per profile (deep copy of the cached dict at
+        # each stamp remember): save_profile_data diffs against this so a
+        # second copy's rows never read as this copy's deletions.
+        self._profile_baselines: dict[str, dict] = {}
+        # Deferred batch writes: {profile: [deadline, hold_cap]} for every
+        # unflushed profile change - see _ProfileAccessors in
+        # config/profiles.py (bursts land in one database write).
+        self._profile_dirty: dict[str, list] = {}
         self._saved_sig: str | None = None
 
     @classmethod
@@ -740,6 +774,8 @@ class Settings(_ProfileAccessors):
         serialized.pop("speedrun_boss_best", None)
         serialized.pop("speedrun_history", None)
         serialized.pop("poi_done", None)
+        serialized.pop("poi_tracked", None)
+        serialized.pop("chest_orb_groups", None)
         serialized.pop("dungeon_orb_done", None)
         serialized.pop("entity_hidden_units", None)
         if not serialized.get("speedrun_corunners"):

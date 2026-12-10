@@ -366,35 +366,56 @@ class CombatRosterMixin:
                     frame.hide()
 
     def _render_combat_breakdown(self):
+        # open-timing counter: the board is drawn once per pass (see
+        # combat_page._cp_log_open_timing)
+        self._cp_draws = getattr(self, "_cp_draws", {"board": 0, "rail": 0,
+                                                    "stats": 0})
+        self._cp_draws["board"] = self._cp_draws.get("board", 0) + 1
         metric = getattr(self, "_cp_metric", "damage")
         is_compare = (metric == "compare")
         is_fights = (metric == "fights") or (getattr(self, "_cp_segment", "auto") == "past_fights")
+        is_fights2 = (metric == "fights2")
         is_records = (metric == "records")
+        # A whole-body view owns the page: no board, no rail. Each one is
+        # built on first use (its placeholder sits in the body layout until
+        # then), so the opening page only builds the board it shows.
+        if is_compare:
+            self._cp_ensure_view("compare")
+        if is_fights:
+            self._cp_ensure_view("fights")
+        if is_fights2:
+            self._cp_ensure_view("fights2")
+        if is_records:
+            self._cp_ensure_view("records")
+        is_whole = is_compare or is_fights or is_fights2 or is_records
 
         if hasattr(self, "cp_board_container"):
-            self.cp_board_container.setVisible(
-                not (is_compare or is_fights or is_records))
-        if hasattr(self, "_cp_rail_container"):
-            if is_compare or is_fights or is_records:
-                # The compare matrix and the fights list own the whole body:
-                # the rail has no place there, so off is unconditional. The
-                # width fit below re-shows it when a rail view returns.
-                self._cp_rail_container.setVisible(False)
-            else:
-                # The damage view is the rail's home, so its visibility is the
-                # WIDTH rule's call, not this render's. Setting it visible here
-                # unconditionally undid the hide ``_update_combat_rail_for_width``
-                # performs earlier in the same live-refresh tick, so at a narrow
-                # page the 250ms timer flickered the rail back on over the
-                # clipped table (the bug ``fit_rail_to_page`` exists to stop).
-                fit = getattr(self, "_update_combat_rail_for_width", None)
-                if fit is not None:
-                    fit()
+            self.cp_board_container.setVisible(not is_whole)
+        # The rail's visibility is the WIDTH rule's call, and one place writes
+        # it: `fit_rail_to_page` hides it under a whole-body view and shows it
+        # again for a rail view. Setting it visible here as well undid the hide
+        # the live tick performs, and the rail flickered back on over a narrow
+        # page's clipped table.
+        fit = getattr(self, "_update_combat_rail_for_width", None)
+        if fit is not None:
+            fit()
         if hasattr(self, "cp_full_compare_container"):
             self.cp_full_compare_container.setVisible(is_compare)
         scroll = getattr(self, "_cp_past_scroll", None)
         if scroll is not None:
             scroll.setVisible(is_fights)
+        fights2 = getattr(self, "_cp_f2_root", None)
+        if fights2 is not None:
+            fights2.setVisible(is_fights2)
+        # Fights v2 is the whole screen: no totals strip, no plotter, no live-run
+        # segment row above its list. The metric chips stay, because they are
+        # the way back to the old Fights tab.
+        chrome = [getattr(self, name, None) for name in
+                  ("cp_stat_strip", "cp_plotter", "cp_segment_caption")]
+        chrome += list(getattr(self, "cp_segment_chips", {}).values())
+        for widget in chrome:
+            if widget is not None:
+                widget.setVisible(not is_fights2)
         records = getattr(self, "_cp_records_scroll", None)
         if records is not None:
             records.setVisible(is_records)
@@ -406,6 +427,13 @@ class CombatRosterMixin:
             if hasattr(self, "cp_plotter_info"):
                 self.cp_plotter_info.setText("📈 Encounter DPS Timeline")
             self._render_records_board()
+            return
+        if is_fights2:
+            # Fights v2: the boss list and its sections read the SAME index the
+            # old list reads; the render is guarded by a file fingerprint.
+            if hasattr(self, "cp_plotter_info"):
+                self.cp_plotter_info.setText("📈 Encounter DPS Timeline")
+            self._render_fights_v2()
             return
         if is_fights:
             if hasattr(self, "cp_plotter") and hasattr(self.cp_plotter, "set_compare_players"):

@@ -60,6 +60,13 @@ _SETTINGS_PAGE_STATE = (
         ("_expanders", dict),
         ("_dps_mode_cards", dict),
         ("_dps_mode_select_btns", dict),
+        # Data tab page state: no connection is ever kept in these (reads
+        # open and close inside one call), but the cached rows and the
+        # shown count must go with the page, never outlive it.
+        ("_data_cache", dict),
+        ("_data_shown", int),
+        ("_data_total", int),
+        ("_data_profile_open", str),
 )
 
 

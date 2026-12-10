@@ -320,6 +320,17 @@ def npc_rows() -> list[dict]:
     return rows
 
 
+def placed_npc_row(poi_id: str) -> dict | None:
+    """The NPC-list row for one placed poi id, or None when the id is not a
+    placed world NPC (a mob/chest/item id)."""
+    if not poi_id:
+        return None
+    for r in npc_rows():
+        if r["id"] == poi_id:
+            return r
+    return None
+
+
 class _RailOption(QtWidgets.QPushButton):
     """One rail filter, as a real BUTTON.
 
@@ -928,6 +939,34 @@ class NpcListView(QtWidgets.QFrame):
 
 class NpcMixin:
     """Track / plot helpers for the placed-NPC list."""
+
+    def _codex_open_npc(self, poi_id: str) -> None:
+        """Reveal one placed NPC (a vendor drop source): open the Other
+        tab's NPC list, scroll its row into view and click it like a real
+        user (tracks it + pins its spot on the map)."""
+        self._codex_tabs.setCurrentText("Other")
+        btn = getattr(self, "_others_sub_btns", {}).get("NPC")
+        if btn is not None and not btn.isChecked():
+            btn.click()
+        self._refresh_codex_grid(reset_scroll=True)
+        QtCore.QTimer.singleShot(0, lambda: self._codex_click_npc(poi_id))
+
+    def _codex_click_npc(self, poi_id: str) -> None:
+        """Show the NPC's role family in the open list and click its row
+        (tracks the placement + pins it on the map). No-op when the id is
+        not in the world index."""
+        view = getattr(self, "_codex_npc_list", None)
+        row = placed_npc_row(poi_id)
+        if view is None or row is None:
+            return
+        if view.family != row["role"]:
+            view.show_family(row["role"])
+        target = next((r for r in view.shown_rows()
+                       if r["id"] == poi_id), None)
+        if target is None:
+            return
+        self._codex_scroll.ensureWidgetVisible(view, 0, 60)
+        self._track_npc(target)
 
     def _npc_track_key(self, row: dict) -> str:
         """Tracker waypoint key for an NPC ('x,y,z|name|poi_id').

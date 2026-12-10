@@ -9,8 +9,8 @@ import re
 from functools import lru_cache
 
 from .. import paths
-from ..rules import (NO_LOC_KINDS, PREMIUM_SHOP_ID_RE, is_dungeon_only_unit,
-                     is_premium_shop_id)
+from ..rules import (NO_LOC_KINDS, PREMIUM_SHOP_ID_RE, UNRELEASED_KINDS,
+                     is_dungeon_only_unit, is_premium_shop_id)
 from . import cdb, units, names, collections as col
 
 try:
@@ -408,12 +408,8 @@ _ZONE_TAG_RE = re.compile(r"(?i)^Z\d")
 def _shop_ids() -> frozenset[str]:
     """Item ids a shop counter sells — derived from the drops index.
 
-    The index records every shop offer as a vendor drop row on the item, so
-    the set comes from the item data itself (`sources.shop_item_ids()`) rather
-    than a separate `shop.json` sheet (retired 2026-10-05: the dump never
-    shipped it, so `raw_shop` was a placeholder and every read fell through to
-    the id pattern below). Imported lazily — `sources` imports this package's
-    siblings, and this is only ever called at runtime.
+    The drops index records every shop offer as a vendor drop row on the item.
+    Imported lazily — `sources` imports this package's siblings.
     """
     try:
         from .items import sources as _sources
@@ -422,13 +418,22 @@ def _shop_ids() -> frozenset[str]:
         return frozenset()
 
 
+def is_vendor_item(item: dict) -> bool:
+    """True when a real vendor NPC sells this item."""
+    return bool(item.get("vendor_npc") or item.get("vendor_npcs"))
+
+
 def is_shop_item(item: dict) -> bool:
-    """True for cash-shop / early-access premium items: the row is flagged
-    `shop` by the codex scan (no world source, no vendor - the client has no
-    store catalogue, so the cash shop is the only other way to get it), the id
-    is in the drops index's vendor-derived shop set
-    (sources.shop_item_ids()), or it matches the known-premium id pattern
-    (_SHOP_ID_RE)."""
+    """True for cash-shop / early-access items.
+
+    One rule: an item with a real vendor NPC is a vendor item, never a
+    cash-shop item, even when its id is in the vendor-shop set or carries a
+    leftover shop flag. Otherwise it is cash-shop when the codex scan flags
+    `shop`, its id is in the vendor-derived shop set, or its id matches the
+    known-premium pattern.
+    """
+    if is_vendor_item(item):
+        return False
     if item.get("shop"):
         return True
     uid = item.get("id") or ""
@@ -444,7 +449,7 @@ def item_sources(item: dict) -> set[str]:
     legend filters — keep the predicates here so the two can't drift.
     """
     sources: set[str] = set()
-    if item.get("vendor_npc") or item.get("vendor_npcs"):
+    if is_vendor_item(item):
         sources.add("npc")
     if item.get("achievement"):
         sources.add("ach")
@@ -460,6 +465,21 @@ def item_sources(item: dict) -> set[str]:
     if item.get("drops_from") or item.get("mob_id") or item.get("drop_mob") or item.get("mob_name"):
         sources.add("mob")
     return sources
+
+
+def source_badge(item: dict) -> str:
+    """The single source key the card's badge shows ('' when none).
+
+    The card draws one badge, priority-chained achievement -> shop ->
+    dungeon -> chest -> vendor -> mob, so the legend's filter keys must
+    match that same key: an achievement reward with a leftover shop flag
+    must not appear under the Shop filter.
+    """
+    srcs = item_sources(item)
+    for key in ("ach", "shop", "dungeon", "chest", "npc", "mob"):
+        if key in srcs:
+            return key
+    return ""
 
 
 def is_soulstone_drop(item: dict) -> bool:
@@ -480,6 +500,17 @@ def is_soulstone_drop(item: dict) -> bool:
     return any(isinstance(d, dict) and d.get("id") in ss for d in df)
 
 
+def is_unreleased(item: dict) -> bool:
+    """True when the item is not obtainable yet.
+
+    Vendor-sold and cash-shop items are obtainable now, so a leftover
+    `unreleased`/`todo` kind flag does not apply to them.
+    """
+    if (item.get("kind") or "").lower() not in UNRELEASED_KINDS:
+        return False
+    return not is_shop_item(item) and not is_vendor_item(item)
+
+
 def belongs_in_others(item: dict) -> bool:
     """True when an item belongs in the Others bucket — the 'no home yet'
     list: cash-shop items, content not released yet, and todo placeholders.
@@ -491,7 +522,7 @@ def belongs_in_others(item: dict) -> bool:
     """
     if is_shop_item(item):
         return True
-    if (item.get("kind") or "").lower() in ("unreleased", "todo"):
+    if is_unreleased(item):
         return True
     uid = (item.get("id") or "").lower()
     uname = (item.get("name") or "").lower()
@@ -766,10 +797,13 @@ def resolve_locations(uid: str, dungeon_hint: str | None = None,
     # Achievement-awarded items still report their source as the title (e.g.
     # 'Achievement · Bestiary of Skover Island') so the UI shows where they
     # come from instead of a blank 'No Map Locations'.
-    if (item.get("kind") or "").lower() in _NO_LOC_KINDS:
+    if ((item.get("kind") or "").lower() in _NO_LOC_KINDS
+            and not is_vendor_item(item)):
         ach = item.get("achievement")
         if ach and ach.get("name"):
             return (), f"Achievement · {ach['name']}", bool(item.get("is_rift"))
+        if is_shop_item(item):
+            return (), "Cash Shop", bool(item.get("is_rift"))
         return (), "", bool(item.get("is_rift"))
 
     d_title = ""
@@ -1047,6 +1081,10 @@ def resolve_locations(uid: str, dungeon_hint: str | None = None,
                 m_label = matched[0] if len(matched) == 1 else f"{group_name} Mobs ({len(matched)} Species)"
                 d_title = f"Mob Drop: {m_label}"
 
+    # Cash-shop items have no world pins; name their source instead of
+    # leaving the card at a blank 'No Map Locations'.
+    if not coords and not d_title and is_shop_item(item):
+        d_title = "Cash Shop"
     return tuple(coords), d_title, is_rift
 
 
@@ -1155,6 +1193,27 @@ def units_by_region(region_id: str, ingame_order: bool = True) -> list[dict]:
 
     if ingame_order and order_entries:
         if isinstance(order_entries, list) and order_entries and isinstance(order_entries[0], dict):
+            if region_id == "Bosses":
+                # One boss can guard two dungeons (Yet'Ina: Crystalline
+                # Galleries + Yetina's Den), so the compiled order carries
+                # one boss entry per dungeon. Keep the best row for each
+                # boss id: the one with a baked entrance location, then the
+                # higher level. Keeping the first row picked the entrance-less
+                # Yetina's Den row, so the boss card had no map location and
+                # could not track.
+                best_boss: dict[str, dict] = {}
+                for e in order_entries:
+                    if not e.get("is_boss"):
+                        continue
+                    uid = e.get("id")
+                    rank = (1 if e.get("dungeon_loc") else 0, e.get("level") or 0)
+                    cur = best_boss.get(uid)
+                    if cur is None or rank > (1 if cur.get("dungeon_loc") else 0,
+                                              cur.get("level") or 0):
+                        best_boss[uid] = e
+                order_entries = [
+                    e for e in order_entries
+                    if not e.get("is_boss") or best_boss.get(e.get("id")) is e]
             out = []
             seen = set()
             for entry in order_entries:
@@ -1164,8 +1223,7 @@ def units_by_region(region_id: str, ingame_order: bool = True) -> list[dict]:
                 # shows how (world spawn, pet-shop item, shop/EA id); the rest
                 # are unreleased variants (the IceCrab "Little Crab" family),
                 # which are not Collection cards.
-                if region_id == "Pets" and (entry.get("kind") or "").lower() in (
-                        "unreleased", "todo"):
+                if region_id == "Pets" and is_unreleased(entry):
                     continue
                 seen.add(uid)
                 info = e_data.get(uid, {})
@@ -1443,8 +1501,7 @@ def units_by_region(region_id: str, ingame_order: bool = True) -> list[dict]:
             info = e_data.get(uid, {})
             # Same rule as the ordered path: unreleased pets are not
             # Collection cards.
-            if region_id == "Pets" and (info.get("kind") or "").lower() in (
-                    "unreleased", "todo"):
+            if region_id == "Pets" and is_unreleased(info):
                 continue
 
             # Prefer or fallback to companion catalog data if it's a companion

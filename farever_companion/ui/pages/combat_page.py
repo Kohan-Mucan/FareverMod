@@ -5,6 +5,8 @@ and live encounter analysis.
 """
 from __future__ import annotations
 
+import time
+
 from PySide6 import QtCore, QtWidgets
 
 from .. import theme
@@ -34,6 +36,8 @@ from .combat_rail import (
 )
 from .combat_compare import CombatCompareMixin
 from .combat_records import CombatRecordsMixin
+from .combat_fights_v2 import CombatFightsV2Mixin
+from .combat_paint import PaintCounter
 
 
 # The fight-detail rail auto-hides when the page is too narrow to hold it, so
@@ -100,13 +104,15 @@ class _RailResizeWatcher(QtCore.QObject):
 
 
 class CombatPageMixin(CombatHistoryMixin, CombatRosterMixin, CombatRailMixin,
-                      CombatCompareMixin, CombatRecordsMixin):
+                      CombatCompareMixin, CombatRecordsMixin,
+                      CombatFightsV2Mixin):
     """ControlPanel mixin providing the Combat & DPS page."""
 
     def _page_combat(self) -> QtWidgets.QWidget:
         return self._build_combat_page()
 
     def _build_combat_page(self) -> QtWidgets.QWidget:
+        opened_at = time.perf_counter()
         page, lay = self._page_container()
         self._cp_player_cards: dict[str, _PlayerCardWidget] = {}
         self._selected_history_idx: int = 0  # 0 = Live Encounter
@@ -128,9 +134,36 @@ class CombatPageMixin(CombatHistoryMixin, CombatRosterMixin, CombatRailMixin,
         hdr_box = QtWidgets.QHBoxLayout()
         hdr_box.setSpacing(10)
 
-        title_lbl = QtWidgets.QLabel("DPS Analysis")
-        title_lbl.setStyleSheet(f"font-size: 15px; font-weight: 800; color: {theme.TEXT};")
-        hdr_box.addWidget(title_lbl)
+        self.cp_title_lbl = QtWidgets.QLabel("DPS Analysis")
+        self.cp_title_lbl.setStyleSheet(
+            f"font-size: 15px; font-weight: 800; color: {theme.TEXT};")
+        hdr_box.addWidget(self.cp_title_lbl)
+
+        # The one way into Fights v2, on the RIGHT side of the page title, and
+        # its own row - it does not add a seventh chip to the crowded chip row
+        # under the header. Checkable: it stays lit while v2 is the view on
+        # screen, and the old Fights chip still opens the old view.
+        #
+        # A DEVELOPER view while it settles: `dev_mode()` is true only under
+        # run-log.bat, so a normal run has no button at all (and no way in).
+        from ...core.bridge_log import dev_mode
+        self.fights2_btn = QtWidgets.QPushButton("\U0001f4dc Fights v2")
+        self.fights2_btn.setCheckable(True)
+        self.fights2_btn.setToolTip(
+            "Open Fights v2: each boss, its fights grouped by the character "
+            "that fought them, and a damage-per-second line per character.")
+        self.fights2_btn.setStyleSheet(
+            "QPushButton { padding: 6px 10px; font-weight: 600; }"
+            f"QPushButton:checked {{ background: {theme.with_alpha(theme.ACCENT, 40)}; "
+            f"color: {theme.ACCENT}; border: 1px solid {theme.ACCENT}; }}")
+        self.fights2_btn.clicked.connect(
+            lambda: self._set_combat_metric("fights2"))
+        hdr_box.addWidget(self.fights2_btn)
+        # NOT placed yet: the geometry is decided after the layout is
+        # attached, so calling setVisible first (on the still-parent-less
+        # button, which Qt then treats as its own window) flashed it on
+        # screen for a frame. It settles after the page is assembled.
+        self._cp_fights2_visible = dev_mode()
 
         # Instance difficulty beside the page title (· NORMAL / VETERAN /
         # HEROIC — the game's own words),
@@ -193,7 +226,9 @@ class CombatPageMixin(CombatHistoryMixin, CombatRosterMixin, CombatRailMixin,
 
         dps_settings_btn = QtWidgets.QPushButton("⚙ DPS Settings")
         dps_settings_btn.setStyleSheet("padding: 6px 10px; font-weight: 600;")
-        dps_settings_btn.clicked.connect(lambda: self._select_nav("settings:dps") if hasattr(self, "_select_nav") else None)
+        dps_settings_btn.clicked.connect(
+            lambda: self._select_nav("settings:dps")
+            if hasattr(self, "_select_nav") else None)
         hdr_box.addWidget(dps_settings_btn)
 
         lay.addLayout(hdr_box)
@@ -286,6 +321,7 @@ class CombatPageMixin(CombatHistoryMixin, CombatRosterMixin, CombatRailMixin,
         seg_cap.setToolTip(
             "Which part of the encounter this page analyses. Page-local: the\n"
             "DPS HUD keeps following the live fight.")
+        self.cp_segment_caption = seg_cap
         seg_row.addWidget(seg_cap)
         for seg, lbl, tip in _CP_SEGMENTS:
             b = _chip(lbl, tip, active_color=theme.GOLD)
@@ -296,17 +332,28 @@ class CombatPageMixin(CombatHistoryMixin, CombatRosterMixin, CombatRailMixin,
         left_lay.addLayout(seg_row)
         self._sync_segment_chips()
 
-        # Modular views: past fights, roster board, compare matrix, and rail
-        scroll = self._build_past_fights_view()
+        # Modular views: the roster board and the rail are what the page opens
+        # on; the four whole-body views (compare, past fights, fights v2,
+        # records) start as hidden placeholders and build on first use.
         board_container = self._build_roster_board()
-        full_compare = self._build_compare_container()
         rail_container = self._build_combat_rail()
-        records_container = self._build_records_view()
-
         left_lay.addWidget(board_container, 1)
-        left_lay.addWidget(full_compare, 1)
-        left_lay.addWidget(scroll, 1)
-        left_lay.addWidget(records_container, 1)
+        self._cp_left_lay = left_lay
+        self._cp_view_builders = {
+            "compare": ("cp_full_compare_container",
+                        self._build_compare_container),
+            "fights": ("_cp_past_scroll", self._build_past_fights_view),
+            "fights2": ("_cp_f2_root", self._build_fights_v2_view),
+            "records": ("_cp_records_scroll", self._build_records_view),
+        }
+        self._cp_view_placeholders: dict[str, QtWidgets.QWidget] = {}
+        self._cp_built_views: set[str] = set()
+        for view, (attr, _builder) in self._cp_view_builders.items():
+            ph = QtWidgets.QWidget()
+            ph.hide()
+            setattr(self, attr, ph)
+            self._cp_view_placeholders[view] = ph
+            left_lay.addWidget(ph, 1)
 
         self.cp_body_split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
         self.cp_body_split.setChildrenCollapsible(False)
@@ -337,16 +384,25 @@ class CombatPageMixin(CombatHistoryMixin, CombatRosterMixin, CombatRailMixin,
 
         page.consume_pane_back = self._on_combat_pane_back
 
-        old_show = page.showEvent
-        def _on_combat_show(ev):
-            old_show(ev)
-            if getattr(self, "_cp_metric", "damage") != "damage":
-                self._set_combat_metric("damage")
-        page.showEvent = _on_combat_show
+        # NO showEvent reset. This page used to force the Damage board every
+        # time it was shown again, which is exactly what made the Fights view
+        # vanish on the way back from another app: minimizing the window (the
+        # game taking the foreground can do it) hides the page, and showing it
+        # again snapped the chip row back to Damage. The view the player
+        # picked now stays picked; a FRESH page still opens on Damage, because
+        # `_cp_metric` starts there in the build above. The one showEvent
+        # installed below starts the live tick and logs the first-show timing;
+        # it changes no view and re-renders nothing.
 
+        # The live tick does NOT start here. It used to, and its first timeout
+        # could land in the very frame the page was first shown, so the whole
+        # board was drawn a second time as the player watched it (measured:
+        # one extra full render). It now starts from the page's first
+        # showEvent, below, so its earliest fire is one interval after the
+        # page is up - never inside the frame that shows it.
         self._cp_timer = QtCore.QTimer(page)
+        self._cp_timer.setInterval(250)
         self._cp_timer.timeout.connect(self._refresh_combat_page_live)
-        self._cp_timer.start(250)
 
         self._cp_page = page
         # Measured, not remembered: the page's own minimum is the width at which
@@ -357,18 +413,189 @@ class CombatPageMixin(CombatHistoryMixin, CombatRosterMixin, CombatRailMixin,
         # the layout first; the value here is only a placeholder for the window
         # between building the page and the first paint.
         self._cp_rail_min_page_width = CP_RAIL_AUTO_MIN_WIDTH
+        self._cp_rail_fit_w = None          # nothing measured yet
+        self._cp_rail_fit_metric = None
         self._cp_resize_watch = _RailResizeWatcher(
             page, self._update_combat_rail_for_width)
-        self._update_combat_rail_for_width()
-        # One more pass once the event loop has laid the page out, because the
-        # call above runs before the splitter has any real geometry to report.
-        QtCore.QTimer.singleShot(0, self._update_combat_rail_for_width)
         self._sync_history_combo()
+
+        # The page is NOT filled here. The nav handler gives it its real size
+        # and fills it before it becomes current (see `_cp_prepare_show`); a
+        # page shown by any other caller fills in its own showEvent, which Qt
+        # delivers before the first paint. Either way the first painted frame
+        # is the finished page.
+        self._cp_draws = {"board": 0, "rail": 0, "stats": 0}
+        self._cp_rendered_sig = None
+
+        # PaintCounter counts the paint frames of the three surfaces (dev runs
+        # only, removed again once the summary is written - see
+        # `_cp_write_open_summary`), so the summary can say how many times the
+        # player SAW each one repaint, not just how often it was filled.
+        self._cp_paints = PaintCounter(page, {
+            "board": getattr(self, "cp_board_container", None),
+            "rail": getattr(self, "_cp_rail_container", None),
+            "stats": getattr(self, "cp_stat_strip", None),
+        })
+        self._cp_open_id = getattr(self, "_cp_open_id", 0)
+        # child of the page: a summary timer dies with the page, so a closed
+        # window never logs into a deleted widget
+        self._cp_summary_timer = QtCore.QTimer(page)
+        self._cp_summary_timer.setSingleShot(True)
+        self._cp_summary_timer.setInterval(3000)
+        self._cp_summary_timer.timeout.connect(
+            lambda: self._cp_write_open_summary(self._cp_open_id))
+
+        old_show = page.showEvent
+
+        def _on_show(ev):
+            old_show(ev)
+            self._cp_prepare_show()
+            if not self._cp_timer.isActive():
+                self._cp_timer.start()
+
+        page.showEvent = _on_show
+        self.fights2_btn.setVisible(self._cp_fights2_visible)
         return page
+
+    def _cp_ensure_view(self, view: str) -> None:
+        """Build a whole-body Combat view the first time it is shown.
+
+        Its placeholder sits in the body layout from page build, so the page
+        opens without constructing compare/fights/records widgets nobody has
+        asked for yet.
+        """
+        if view in getattr(self, "_cp_built_views", set()):
+            return
+        entry = getattr(self, "_cp_view_builders", {}).get(view)
+        if entry is None:
+            return
+        self._cp_built_views.add(view)
+        attr, builder = entry
+        widget = builder()
+        old = getattr(self, "_cp_view_placeholders", {}).get(view)
+        lay = getattr(self, "_cp_left_lay", None)
+        if lay is not None and old is not None:
+            idx = lay.indexOf(old)
+            if idx >= 0:
+                lay.insertWidget(idx, widget, 1)
+                lay.removeWidget(old)
+            else:
+                lay.addWidget(widget, 1)
+        elif lay is not None:
+            lay.addWidget(widget, 1)
+        if old is not None:
+            old.hide()
+            old.deleteLater()
+        setattr(self, attr, widget)
+
+    def _cp_prepare_show(self) -> None:
+        """Fill the page at its real geometry, once, before the first paint.
+
+        Called by the nav handler after the page has its final size and before
+        it becomes current, and by `showEvent` for any other caller (Qt
+        delivers a show before the first paint). `_cp_opened` makes it run
+        once per page, so showing the page again rebuilds nothing.
+        """
+        if getattr(self, "_cp_opened", False):
+            return
+        self._cp_opened = True
+        if not getattr(self, "_cp_open_id", 0):
+            # shown by a caller other than the nav: this is its open
+            self._cp_begin_open()
+            self._cp_schedule_open_summary()
+        # measure the rail at the page's REAL width, not the build placeholder
+        self._cp_rail_fit_w = None
+        self._cp_rail_fit_metric = None
+        self._update_combat_rail_for_width()
+        self._cp_open_view()
+
+    def _cp_begin_open(self) -> None:
+        """Start one open: new id, zeroed counts, paint counter listening."""
+        self._cp_open_id = getattr(self, "_cp_open_id", 0) + 1
+        self._cp_draws = {"board": 0, "rail": 0, "stats": 0}
+        counter = getattr(self, "_cp_paints", None)
+        if counter is not None:
+            counter.reset()
+
+    def _cp_schedule_open_summary(self) -> None:
+        """Write the ONE summary line for this open, 3 s after it appears.
+
+        The wait is what makes the line honest: it covers the first frame and
+        every repaint that follows it, not just the fill that ran while the
+        page was hidden.
+        """
+        timer = getattr(self, "_cp_summary_timer", None)
+        if timer is not None:
+            timer.start()
+
+    def _cp_write_open_summary(self, open_id: int) -> None:
+        """One line per open: fills, then paint counts after 3 s."""
+        if open_id != getattr(self, "_cp_open_id", 0):
+            return                      # a newer open superseded this one
+        d = getattr(self, "_cp_draws", {})
+        counter = getattr(self, "_cp_paints", None)
+        paints = dict(counter.paints) if counter else {}
+        line = (
+            f"DPS page open: board {d.get('board', 0)} draw, "
+            f"rail {d.get('rail', 0)} draw, "
+            f"stat strip {d.get('stats', 0)} draw; "
+            f"after 3 s board {paints.get('board', 0)}, "
+            f"rail {paints.get('rail', 0)}, "
+            f"stat strip {paints.get('stats', 0)}; "
+            f"repaints {counter.extra_repaints() if counter else 0}")
+        try:
+            from ...runtime import crash_log
+            crash_log.dev_line("dps-page-open", line)
+        except Exception:
+            pass
+        try:
+            self.log(line)
+        except Exception:
+            pass
+        # The 3 s window is over: take the filters off, so the counter costs
+        # nothing for the rest of the time the page stays open. The next open
+        # puts them back before its first paint.
+        if counter is not None:
+            counter.detach()
+
+    def _cp_open_view(self) -> None:
+        """Put the page on its opening view and fill it, in one pass.
+
+        Runs in the build (before the page is shown) and again when an
+        already-built page is revisited: Live Encounter, the Damage board, the
+        chips in step with it, and every number already in place. The old path
+        did this AFTER the page was shown - twice - so the first frame was an
+        empty shell and the second a redraw of it.
+        """
+        # a fresh open starts its own count: 1 board, 1 rail, 1 stat strip
+        self._cp_draws = {"board": 0, "rail": 0, "stats": 0}
+        self._cp_rendered_sig = None
+        counter = getattr(self, "_cp_paints", None)
+        if counter is not None:
+            counter.reset()
+        self._cp_metric = "damage"
+        for metric, btn in getattr(self, "cp_metric_chips", {}).items():
+            btn.setChecked(metric == "damage")
+        if hasattr(self, "cp_header_row"):
+            self.cp_header_row.set_metric("damage")
+        f2 = getattr(self, "fights2_btn", None)
+        if f2 is not None:
+            f2.blockSignals(True)
+            f2.setChecked(False)
+            f2.blockSignals(False)
+        if callable(getattr(self, "_sync_segment_chips", None)):
+            self._sync_segment_chips()
+        self._select_live_combat()          # one board + rail render
+        self._refresh_combat_mode_badge()
+        session = self._get_displayed_session()
+        if session is not None:
+            self._cp_fill_stat_cards(session)
+            # record what this fill drew, so the next tick does not redraw it
+            self._cp_rendered_sig = self._cp_state_sig(session)
 
     def _on_combat_pane_back(self) -> bool:
         metric = getattr(self, "_cp_metric", "damage")
-        if metric in ("compare", "fights", "records"):
+        if metric in ("compare", "fights", "fights2", "records"):
             self._set_combat_metric("damage")
             return True
         return False
@@ -518,6 +745,14 @@ class CombatPageMixin(CombatHistoryMixin, CombatRosterMixin, CombatRailMixin,
         self._cp_metric = metric
         for m, b in self.cp_metric_chips.items():
             b.setChecked(m == metric)
+        # The header's Fights v2 button is the only way into that view now, so
+        # its pressed state follows the view actually on screen - including
+        # when the view is left through a chip or the pane-back key.
+        f2 = getattr(self, "fights2_btn", None)
+        if f2 is not None:
+            f2.blockSignals(True)
+            f2.setChecked(metric == "fights2")
+            f2.blockSignals(False)
         # The SEGMENT row is the Fights list's kind filter while that view is
         # up, so entering or leaving it re-labels the same chips (see
         # `_sync_segment_chips`).
@@ -546,6 +781,62 @@ class CombatPageMixin(CombatHistoryMixin, CombatRosterMixin, CombatRailMixin,
         if not session:
             return
 
+        # Draw ONLY when something the three surfaces read has changed. The
+        # open fill already drew this state, so the first tick after an open
+        # used to redraw the identical page 250 ms later - the visible rework
+        # on open. A live fight changes this signature every hit.
+        sig = self._cp_state_sig(session)
+        if sig == getattr(self, "_cp_rendered_sig", None):
+            return
+        self._cp_rendered_sig = sig
+        self._cp_fill_stat_cards(session)
+        self._render_combat_breakdown()
+
+    def _cp_state_sig(self, session) -> tuple:
+        """A cheap fingerprint of everything the page draws from.
+
+        The 250 ms tick renders the board, the rail and the stat strip only
+        when this changes, so an unchanged page is never redrawn - on open or
+        between hits. Player totals are rounded to whole numbers, the clock
+        to a tenth, which is the precision those readouts show.
+        """
+        players = list(session.players.values()) if session else []
+        return (
+            # NEVER the object's identity: a copied session with the same
+            # numbers is the same picture, and an id made it redraw every
+            # tick (found by the paint probe: 12 board draws in 3 s).
+            getattr(session, "start_time", 0.0) if session else 0.0,
+            getattr(session, "name", "") if session else "",
+            getattr(session, "kind", "") if session else "",
+            getattr(self, "_cp_metric", ""),
+            getattr(self, "_cp_segment", ""),
+            getattr(self, "_selected_history_idx", 0),
+            getattr(self, "_browse_char", ""),
+            len(players),
+            int(sum(p.total_damage for p in players)),
+            int(sum(p.heals for p in players)),
+            sum(s.hit_count for p in players for s in p.skills.values()),
+            sum(s.crit_count for p in players for s in p.skills.values()),
+            int(getattr(session, "target_hp", 0) or 0),
+            int(getattr(session, "target_max_hp", 0) or 0),
+            len(getattr(session, "deaths", ()) or ()),
+            round(session.wall_duration, 1) if session else 0.0,
+            getattr(self, "_cp_sort_mode", ""),
+            bool(self._cp_solo_filter_on()),
+            tuple(sorted(getattr(self, "_cp_class_filter", ()))),
+            getattr(self, "_cp_selected_player", ""),
+        )
+
+    def _cp_fill_stat_cards(self, session: CombatSession) -> None:
+        """The five stat cards and the burst/death tiles, from ``session``.
+
+        Shared by the open pass and the 250 ms tick, so the page can open with
+        its real numbers in place instead of placeholders that fill a moment
+        later.
+        """
+        self._cp_draws = getattr(self, "_cp_draws", {"board": 0, "rail": 0,
+                                                    "stats": 0})
+        self._cp_draws["stats"] = self._cp_draws.get("stats", 0) + 1
         # The TICKING timer, so wall_duration: `duration` is the rate
         # denominator and is anchored to the last event (see CombatSession),
         # which would freeze this readout between hits.
@@ -594,8 +885,6 @@ class CombatPageMixin(CombatHistoryMixin, CombatRosterMixin, CombatRailMixin,
             if hasattr(self, "cp_stat_strip"):
                 self.cp_stat_strip.set_value("burst", peak_txt)
                 self.cp_stat_strip.set_value("deaths", death_txt)
-
-        self._render_combat_breakdown()
 
     def _refresh_combat_mode_badge(self):
         """Difficulty badge beside the DPS Analysis title.

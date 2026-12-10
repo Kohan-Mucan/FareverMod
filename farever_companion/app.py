@@ -125,6 +125,11 @@ def _prev_session_end_state() -> str:
 _PROBE = bool(os.environ.get("FAREVER_SCREENSHOT", "").strip()
              or os.environ.get("FAREVER_SCREENSHOT_LOG", "").strip())
 
+# Timed in-session snapshot cadence (see main()): a clean-exit snapshot
+# alone cannot survive a crash or a closed console. 30 minutes bounds the
+# loss to one half hour, and unchanged data costs one comparison.
+_SNAPSHOT_INTERVAL_MS = 30 * 60 * 1000
+
 # Qt logs "QFont::setPointSize: Point size <= 0 (-1), must be greater than 0"
 # when its internal font resolution meets a stylesheet pixel font — the app
 # QSS sets font-size in px, so every widget font has pointSize -1. No app
@@ -346,6 +351,19 @@ def main() -> int:
     _probe("theme applied")
     app.setWindowIcon(_app_icon())
 
+    # One-time migration: legacy progress_<name>.json -> the per-character
+    # profile database. Runs before the loss check so the check sees the
+    # migrated state; idempotent (a migrated profile is left alone), and
+    # the JSON source moves into db_backups/ once the database copy is
+    # verified and backed up there.
+    try:
+        from .config.store import migrate_all_profile_jsons
+        migrate_all_profile_jsons()
+    except Exception as exc:
+        import traceback
+        _write_dev_crash(
+            f"profile migration failed: {exc!r}\n"
+            + "".join(traceback.format_exception(exc)))
     # Startup recovery check:
     # 1. Any corrupt files moved aside to *.bak
     # 2. Any data loss (>20% loss or missing files) detected against Master Backup
@@ -382,8 +400,45 @@ def main() -> int:
     # down (fires for window close AND programmatic quit) so no QThread is
     # destroyed while its thread is still running.
     from .ui.workers import shutdown_all
+    # Queued burst writes land first: the exit snapshot below reads the
+    # files, and they must already hold the flushed state.
+    app.aboutToQuit.connect(settings.flush_all_profile_writes)
     app.aboutToQuit.connect(create_snapshot_if_changed)
+
+    def _checkpoint_on_quit() -> None:
+        # Last data step: one .db per character, no side files. Usually
+        # a no-op (rollback journal); converts an old WAL db if found.
+        try:
+            from .config import profdb
+            profdb.checkpoint_all_profile_dbs()
+        except Exception:
+            pass
+
+    app.aboutToQuit.connect(_checkpoint_on_quit)
     app.aboutToQuit.connect(shutdown_all)
+    # Timed snapshot during a long session: the exit snapshot only runs on
+    # a CLEAN quit, so a crash or a closed console would lose everything
+    # since the last start. Every 30 minutes the same pair runs (flush
+    # queued writes, then snapshot) - and the snapshot still only writes
+    # when the data actually changed (create_snapshot_if_changed compares
+    # content first). It reads the WHOLE data folder from disk - every
+    # character, not just the one now active - so a mid-session character
+    # change is covered too. The timer lives on the app object for the
+    # whole run.
+    _backup_timer = QtCore.QTimer(app)
+    _backup_timer.setInterval(_SNAPSHOT_INTERVAL_MS)
+
+    def _timed_snapshot() -> None:
+        # Both already guard themselves (flush swallows, snapshot
+        # returns False); one try covers the pair.
+        try:
+            settings.flush_all_profile_writes()
+            create_snapshot_if_changed()
+        except Exception:
+            pass
+
+    _backup_timer.timeout.connect(_timed_snapshot)
+    _backup_timer.start()
     # Clean-exit audit: fires for window close AND programmatic quit. The
     # absence of this line for a pid is how the NEXT startup proves an
     # unclean kill (closed console, power loss, hard crash).

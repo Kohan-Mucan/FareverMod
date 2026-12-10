@@ -22,6 +22,9 @@ Contents:
      (RUN + BOSS split, their PB / pace rows, the NEW BEST finish) render offline.
    * Test Dummy HUD (1:1) — the real dummy board driven by synthetic hits on a
      training dummy, so the target bar, countdown and per-skill rows render offline.
+  * Player Inspect doll — the party page's own paper-doll grid, filled with
+    made-up gear rows (real sheet items and their real rarities), so the doll
+    and its one-colour tile frames can be checked with no game running.
   * Icon Browser — every minimap marker / UI icon / game-sheet icon, with a
     Compare mode showing atlas vs fallback side-by-side.
 
@@ -54,6 +57,9 @@ from farever_companion.ui.overlays.dummy_overlay import DummyOverlay
 from farever_companion.ui.overlays.speedrun_overlay import SpeedrunOverlay
 from farever_companion.core.damage_events import DamageEvent
 from farever_companion.core.group_reader import GroupMember, GroupSnapshot
+# The party page's own doll code: the preview below is those real cards, so a
+# tile change shows up here without a second copy of the drawing logic.
+from farever_companion.ui.pages.party_grid import PartyGridMixin, _SLOT_GROUPS
 
 _FB_DIR = paths.fallback_icons_dir()
 _MARKER_SHEET = "minimap"
@@ -627,6 +633,90 @@ class _IconCell(QtWidgets.QFrame):
                 "QFrame#Card{border:1px solid %s;background:%s;}" % (theme.BORDER, theme.PANEL))
 
 
+# --- Player Inspect doll preview (2026-12-12) --------------------------
+# The party page's paper-doll grid, built by the page's OWN code
+# (PartyGridMixin) and fed made-up rows. The live page reads gear out of the
+# game's heap, so with no game running its tiles are empty; this preview is the
+# only way to look at the tiles with pieces in them. A FIXED list of real sheet
+# pieces: the preview is short and always shows the same doll. Only WHICH slot
+# holds which piece is invented, and the caption under the grid says so.
+
+# slot -> (item id, rarity to draw). The slots are the game's own array
+# (`equip_slots()`): 0/1 weapons, 2 temp weapon, 3 offhand. Every id is a real
+# sheet row with a sprite; every rarity is the piece's own, except the three
+# weapon tiles, which take three different rungs (blue, purple, gold) so the
+# one-colour frame rule shows on one row. Slot 2 and the bag slots (23-28) hold
+# nothing: the grid draws them empty, as the live page can.
+_DOLL_PIECES: dict[int, tuple[str, str]] = {
+    0: ("Mace_Benediction", "Rare"),
+    1: ("Sword_Swarm", "Legendary"),
+    3: ("Shield_Avalanche", "Epic"),
+    4: ("Head_RKobold_FigCle", "Rare"),
+    5: ("Necklace_Z1_Mp", "Uncommon"),
+    6: ("Shoulders_RManfish_FigAss", "Rare"),
+    7: ("Chest_Starter_Wiz", "Common"),
+    8: ("Back_EBee_Wiz", "Epic"),
+    9: ("Hands_RBagon_Ass_Craft", "Rare"),
+    10: ("Waist_EBee_FigWiz", "Epic"),
+    11: ("Legs_Starter_Wiz", "Common"),
+    12: ("Feet_Starter_Wiz", "Common"),
+    13: ("Finger_Z1RCraft_Mp", "Rare"),
+    14: ("Trinket_Swarowl", "Rare"),
+    15: ("Finger_Z1RCraft_Ap", "Rare"),
+    16: ("Pickaxe", "Common"),
+    17: ("Pickaxe", "Common"),
+    18: ("Sickle", "Common"),
+    19: ("DexterityPotion_Z4", "Common"),
+    20: ("EfficiencyPotion_Z4", "Common"),
+    21: ("AlchemistCauldron_Z4", "Rare"),
+    22: ("Cook_13", "Common"),
+    29: ("Glider_Bagon_Green_01", "Epic"),
+    30: ("Mount_Aries_05", "Epic"),
+}
+
+class DevPartyDoll(PartyGridMixin, QtWidgets.QWidget):
+    """Player Inspect's paper doll with made-up gear (dev preview only)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._party_grid_cards: dict = {}
+        self._party_piece_kind = ""
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+        grid = QtWidgets.QGridLayout()
+        grid.setSpacing(8)
+        for i, (title, slots) in enumerate(_SLOT_GROUPS):
+            card = self._party_group_card(title, slots)
+            grid.addWidget(card, i // 3, i % 3,
+                           QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
+        lay.addLayout(grid)
+        clue = QtWidgets.QLabel(
+            "Made-up loadout: real sheet items and rarities, invented slots. "
+            "Each frame is the ONE rarity of the piece in it.")
+        clue.setObjectName("Muted")
+        clue.setWordWrap(True)
+        lay.addWidget(clue)
+        self._fill()
+
+    @staticmethod
+    def _widget_alive(w) -> bool:
+        """Same check the page uses (a dead C++ object must not be touched)."""
+        from shiboken6 import isValid
+        return w is not None and isValid(w)
+
+    def _fill_party_piece(self) -> None:
+        """A click selects nothing here: this preview has no piece panel."""
+
+    def _fill(self) -> None:
+        """Put the fixed list of demo pieces on the doll."""
+        for slot, (kind, rarity) in _DOLL_PIECES.items():
+            self._party_slot_fill(slot, {
+                "slot": slot, "kind": kind, "rarity": rarity,
+                "upgrade": 0, "level": 25, "state": "filled",
+                "count": 20 if slot == 18 else 1})
+
+
 class DevIconsPage(QtWidgets.QWidget):
     """Icon-preview dev tool (see module docstring)."""
 
@@ -635,13 +725,17 @@ class DevIconsPage(QtWidgets.QWidget):
         self.s = settings
         self._source = "atlas"      # "atlas" | "fallback"
         self._compare = False
-        self._mode = "entity"       # entity | minimap | ui
+        self._mode = "entity"       # entity | partydoll | minimap | ui
         self._names: list[str] = []
         self._kind_of: dict[str, str] = {}
         self._groups: dict[str, list[RowSpec]] = {}
         self._build_ui()
         self._reload_names()
-        self._refresh()
+        # Defer the first preview render to the next event-loop turn: the
+        # page switch then paints at once and the embedded HUD builds in the
+        # first idle tick instead of blocking the click.
+        self._initial_refresh_pending = True
+        QtCore.QTimer.singleShot(0, self._initial_refresh)
 
     # -- source switching ------------------------------------------------
     def _with_source(self, source: str, fn):
@@ -789,6 +883,7 @@ class DevIconsPage(QtWidgets.QWidget):
         self._mode_cb.addItems(["Entity HUD (1:1)", "Dungeon HUD (1:1)",
                                 "Top DPS HUD (1:1)", "Test Dummy HUD (1:1)",
                                 "Run Timer HUD (1:1)",
+                                "Player Inspect doll",
                                 "Minimap markers", "Minimap viewer",
                                 "Minimap HUD (1:1)", "UI icons"])
         self._mode_cb.currentTextChanged.connect(self._on_mode)
@@ -867,6 +962,7 @@ class DevIconsPage(QtWidgets.QWidget):
             "Top DPS HUD (1:1)": "dps",
             "Test Dummy HUD (1:1)": "dummy",
             "Run Timer HUD (1:1)": "speedrun",
+            "Player Inspect doll": "partydoll",
             "Minimap markers": "minimap",
             "Minimap viewer": "minimapmap",
             "Minimap HUD (1:1)": "minimaphud",
@@ -967,6 +1063,24 @@ class DevIconsPage(QtWidgets.QWidget):
         if restate:
             self._set_hud_status()
 
+    def _drop_embedded(self) -> None:
+        """Close the embedded HUD / viewer instances for good.
+
+        These are WINDOW-flagged overlays: dropping the reference and clearing
+        the body layout does not take them off the page, so the old HUD kept
+        painting over whichever mode came next (2026-12-12, seen on the new
+        Player Inspect doll preview). hide + setParent(None) + deleteLater is
+        what actually removes it.
+        """
+        for attr in ("_entity_hud", "_dungeon_hud", "_dps_hud", "_dummy_hud",
+                     "_speedrun_hud", "_minimap_viewer", "_minimap_hud"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+            setattr(self, attr, None)
+
     def _set_hud_status(self) -> None:
         """Status line for the embedded HUD modes: its live size + wiring."""
         names = {"entity": "Entity HUD", "dungeon": "Dungeon HUD",
@@ -985,7 +1099,13 @@ class DevIconsPage(QtWidgets.QWidget):
             f"{names[self._mode]} (live code) · 1:1 {size.width()}x{size.height()}"
             f"{extra} · source={self._source} · fallback={_FB_DIR.name}")
 
+    def _initial_refresh(self):
+        """The deferred first render: skipped if a mode change already ran."""
+        if self._initial_refresh_pending:
+            self._refresh()
+
     def _refresh(self):
+        self._initial_refresh_pending = False
         try:
             self._do_refresh()
         except Exception as exc:  # never let a render glitch kill the page
@@ -1009,13 +1129,7 @@ class DevIconsPage(QtWidgets.QWidget):
             if self._mode != "minimapmap":
                 _install_dev_patches()
             # Clear any previously embedded widget (entity <-> dungeon <-> map).
-            self._entity_hud = None
-            self._dungeon_hud = None
-            self._dps_hud = None
-            self._dummy_hud = None
-            self._speedrun_hud = None
-            self._minimap_viewer = None
-            self._minimap_hud = None
+            self._drop_embedded()
             while self._body_lay.count():
                 w = self._body_lay.takeAt(0).widget()
                 if w is not None:
@@ -1060,17 +1174,22 @@ class DevIconsPage(QtWidgets.QWidget):
         else:
             # Leaving a HUD mode: drop the embedded instance.
             _remove_dev_patches()
-            self._entity_hud = None
-            self._dungeon_hud = None
-            self._dps_hud = None
-            self._dummy_hud = None
-            self._speedrun_hud = None
-            self._minimap_viewer = None
+            self._drop_embedded()
 
         while self._body_lay.count():
             w = self._body_lay.takeAt(0).widget()
             if w is not None:
                 w.deleteLater()
+
+        if self._mode == "partydoll":
+            # The page's own doll cards, with a made-up loadout (see
+            # DevPartyDoll: real items and rarities, invented slots).
+            self._body_lay.addWidget(DevPartyDoll(self), 0,
+                                     QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
+            self._status.setText(
+                "Player Inspect doll · made-up loadout from real sheet items "
+                f"· source={self._source}")
+            return
 
         grid = QtWidgets.QGridLayout()
         grid.setSpacing(8)

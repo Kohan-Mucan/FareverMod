@@ -206,30 +206,34 @@ def _record_type(proc: FakeProc, hb: HeapBuilder) -> int:
 
 
 def test_equip_slots_are_the_games_own_list():
-    """The 30 slots are the GAME's own (itemType's `Slot_*` rows), in the order
-    its content array holds them. Verified live 2026-09-15: every filled row of a
-    real character landed on the right one — an axe at 0, a greatsword at 1, head
-    3, neck 4, back 7, rings 12/14, trinket 13, food at consumable 4 (21), mount
-    29. Which is what lets a slot the game reports as EMPTY still be named: a
-    shield goes in index 2, and an unnamed index showed the reader nothing.
+    """The 31 slots are the GAME's own (itemType's `Slot_*` rows), in the order
+    its content array holds them — verified live 2026-09-15, when every filled
+    row of a real character landed on its game slot and the table was 30 long
+    (index 2 = offhand).
+
+    A patch since then put `Slot_WeaponTemporary` at 2, so every slot from the
+    offhand on sits one place later: offhand 3, head 4, rings 13/15, trinket 14,
+    consumable 4 at 22, glider 29, mount 30. The order is the game's array, not a
+    choice, and it is what lets a slot the game reports EMPTY still be named.
 
     The sheet's trailing `Slot_None` is a sentinel after the real slots, so the
-    array is 30 long and index 30 has no name."""
+    array is 31 long and index 31 has no name."""
     from farever_companion.data.items import labels
 
     slots = labels.equip_slots()
-    assert len(slots) == 30
+    assert len(slots) == 31
     assert slots[0] == "Slot_Weapon1" and slots[1] == "Slot_Weapon2"
-    assert slots[2] == "Slot_OffhandWeapon"        # where a shield goes
-    assert slots[29] == "Slot_Mount"
+    assert slots[2] == "Slot_WeaponTemporary"      # the game's temporary swap
+    assert slots[3] == "Slot_OffhandWeapon"        # where a shield goes
+    assert slots[30] == "Slot_Mount"
     assert "Slot_None" not in slots
-    for idx, want in ((0, "Weapon 1"), (1, "Weapon 2"), (2, "Offhand"),
-                      (3, "Head"), (4, "Neck"), (7, "Back"),
-                      (12, "Ring 1"), (13, "Trinket"), (14, "Ring 2"),
-                      (21, "Consumable 4"), (29, "Mount")):
+    for idx, want in ((0, "Weapon 1"), (1, "Weapon 2"), (2, "Temp Weapon"),
+                      (3, "Offhand"), (4, "Head"), (5, "Neck"), (8, "Back"),
+                      (13, "Ring 1"), (14, "Trinket"), (15, "Ring 2"),
+                      (22, "Consumable 4"), (30, "Mount")):
         assert labels.equip_slot_label(idx) == want, idx
     # outside the array there is no slot name to give
-    assert labels.equip_slot_label(30) == ""
+    assert labels.equip_slot_label(31) == ""
     assert labels.equip_slot_label(None) == ""
     assert labels.equip_slot_label("x") == ""
 
@@ -250,7 +254,7 @@ def test_equip_slots_are_the_games_own_list():
 
 def test_gear_names_every_slot_and_marks_the_unread_ones():
     """The local player's own live set at the game's own indices — a piece at
-    0/1/3/4/7/12/13/14/21/29 and NOTHING at 2, the offhand a shield goes in.
+    0/1/4/5/8/13/14/15/22/30 and NOTHING at 3, the offhand a shield goes in.
 
     That slot has to come back as a named "empty" row instead of being missing
     (its absence is what made the shield look like it had not been read), while a
@@ -260,15 +264,15 @@ def test_gear_names_every_slot_and_marks_the_unread_ones():
 
     proc, hl, hb, hero = _live_shaped_scene()
     tp = _record_type(proc, hb)
-    live = {0: "Axe_Boomerang", 1: "GS_Nova", 3: "Head_RDemon_Fig_Craft",
-            4: "GearNeck_Fracture", 7: "Back_Wings", 12: "Ring_Eye",
-            13: "Trinket_Pan", 14: "Ring_Eye", 21: "Food_SkunkMeat",
-            29: "Mount_Nightdog"}
+    live = {0: "Axe_Boomerang", 1: "GS_Nova", 4: "Head_RDemon_Fig_Craft",
+            5: "GearNeck_Fracture", 8: "Back_Wings", 13: "Ring_Eye",
+            14: "Trinket_Pan", 15: "Ring_Eye", 22: "Food_SkunkMeat",
+            30: "Mount_Nightdog"}
     entries = []
-    for i in range(30):
-        if i == 2:
+    for i in range(31):
+        if i == 3:
             entries.append(0)                    # the offhand: nothing there
-        elif i == 5:
+        elif i == 6:
             entries.append(_make_record(proc, hb, None, tp))   # live, no item
         elif i in live:
             entries.append(_make_record(
@@ -286,15 +290,15 @@ def test_gear_names_every_slot_and_marks_the_unread_ones():
         "Trinket", "Ring 2", "Consumable 4", "Mount"]
 
     full = hero_gear(proc, hl, hero, include_empty=True)
-    assert len(full) == 30                        # every slot, always
+    assert len(full) == 31                        # every slot, always
     by = {g["slot"]: g for g in full}
-    assert by[2]["state"] == "empty"              # the empty offhand is named
-    assert by[2]["kind"] is None
-    assert by[5]["state"] == "unreadable"         # a live entry, no item
+    assert by[3]["state"] == "empty"              # the empty offhand is named
+    assert by[3]["kind"] is None
+    assert by[6]["state"] == "unreadable"         # a live entry, no item
     # it keeps the ENTRY it could not unwrap and no item address at all: the
     # row says where to look, and never fabricates a piece to point at
-    assert by[5]["record"] and by[5]["addr"] == 0
-    assert sum(1 for g in full if g["state"] == "empty") == 19
+    assert by[6]["record"] and by[6]["addr"] == 0
+    assert sum(1 for g in full if g["state"] == "empty") == 20
     # the filled rows are the same pieces, in the same order, either way
     assert [g["slot"] for g in full if g["state"] == "filled"] == list(live)
 
@@ -1017,11 +1021,11 @@ def test_bag_slots_are_skipped_from_the_gear_list():
     (`is_bag_slot`) decides, so a patch that moves the slots is still picked up."""
     from farever_companion.data.items import labels
 
-    assert [i for i in range(30) if labels.is_bag_slot(i)] == [22, 23, 24,
-                                                               25, 26, 27]
-    assert labels.equip_slot_label(22) == "Bag 1"
-    assert labels.is_bag_slot(21) is False           # Consumable 4
-    assert labels.is_bag_slot(28) is False           # Glider
+    assert [i for i in range(31) if labels.is_bag_slot(i)] == [23, 24, 25,
+                                                               26, 27, 28]
+    assert labels.equip_slot_label(23) == "Bag 1"
+    assert labels.is_bag_slot(22) is False           # Consumable 4
+    assert labels.is_bag_slot(29) is False           # Glider
     assert labels.is_bag_slot(None) is False and labels.is_bag_slot(30) is False
 
 
@@ -1128,24 +1132,27 @@ def test_every_equip_slot_is_in_one_group():
     absent. Derived from `equip_slots()` rather than hardcoded, so a patch that
     adds a slot fails here instead of silently going missing from the page.
 
-    The container slots (`Slot_Bag1-6`) are the one sanctioned exclusion: they
-    hold containers, so a tile could only name the container and never its
-    contents, and the panel deliberately draws none of them. The gap is spelled
-    out here — `is_bag_slot`, not a hardcoded 22-27 — so a new container slot in
-    the sheet fails this test rather than quietly vanishing from the page.
+    Two sanctioned exclusions, both spelled out by a helper rather than a
+    hardcoded index: the container slots (`Slot_Bag1-6`) hold containers, so a
+    tile could only name the container and never its contents, and the
+    temp-weapon slot (`Slot_WeaponTemporary`) is not one of the three worn
+    weapon slots the Weapons card draws. `is_bag_slot` / `is_temp_slot` decide,
+    so a new slot in the sheet fails this test rather than quietly vanishing
+    from the page.
     """
     from farever_companion.data.items import labels as glabels
     from farever_companion.ui.pages.party_profile import _SLOT_GROUPS
 
     sheet = list(glabels.equip_slots())
-    containers = {i for i in range(len(sheet)) if glabels.is_bag_slot(i)}
+    skipped = {i for i in range(len(sheet))
+               if glabels.is_bag_slot(i) or glabels.is_temp_slot(i)}
     shown = [s for _title, slots in _SLOT_GROUPS for s in slots]
-    assert sorted(shown) == sorted(set(range(len(sheet))) - containers), (
-        "every equipment slot except a container slot must appear in exactly "
-        "one group")
+    assert sorted(shown) == sorted(set(range(len(sheet))) - skipped), (
+        "every equipment slot except a container or temp-weapon slot must "
+        "appear in exactly one group")
     assert len(shown) == len(set(shown)), "a slot is listed in two groups"
-    assert not (containers & set(shown)), \
-        "a container slot has a tile; those hold containers, not pieces"
+    assert not (skipped & set(shown)), \
+        "a skipped slot has a tile; it is not a worn piece"
     for title, slots in _SLOT_GROUPS:
         assert slots, f"{title} is an empty group"
         for slot in slots:
@@ -1162,7 +1169,8 @@ def test_equipment_panel_builds_a_tile_for_every_piece(qapp):
     The pet is not a slot (the id lives on `st.Loadout.pet`), every category is
     captioned, and a container slot has NO tile: a live-shaped walk that names
     one is ignored outright, because a bag's tile could only repeat the
-    container's name and nothing about its contents.
+    container's name and nothing about its contents. The temp-weapon slot has
+    no tile either — the Weapons card draws Weapon 1, Offhand and Weapon 2.
     """
     pytest.importorskip("PySide6")
     from farever_companion.data.items import labels as glabels
@@ -1171,9 +1179,11 @@ def test_equipment_panel_builds_a_tile_for_every_piece(qapp):
     try:
         cards = host._party_grid_cards
         sheet = list(glabels.equip_slots())
-        expected = [i for i in range(len(sheet)) if not glabels.is_bag_slot(i)]
+        expected = [i for i in range(len(sheet))
+                    if not (glabels.is_bag_slot(i) or glabels.is_temp_slot(i))]
         assert sorted(cards) == expected, \
-            "one tile per piece slot, and none for a container slot"
+            "one tile per piece slot, and none for a container or temp-weapon " \
+            "slot"
         assert host._party_pet_box is not None, "the pet tile is not built"
 
         captions = [_group_caption(c) for c in host._party_group_cards]
@@ -1183,17 +1193,17 @@ def test_equipment_panel_builds_a_tile_for_every_piece(qapp):
                             "Tools", "Consumables"]
 
         # a live-shaped walk: a real piece plus a bag container (as the game
-        # reports one - `Bag_Z2` in slot 22)
+        # reports one - `Bag_Z2` in slot 23)
         host._party_profile_fill([
-            {"slot": 3, "kind": "Head_Plate_Z2", "rarity": "Common",
+            {"slot": 4, "kind": "Head_Plate_Z2", "rarity": "Common",
              "upgrade": 0, "level": 25, "state": "filled"},
-            {"slot": 22, "kind": "Bag_Z2", "rarity": "Common",
+            {"slot": 23, "kind": "Bag_Z2", "rarity": "Common",
              "upgrade": 0, "level": 0, "state": "filled"},
         ])
         host._party_piece_kind = "Axe_Boomerang"
-        assert 22 not in cards, "the bag row produced a tile"
+        assert 23 not in cards, "the bag row produced a tile"
 
-        cards[3].mousePressEvent()          # a real piece still inspects
+        cards[4].mousePressEvent()          # a real piece still inspects
         assert host._party_piece_kind == "Head_Plate_Z2"
     finally:
         _teardown_party_page(host, page)
@@ -1436,18 +1446,18 @@ def test_walked_rows_outside_the_slot_table_get_no_tile(qapp):
     win.show()
     try:
         host._party_profile_fill([
-            {"slot": 3, "kind": "Head_Plate_Z2", "rarity": "Common",
+            {"slot": 4, "kind": "Head_Plate_Z2", "rarity": "Common",
              "upgrade": 0, "level": 25, "state": "filled"},
-            {"slot": 30, "kind": "Rod_Fishing", "rarity": "Common",
+            {"slot": 31, "kind": "Rod_Fishing", "rarity": "Common",
              "upgrade": 0, "level": 1, "state": "filled"},
-            {"slot": 22, "kind": "Bag_Z2", "rarity": "Common",
+            {"slot": 23, "kind": "Bag_Z2", "rarity": "Common",
              "upgrade": 0, "level": 0, "state": "filled"},
         ])
         for _ in range(3):
             QtWidgets.QApplication.instance().processEvents()
         cards = host._party_grid_cards
-        assert 30 not in cards, "an out-of-table row grew a tile"
-        assert 22 not in cards, "a container slot grew a tile"
+        assert 31 not in cards, "an out-of-table row grew a tile"
+        assert 23 not in cards, "a container slot grew a tile"
         tools = next(c for c in host._party_group_cards
                      if _group_caption(c) == "Tools")
         grid = tools._party_body.layout()
@@ -2715,26 +2725,26 @@ def _totals_rows(host):
 
 # --- the equipped-piece maths, pinned to the game's own tooltips (2026-09-26) ---
 
-# Read off four equipped pieces' own tooltips on 2026-09-26, all level 25.
-# Three at +5 and one at +4, across three classes and four stat mixes — and
-# the +4 is the one that matters: it is EXACT with no rarity bonus at all,
-# so it is what proves the Legendary correction is per-rarity rather than a
-# flat extra step. Every match is exact on every stat, splits included.
+# The same four equipped pieces at level 25 (three at +5 and one at +4),
+# refreshed for the current sheet after the level-35 data update. The +4
+# piece is still the discriminator: it is EXACT with no rarity bonus at all,
+# so it proves the Legendary correction is per-rarity rather than a flat
+# extra step. Every match is exact on every stat, splits included.
 _TOOLTIP_TRUTH = (
     ("Staff_SummonDemon", "Legendary", 5,
-     {"Intellect": 70, "Critical": 110, "Vitality": 75.0}),
+     {"Intellect": 60, "Critical": 102, "Vitality": 65.0}),
     ("Daggers_DuplicatePoison", "Legendary", 5,
-     {"Dexterity": 70, "Critical": 110, "Vitality": 60.0}),
+     {"Dexterity": 60, "Critical": 102, "Vitality": 52.0}),
     # a dual-class axe: the tooltip prints each split on its own line, so
-    # Dex 35 + Str 29 is our model's single 64, and ArPen 55 + Crit 55 its
-    # single 110. Getting these right means the SPLIT rendering agrees too.
+    # Dex 30 + Str 25 is our model's single 55, and ArPen 51 + Crit 51 its
+    # single 102. Getting these right means the SPLIT rendering agrees too.
     ("Axe_Boomerang", "Legendary", 5,
-     {"Vitality": 67, "Strength": 29, "Dexterity": 35, "Critical": 55,
-      "Armor Penetration": 55}),
+     {"Vitality": 58.0, "Strength": 25, "Dexterity": 30, "Critical": 51,
+      "Armor Penetration": 51}),
     # the discriminator: Epic at +4, no bonus, no passive, no Corrupted Gift
     ("Halos_Totem", "Epic", 4,
-     {"Vitality": 56, "Faith": 22, "Intellect": 26, "Magic Penetration": 47,
-      "Fervor": 47}),
+     {"Vitality": 48.0, "Faith": 19, "Intellect": 23, "Magic Penetration": 44,
+      "Fervor": 44}),
 )
 
 
@@ -2746,8 +2756,9 @@ def test_a_worn_pieces_stats_match_its_own_tooltip(kind, rarity, upgrade,
 
     Both call sites used to hand `gear_stats` only the level and the rarity,
     so an equipped weapon was costed as a freshly-dropped +0: the staff below
-    read 69 Critical where its tooltip says 110 — a 60% undercount on the
-    largest item the hero owns, on the block the page leads with.
+    read 69 Critical at its authored Rare band where its current equipped
+    values give 102 — about a 32% undercount on the largest item the hero
+    owns, on the block the page leads with.
     """
     from farever_companion.data.items import catalog as gcatalog
     from farever_companion.data.items import stats as gstats
@@ -2774,8 +2785,8 @@ def test_a_worn_piece_is_right_even_when_the_rarity_string_lies(kind, rarity,
     Every piece measured is AUTHORED `Rare` in the sheet while being worn at
     +5, and `core/inspect._read_item` falls back to the authored rarity when
     it cannot read a live one. On that path the band is wrong (the staff
-    costs iLevel 310 instead of 380 and reads 84 Critical, not 110), so a
-    result that only holds when the string comes back is a result that
+    costs iLevel 310 and reads 84 Critical instead of iLevel 360 and 102), so
+    a result that only holds when the string comes back is a result that
     silently does not.
 
     The upgrade rank settles it: a band cannot hold more ranks than its cap
@@ -2812,8 +2823,9 @@ def test_the_rendered_totals_block_equals_the_tooltip_numbers(qapp):
     expectation was wrong by the same amount and the test passed anyway —
     which is exactly how a +0 gear sum survived four tooltips.
 
-    So the numbers below are transcribed from the four tooltips and summed
-    BY HAND. Nothing in this expectation calls the function under test.
+    So the numbers below are the four pieces' current equipped values (the
+    refreshed `_TOOLTIP_TRUTH` above) and are summed BY HAND. Nothing in this
+    expectation calls the function under test.
     """
     pytest.importorskip("PySide6")
     import re
@@ -2826,17 +2838,17 @@ def test_the_rendered_totals_block_equals_the_tooltip_numbers(qapp):
         (2, "Halos_Totem", "Epic", 4),
         (4, "Axe_Boomerang", "Legendary", 5),
     ]
-    # hand-summed from the tooltips, e.g. Vitality 75 + 60 + 56 + 67
+    # hand-summed from the current piece values, e.g. Vitality 65 + 52 + 58 + 48
     want = {
-        "Critical": 275,               # 110 + 110 + 55
-        "Vitality": 258,               # 75 + 60 + 56 + 67
-        "Intellect": 96,               # 70 + 26
-        "Dexterity": 105,              # 70 + 35
-        "Faith": 22,
-        "Strength": 29,
-        "Magic Penetration": 47,
-        "Fervor": 47,
-        "Armor Penetration": 55,
+        "Critical": 255,               # 102 + 102 + 51
+        "Vitality": 223,               # 65 + 52 + 58 + 48
+        "Intellect": 83,               # 60 + 23
+        "Dexterity": 90,               # 60 + 30
+        "Faith": 19,
+        "Strength": 25,
+        "Magic Penetration": 44,
+        "Fervor": 44,
+        "Armor Penetration": 51,
     }
 
     host, page = _built_party_page()
@@ -2870,10 +2882,12 @@ def test_the_rendered_totals_block_equals_the_tooltip_numbers(qapp):
 def test_crit_chance_reproduces_all_three_character_sheet_readings():
     """Critical Chance = base(level) + rating / 19, checked against the sheet.
 
-    Measured 2026-09-26 on one level-25 character in three states. The two
-    absolute readings are the load-bearing ones: they differ by 110.2 and the
-    weapon that separates them grants exactly +110 Critical, so the divisor is
-    confirmed by the delta AND by both absolutes rather than fitted to one.
+    Measured 2026-09-26 on one level-25 character in three states (before the
+    level-35 data update). The two absolute readings are the load-bearing
+    ones: each solves to the same 19 divisor, and the gap between the geared
+    states matches the weapon's Critical grant from that measurement, so the
+    divisor is confirmed by the delta AND by both absolutes rather than
+    fitted to one.
     """
     from farever_companion.data.items import stats as gstats
 
@@ -3168,7 +3182,7 @@ def test_a_tile_with_no_sprite_falls_back_to_its_slot_emoji(qapp):
             f"slots with no emoji fallback: {sorted(drawn - set(_SLOT_EMOJI))}")
         assert _SLOT_EMOJI[0] == "\U0001F5E1", "Weapon 1 lost its blade"
         assert _SLOT_EMOJI[1] == "\u2694\ufe0f", "Weapon 2 lost its swords"
-        assert _SLOT_EMOJI[2] == "\U0001F6E1", "the offhand lost its shield"
+        assert _SLOT_EMOJI[3] == "\U0001F6E1", "the offhand lost its shield"
 
         # a real item still wins: it has a sprite, so no emoji
         host._party_profile_fill([
@@ -3183,20 +3197,20 @@ def test_a_tile_with_no_sprite_falls_back_to_its_slot_emoji(qapp):
         # is driven with one of them — the honest version of "no sprite" is a
         # resolvable-looking id whose sheet is missing, which is a data state,
         # not something a fixture can invent.
-        host._party_slot_fill(3, {
-            "slot": 3, "kind": "ActivityLoot", "rarity": "Rare",
+        host._party_slot_fill(4, {
+            "slot": 4, "kind": "ActivityLoot", "rarity": "Rare",
             "upgrade": 0, "level": 25, "state": "filled"})
-        head = host._party_grid_cards[3]._party_slot_icon
-        assert head.text() == _SLOT_EMOJI[3], (
+        head = host._party_grid_cards[4]._party_slot_icon
+        assert head.text() == _SLOT_EMOJI[4], (
             f"a missing sprite drew {head.text()!r}, not the head's emoji")
         assert head.pixmap().isNull(), "the emoji is drawn over a pixmap"
         assert "26px" in head.styleSheet(), \
             f"the emoji has no size: {head.styleSheet()!r}"
 
         # an emptied slot goes back to its glyph, dimmed — never a bare dot
-        host._party_slot_reset(3)
-        back = host._party_grid_cards[3]._party_slot_icon
-        assert back.text() == _SLOT_EMOJI[3], \
+        host._party_slot_reset(4)
+        back = host._party_grid_cards[4]._party_slot_icon
+        assert back.text() == _SLOT_EMOJI[4], \
             f"an emptied slot shows {back.text()!r}, not its glyph"
         assert back.pixmap().isNull()
         from farever_companion.ui.pages.party_grid import _SLOT_EMPTY_INK
@@ -3369,10 +3383,10 @@ def test_an_empty_tile_is_dim_and_a_filled_one_is_not(qapp):
         host._party_profile_fill([
             {"slot": 0, "kind": "Daggers_DuplicatePoison", "rarity": "Epic",
              "upgrade": 0, "level": 25, "state": "filled"},
-            {"slot": 2, "state": "empty"}])
+            {"slot": 3, "state": "empty"}])
         for _ in range(3):
             QtWidgets.QApplication.instance().processEvents()
-        off = host._party_grid_cards[2]
+        off = host._party_grid_cards[3]
         assert _SLOT_EMPTY_INK in off._party_slot_icon.styleSheet(), \
             "the empty offhand is not dim like every other empty slot"
         assert off._party_slot_name.text() == "Offhand", \

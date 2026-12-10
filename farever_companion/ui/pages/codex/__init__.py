@@ -18,6 +18,7 @@ list; no page imports another page's package.
 """
 from .page import CodexPageBase
 from .grid import CodexGridMixin
+from .lazy_rows import CodexLazyRowsMixin
 from .grouping import CodexGroupingMixin
 from .map_ui import CodexMapUiMixin
 from .soulstones import SoulstoneMixin
@@ -27,9 +28,9 @@ from .card import CodexUnitCard
 from .map import CodexZoneMapCanvas
 
 
-class CodexPageMixin(CodexPageBase, CodexGridMixin, CodexGroupingMixin,
-                     CodexMapUiMixin, SoulstoneMixin, NpcMixin,
-                     CodexSettingsMixin):
+class CodexPageMixin(CodexPageBase, CodexGridMixin, CodexLazyRowsMixin,
+                     CodexGroupingMixin, CodexMapUiMixin, SoulstoneMixin,
+                     NpcMixin, CodexSettingsMixin):
     """Composed Codex page mixin (assembly + grid + grouping + map +
     soulstones + NPCs + settings)."""
 

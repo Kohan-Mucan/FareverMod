@@ -130,18 +130,22 @@ def _matches(entry: dict, matched: set[str]) -> bool:
                for n in (entry.get("names") or [entry.get("name")]))
 
 
-def _tile_style(col: str, matched: bool) -> str:
+def _tile_style(col: str, matched: bool, text: bool = False) -> str:
     """One action-bar tile's stylesheet: a 1px type-colored border at
     rest; when the skill is matched by the search query, an accent ring +
-    tint (the tile-chip feedback translated to a tile)."""
+    tint (the tile-chip feedback translated to a tile). `text` adds the
+    label styling for an iconless passive's name tile."""
+    extra = (f"color:{col};font-size:10px;font-weight:600;"
+             "padding:0 12px;") if text else ""
     if matched:
         return (
             f"QPushButton{{background:{theme.with_alpha(theme.ACCENT, 22)};"
-            f"border:2px solid {theme.ACCENT};border-radius:4px;}}"
+            f"border:2px solid {theme.ACCENT};border-radius:4px;{extra}}}"
             f"QPushButton:hover{{border:2px solid {theme.ACCENT_LIGHT};}}")
     return (
         f"QPushButton{{background:{theme.PANEL_HI};"
-        f"border:1px solid {theme.with_alpha(col, 130)};border-radius:4px;}}"
+        f"border:1px solid {theme.with_alpha(col, 130)};border-radius:4px;"
+        f"{extra}}}"
         f"QPushButton:hover{{border:1px solid {theme.ACCENT_LIGHT};"
         f"background:{theme.PANEL};}}")
 
@@ -375,7 +379,7 @@ class SkillBar(QtWidgets.QWidget):
         self._matched = set(matched)
         self._on_focus_changed = on_focus_changed
         self._force = force_color
-        self._rows: list[tuple[dict, QtWidgets.QPushButton, str]] = []
+        self._rows: list[tuple[dict, QtWidgets.QPushButton, str, bool]] = []
         self._popup: _SkillPopup | None = None
         self._focus_name: QtWidgets.QLabel | None = None
         lay = QtWidgets.QVBoxLayout(self)
@@ -405,28 +409,38 @@ class SkillBar(QtWidgets.QWidget):
             slot = QtWidgets.QVBoxLayout()
             slot.setSpacing(4)
             btn = QtWidgets.QPushButton()
-            btn.setFixedSize(44, 44)
-            btn.setIcon(QtGui.QIcon(
-                icons.tile("Skills", s["id"], 44, col)))
-            btn.setIconSize(QtCore.QSize(40, 40))
+            has_art = icons.has_icon("Skills", s["id"])
+            if has_art:
+                btn.setFixedSize(44, 44)
+                btn.setIcon(QtGui.QIcon(
+                    icons.tile("Skills", s["id"], 44, col)))
+                btn.setIconSize(QtCore.QSize(40, 40))
+            else:
+                # a passive with no skill art (every trinket): show its name
+                # in a text tile, never a blank icon square
+                btn.setText(s["name"])
+                btn.setFixedHeight(44)
+                btn.setToolTip(s["name"])
             btn.setFlat(True)
             btn.setCursor(QtCore.Qt.PointingHandCursor)
             btn.setStyleSheet(
-                _tile_style(col, _matches(s, self._matched)))
+                _tile_style(col, _matches(s, self._matched),
+                            text=not has_art))
             btn.clicked.connect(
                 lambda _=False, sid=s["id"]: self.focus_sid(sid))
             slot.addWidget(btn, 0, QtCore.Qt.AlignHCenter)
-            # the name under the tile, elided to the tile width — the
-            # full name appears in the focus bar on click, so no tooltip
-            nm = QtWidgets.QLabel()
-            nm.setText(nm.fontMetrics().elidedText(
-                s["name"], QtCore.Qt.ElideRight, 44))
-            nm.setAlignment(QtCore.Qt.AlignHCenter)
-            nm.setStyleSheet(
-                f"color:{col};font-size:9px;background:transparent;")
-            slot.addWidget(nm)
+            if has_art:
+                # the name under the tile, elided to the tile width — the
+                # full name appears in the focus bar on click, so no tooltip
+                nm = QtWidgets.QLabel()
+                nm.setText(nm.fontMetrics().elidedText(
+                    s["name"], QtCore.Qt.ElideRight, 44))
+                nm.setAlignment(QtCore.Qt.AlignHCenter)
+                nm.setStyleSheet(
+                    f"color:{col};font-size:9px;background:transparent;")
+                slot.addWidget(nm)
             bar.addLayout(slot, 1)
-            self._rows.append((s, btn, col))
+            self._rows.append((s, btn, col, has_art))
         lay.addLayout(bar)
         # the focused-skill detail bar — border-left in the skill's type
         # color, like the mockup's focus panel; re-filled on tile click
@@ -444,13 +458,14 @@ class SkillBar(QtWidgets.QWidget):
         rebuild can outlive this bar's buttons) instead of raising."""
         self._matched = set(matched)
         alive = []
-        for s, btn, col in self._rows:
+        for s, btn, col, has_art in self._rows:
             try:
                 btn.setStyleSheet(
-                    _tile_style(col, _matches(s, self._matched)))
+                    _tile_style(col, _matches(s, self._matched),
+                                text=not has_art))
             except RuntimeError:
                 continue          # button deleted — drop the row
-            alive.append((s, btn, col))
+            alive.append((s, btn, col, has_art))
         self._rows = alive
 
     def focus_sid(self, sid: str) -> None:

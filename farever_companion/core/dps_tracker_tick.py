@@ -284,6 +284,26 @@ class DpsTrackerTick:
         self._log_activity(f"Top DPS: capture {where} failed "
                            f"({type(exc).__name__}: {exc}) — {self.capture_line()}")
 
+    def _log_boss_outcome(self, killed: bool, source: str, reason: str) -> None:
+        """One line per boss pull: the decision, the read behind it, the result.
+
+        Activity Log AND the dev log (run.log, under run-log.bat), so the next
+        fight can be checked from the log alone - the Activity Log is not
+        persisted, and "was this pull a win" was unanswerable after a quit.
+        """
+        session = self.boss_session
+        line = (f"Top DPS: boss end - result={'win' if killed else 'loss'} "
+                f"killed={bool(killed)} source={source} reason={reason} "
+                f"boss={session.target_name or '?'} "
+                f"hp_low={session.target_hp_low} "
+                f"death_line={bool(self._boss_kill_pending)}")
+        self._log_activity(line)
+        try:
+            from ..runtime import crash_log
+            crash_log.dev_line("dps", line)
+        except Exception:
+            pass
+
     def _log_activity(self, msg: str) -> None:
         """One Activity-Log line, when a sink is wired. Never raises."""
         cb = self.log_line
@@ -726,6 +746,8 @@ class DpsTrackerTick:
         boss_present = None
         boss_present_d = math.inf   # nearest boss-candidate distance
         boss_present_declared = False   # the instance DECLARES this one
+        boss_present_uncertain = False  # engine-only claim on the pick
+        boss_present_known_dungeon = False  # pick is a dungeon's own boss
         dummy_present = None
         dummy_near = None
         dummy_near_d = math.inf   # nearest live dummy distance
@@ -835,6 +857,15 @@ class DpsTrackerTick:
             # no boss (the shared Rifts entrance declines the lookup), so rift
             # behaviour is byte-for-byte unchanged, and an instance with no
             # declaration keeps the fallback exactly as before.
+            # A listed MOB of the dungeon is not the boss, whatever the sheets
+            # or the engine say: the instance's own boss is `boss_name`, and
+            # every other listed name is trash (data/dungeons.is_dungeon_mob).
+            # Without this, an elite mob opened a boss fight, every death ended
+            # it and the next pack opened another - live 2026-12-12, 18 rows for
+            # one trash run. The declared boss itself is never demoted.
+            listed_mob = ((declared_boss is None or raw_id != declared_boss)
+                          and (ddata.is_dungeon_mob(readable_name)
+                               or ddata.is_dungeon_mob_id(raw_id)))
             data_knows_unit = udata.is_known_unit(raw_id)
             engine_claims_boss = (getattr(u, "is_boss", False)
                                   or (getattr(u, "cls", None)
@@ -850,13 +881,19 @@ class DpsTrackerTick:
             # be the boss: an unknown unit in an undeclared instance stays
             # ordinary trash until the data layer learns it. Its name is logged
             # once so the gap is visible and fixable rather than silent.
-            self._boss_claim_uncertain = (not data_knows_unit
-                                          and declared_boss is None
-                                          and engine_claims_boss)
-            is_boss = (udata.is_boss(raw_id)
-                       or (declared_boss is not None and raw_id == declared_boss)
-                       or (not data_knows_unit and declared_boss is None
-                           and engine_claims_boss))
+            # Whether THIS foe's boss claim is engine-only. Kept in a local:
+            # the tracker field is assigned once, after the loop, from the
+            # picked boss (see below) - assigning it here made the LAST foe
+            # scanned win, so the same pack engaged or held depending on
+            # scan order (live 2026-12-13).
+            foe_claim_uncertain = (not data_knows_unit
+                                   and declared_boss is None
+                                   and engine_claims_boss)
+            is_boss = (not listed_mob) and (
+                udata.is_boss(raw_id)
+                or (declared_boss is not None and raw_id == declared_boss)
+                or (not data_knows_unit and declared_boss is None
+                    and engine_claims_boss))
             if (is_boss and not data_knows_unit and declared_boss is None
                     and engine_claims_boss):
                 # The engine's word alone. Left UNCROWNED on purpose: a 👑 on a
@@ -907,6 +944,8 @@ class DpsTrackerTick:
                     boss_present = (addr, readable_name, hp)
                     boss_present_d = d_b
                     boss_present_declared = is_declared
+                    boss_present_uncertain = foe_claim_uncertain
+                    boss_present_known_dungeon = ddata.is_dungeon_boss_id(raw_id)
             if is_dummy and hp > 0:
                 if dummy_present is None:
                     dummy_present = (addr, readable_name, hp)
@@ -956,10 +995,27 @@ class DpsTrackerTick:
         # using it here would read the PREVIOUS tick's answer.
         in_boss_arena = (boss_area_d != math.inf
                          and boss_area_d <= _BOSS_AREA_INSIDE_M)
-        if (boss_present is not None and boss_present_declared
+        # The hold also covers a boss the DATA names by id when the zone did
+        # not declare one this tick (an unresolved interior map id): a
+        # dungeon's own boss is held while the player is still outside the
+        # boss-clear radius, even with no trash near. The radius keeps a
+        # boss at melee range engaging at once, as before. Rift boss ids
+        # never qualify (`is_dungeon_boss_id` excludes rift rows), so rift
+        # engagement is unchanged.
+        clear_rng = float(getattr(self, "boss_clear_range", 30.0) or 0.0)
+        if (boss_present is not None
                 and tick.in_instance_now and pxyz
-                and (nearest_trash_d < boss_present_d or not in_boss_arena)):
+                and (nearest_trash_d < boss_present_d or not in_boss_arena)
+                and (boss_present_declared
+                     or (boss_present_known_dungeon
+                         and not boss_present_declared
+                         and boss_present_d > clear_rng))):
             boss_present = None
+        # The uncertainty flag now describes the PICKED boss, not the last
+        # foe scanned: a variant scanned after the candidate used to clear
+        # the hold the candidate needed (live 2026-12-13), and one scanned
+        # before it blocked a boss that should have engaged.
+        self._boss_claim_uncertain = bool(boss_present_uncertain)
 
         # Boss-corpse suppression: right after a fight ends, the despawning
         # corpse (or a lingering second boss-tagged entity — staged next
@@ -1278,6 +1334,10 @@ class DpsTrackerTick:
         if foe is not None:
             self.boss_session.target_hp = foe[0]
             self.boss_session.target_max_hp = max(self.boss_session.target_max_hp, foe[0])
+            # Latch the low HERE, on the scan that sees the boss alive: the
+            # tick that would read hp <= 0 may be the one after the corpse is
+            # already gone, and a fact read once must not be lost with it.
+            self.boss_session.latch_target_hp(foe[0])
             if foe[1]:
                 self.boss_session.target_name = foe[1]
             self._boss_last_seen = now
@@ -1415,7 +1475,16 @@ class DpsTrackerTick:
         if not (self.in_boss_fight and self.boss_session.group_damage > 0):
             return
         foe = tick.current_foes.get(self.boss_session.target_addr)
-        killed = self._boss_kill_pending and (now - self._boss_kill_pending <= BOSS_KILL_GRACE_S)
+        # The kill is decided from THREE facts, and each one names itself in
+        # the outcome line below: the death line's grace window, the lowest HP
+        # this pull ever read, and (in the dead-foe arm) the live read itself.
+        pending = bool(self._boss_kill_pending
+                       and (now - self._boss_kill_pending) <= BOSS_KILL_GRACE_S)
+        low = self.boss_session.target_hp_low
+        hp_kill = low is not None and low <= 0.0
+        killed = pending or hp_kill
+        source = ("death-line" if pending
+                  else "hp-read" if hp_kill else "none")
         if foe is not None and foe[0] > 0:
             # Alive and still in the scene, so neither the kill nor the
             # despawn arm below can fire - and `_auto_pause_lull` returns
@@ -1446,7 +1515,9 @@ class DpsTrackerTick:
             # later, because a personal best that quietly counted wipes would be
             # worse than no record at all (see `boss_killed`).
             self.boss_session.boss_killed = True
-            self._end_boss_fight("Boss Defeated")
+            self.boss_session.latch_target_hp(foe[0])
+            self._end_boss_fight("Boss Defeated", killed=True,
+                                 source=("death-line" if pending else "hp-read"))
         elif foe is None:
             idle = now - max(self.boss_session.last_event_time,
                              self._boss_last_seen or 0.0)
@@ -1458,7 +1529,10 @@ class DpsTrackerTick:
                     or (game_confirmed and idle >= BOSS_IDLE_AUX_S):
                 if killed:
                     self.boss_session.boss_killed = True
-                self._end_boss_fight("Boss Defeated" if killed else "Boss Fight")
+                # A boss already gone from the scene: the low HP read is the
+                # only kill evidence this arm has, and it is kept.
+                self._end_boss_fight("Boss Defeated" if killed else "Boss Fight",
+                                     killed=killed, source=source)
 
     def _auto_pause_lull(self, tick, now) -> None:
         """Split the trash run into PACKS on the game's combat flag.

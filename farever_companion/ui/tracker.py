@@ -18,9 +18,18 @@ from PySide6 import QtCore, QtWidgets
 
 from .nav_needle import LEVEL_DZ, NeedleOverlay
 from ..config.model import LAST_DEATH_CLEAR_RANGE
-from ..core import game_state
+from ..core import chest_resolver, game_state
 from ..data import names
 from ..geo import nav, orbs as geo_orbs
+
+def _dev_track_clear_log(line: str) -> None:
+    """Dev start only: one [chest-track] CLEAR line (dev_line).
+
+    Shared by every `clear()` so one line names the reason and where it
+    came from. Never raises - a log failure must not break tracking."""
+    from ..runtime import crash_log
+    crash_log.dev_line("chest-track", f"CLEAR {line}")
+
 
 TICK_MS = 33
 ARRIVE = 4.0          # world units = "you are here" (matches nav_needle)
@@ -57,6 +66,39 @@ WAYPOINT_KINDS = frozenset({"pos", "chest", "chest_orb", "recipe", "dungeon",
 # kind of its own, plus a respawn point (which the HUD files as static too).
 STATIC_ALIAS_KINDS = (WAYPOINT_KINDS | {"respawn"}) - {"chest", "chest_orb",
                                                        "recipe", "death"}
+
+
+def track_id_part(key) -> str:
+    """The trailing id of a tracker key ('coords|label|id'), else ''.
+
+    A plain chest click and a burst-orb click both ride kind "chest"
+    (tracker.track files chest_orb under chest), so ONLY this id part can
+    tell them apart. The coords and label parts must never be read: a
+    chest row's id (W1_..._ChestOrb_12) contains the token "chestorb",
+    and its label reads "Chest Orb 12" - a token search over the whole
+    key called a plain chest a goldorb ("Chest Orb 12 1" waypoint before
+    the chest was ever opened).
+    """
+    parts = str(key or "").split("|")
+    return parts[-1] if len(parts) >= 3 else ""
+
+
+def is_goldorb_track_key(key) -> bool:
+    """True when a tracked key's OWN id is a burst/start orb (a child).
+
+    Judged on the id part only, by the one ring-fenced classifier
+    (core/chest_resolver.is_event_orb_id, not edited here). A bare base id
+    (..._ChestOrb_12) and an end-chest id (..._ChestOrb_12_Chest_1) are
+    False: a plain chest tracks as a chest. A real child
+    (..._ChestOrb_12_Orb_1) is True. A key with no id part (an old
+    two-part waypoint) stays a chest.
+
+    It lives here, beside the key format it parses (`track` stores that
+    format), so the entity HUD and the minimap share one classifier.
+    """
+    tid = track_id_part(key)
+    return bool(tid) and chest_resolver.is_event_orb_id(tid)
+
 # Gather Assist: a target that is not one node but the NEXT one.
 #
 # The candidates are the LIVE scene walk (`model.gatherables()`), which is the
@@ -157,8 +199,20 @@ class TrackController(QtCore.QObject):
         self._rect_at = 0.0
         self._gather_pick = None              # last harvest-loop pick (hysteresis)
         self._gather_name = ""                # its display name (HUD row highlight)
+        # Every burst orb of a chest open in this session, one entry each:
+        # the Entity HUD GOLD ORBS group draws one row per entry, so a chest
+        # shows THREE orbs (own spot, own distance), never one. The group
+        # tick publishes this list; it is session state, never saved.
+        self.group_children: list[dict] = []
         self._timer = QtCore.QTimer(self)
         self._timer.timeout.connect(self._tick)
+
+    def set_group_children(self, children) -> None:
+        """Replace the burst-orb marker list (one waypoint marker each)."""
+        new = [dict(c) for c in (children or []) if isinstance(c, dict)]
+        if new != self.group_children:
+            self.group_children = new
+            self.changed.emit()
 
     # --- lifecycle ---------------------------------------------------------
     def set_model(self, model) -> None:
@@ -166,6 +220,7 @@ class TrackController(QtCore.QObject):
         self.model = model
         if model is None:
             self._timer.stop()
+            self.set_group_children([])      # markers belong to the session
             if self._needle is not None:
                 self._needle.hide()
         elif self.s.track_kind and self.s.track_id:
@@ -224,9 +279,29 @@ class TrackController(QtCore.QObject):
             
         return False
 
+    def is_tracked_instance(self, kind: str, key: str | None, addr=None) -> bool:
+        """True when this live instance is the one the needle follows.
+
+        `is_tracked` answers per type (a row badge). A unit id can have many
+        live instances, so on-screen labels and map pins ask the INSTANCE
+        question: only the locked instance may wear the mark.
+        """
+        if not self.is_tracked(kind, key):
+            return False
+        tk = "unit" if kind == "enemy" else kind
+        if tk in ("unit", "hero") and addr is not None:
+            locked = self._lock_addr
+            if locked is None:
+                locked = self.tracked_instance_addr(tk, key)
+            return locked is not None and addr == locked
+        return True
+
     def toggle(self, kind: str, key: str, addr=None) -> None:
-        if self.is_tracked(kind, key) and (addr is None or self._lock_addr == addr):
-            self.clear()
+        cur = self._lock_addr
+        if addr is not None and cur is None and kind in ("unit", "hero"):
+            cur = self.tracked_instance_addr(kind, key)
+        if self.is_tracked(kind, key) and (addr is None or cur == addr):
+            self.clear(reason="toggle-off")
         else:
             self.track(kind, key)
             # Seed the lock immediately so the HUD badge appears on the clicked
@@ -259,7 +334,10 @@ class TrackController(QtCore.QObject):
             self._start()
         self.changed.emit()
 
-    def clear(self) -> None:
+    def clear(self, reason: str = "unspecified") -> None:
+        _dev_track_clear_log(
+            f"reason={reason} kind={getattr(self.s, 'track_kind', '') or ''} "
+            f"target={getattr(self.s, 'track_id', '') or ''}")
         self.s.track_kind = self.s.track_id = ""
         if hasattr(self.s, "gather_assist"):
             self.s.gather_assist = False
@@ -278,6 +356,71 @@ class TrackController(QtCore.QObject):
     def locked_addr(self) -> int | None:
         """The live unit instance the needle is locked on (see _target)."""
         return self._lock_addr
+
+    def tracked_instance_addr(self, kind: str, key: str | None) -> int | None:
+        """The live instance address a unit/hero target points at, or None.
+
+        One answer for every surface: the needle aims at it, the minimap rings
+        it and draws the line to it, and the HUD row reads its distance.
+        Resolves with the needle's own pick rule even while the needle timer
+        is off (show_compass false), so a hidden needle cannot let a map
+        look-alike take the mark.
+        """
+        if not key or self.model is None:
+            return None
+        tk = "unit" if kind == "enemy" else kind
+        if tk not in ("unit", "hero"):
+            return None
+        if getattr(self.s, "track_kind", "") != tk \
+                or str(getattr(self.s, "track_id", "") or "") != str(key):
+            return None
+        try:
+            units = self.model.units()
+        except Exception:
+            return None
+        player_addr = getattr(self.model, "player_addr", None)
+        cands = [e for e in units
+                 if getattr(e, "unit_id", None) == key
+                 and (tk != "hero" or getattr(e, "addr", None) != player_addr)]
+        if not cands:
+            return None
+        try:
+            xyz = self.model.player_xyz()
+        except Exception:
+            xyz = None
+        return self._pick_unit_instance(cands, xyz).addr
+
+    def tracked_gather_node(self, key: str | None = None):
+        """The gatherable node the needle follows, as (x, y, z, label) or None.
+
+        A tracked gatherable is a TYPE (`gather` + display name), the gather
+        loop (`GATHER_NEXT`), or a fixed coordinate (`x,y,z|label|id`).
+        `_next_gatherable` picks ONE live node each tick with the same 1.25x
+        hysteresis as a unit lock; the minimap halo and the Entity HUD row
+        read that pick, so they name the node the needle is on instead of
+        every node of the type. Resolves while the needle timer is off.
+        """
+        if self.model is None:
+            return None
+        tk = getattr(self.s, "track_kind", "")
+        tid = str(getattr(self.s, "track_id", "") or "")
+        if tk != "gather" or not tid:
+            return None
+        if "|" in tid:
+            try:
+                parts = tid.split("|")
+                coords = (float(v) for v in parts[0].split(","))
+                x, y, z = coords
+            except (ValueError, StopIteration):
+                return None
+            label = parts[1] if len(parts) > 1 else ""
+            return (x, y, z, label)
+        if key is not None and tid != GATHER_NEXT and tid != key:
+            return None
+        tgt = self._next_gatherable(None if tid == GATHER_NEXT else tid)
+        if not tgt or tgt[0] == "searching":
+            return None
+        return tgt
 
     def set_opacity(self, value: float) -> None:
         if self._needle is not None:
@@ -324,13 +467,53 @@ class TrackController(QtCore.QObject):
         """
         return self._in_instance() != self._track_in_instance
 
+    def _tracked_child_in_group(self, key) -> bool:
+        """True when the tracked key's own id is a burst child still held
+        in a saved chest-orb group for the attached profile. Judged on
+        the id part only (coords/label never read - a chest base carries
+        the token "chestorb"). Never raises."""
+        tid = track_id_part(key)
+        if not tid:
+            return False
+        try:
+            from ..core.chest_resolver import is_event_orb_id
+            if not is_event_orb_id(tid):
+                return False
+        except Exception:
+            return False
+        fn = getattr(self.s, "get_chest_orb_groups", None)
+        if not callable(fn):
+            return False
+        profile = None
+        try:
+            if self.model is not None:
+                profile = self.model.player_profile()
+        except Exception:
+            profile = None
+        try:
+            groups = fn(profile) or {}
+        except Exception:
+            return False
+        for kids in groups.values():
+            for k in kids or []:
+                if isinstance(k, dict) and k.get("id") == tid:
+                    return True
+        return False
+
     def _target(self):
         """(x, y, z, label) of the current target, or (None, label) shapes:
         returns None when the target is gone for good, ('searching', label)
         when a tracked unit just isn't in the loaded scene right now."""
         kind, key = self.s.track_kind, self.s.track_id
         if self._fixed_waypoint(kind, key) and self._space_changed():
-            return None
+            # A burst child still held in its saved group stays a valid
+            # target: it was tracked in THIS space (a hand pick on its
+            # row), and a space read that disagrees must not drop a child that
+            # still exists in its group (2026-12-11 run.log).
+            if self._tracked_child_in_group(key):
+                pass
+            else:
+                return None
         if kind == "orb":
             o = geo_orbs.by_id().get(key)
             if o is None:
@@ -357,7 +540,14 @@ class TrackController(QtCore.QObject):
                 # done its job (and the HUD row drops via `changed`), same as
                 # gatherables clear on pickup. The distance is the kind's own,
                 # because a corpse clears much further out than a waypoint.
-                clear_at = ARRIVE_CLEAR_DIST.get(kind)
+                # A grouped burst child must not be arrival-cleared by the
+                # needle's gone check either: "arrived" needs the live orb
+                # too. While its group still holds it, keep pointing at the
+                # saved spot; the group tick prunes it when collected.
+                if self._tracked_child_in_group(key):
+                    clear_at = None
+                else:
+                    clear_at = ARRIVE_CLEAR_DIST.get(kind)
                 if clear_at is not None:
                     pxyz = self.model.player_xyz()
                     if pxyz is not None and math.hypot(x - pxyz[0], y - pxyz[1]) <= clear_at:
@@ -445,7 +635,7 @@ class TrackController(QtCore.QObject):
                 show_spark = getattr(self.s, "show_spark_mobs", False) or getattr(self.s, "minimap_spark_mobs", False)
 
                 if key in hidden_units and not (is_spark and show_spark):
-                    self.clear()
+                    self.clear(reason="unit-hidden")
                     return None
             label = names.unit_name(key) or key
             xyz = self.model.player_xyz()
@@ -459,7 +649,7 @@ class TrackController(QtCore.QObject):
                     from ..data import collections as col
                     comp_ids = set(r["id"] for r in col.items("companions"))
                     if key in comp_ids:
-                        self.clear()
+                        self.clear(reason="companion-gone")
                         return None
                 # Inside a dungeon/rift, allow up to 90s (1.5m) for boss intermissions/transitions;
                 # in the open world, keep a 3s grace for dead/despawned mobs.
@@ -472,27 +662,35 @@ class TrackController(QtCore.QObject):
                     self._miss_since = now
                 elif now - since >= limit:
                     self._miss_since = None
-                    self.clear()
+                    self.clear(reason="unit-missing-timeout")
                     return None
                 return ("searching", label)
             self._miss_since = None
-            if xyz is None:
-                e = cands[0]
-            else:
-                # If explicit unit instance was clicked (hard lock), stay locked on it
-                hard_locked = next((c for c in cands if c.addr == self._lock_addr), None) if self._hard_lock else None
-                if hard_locked is not None:
-                    e = hard_locked
-                else:
-                    e = min(cands, key=lambda e: e.dist(*xyz))
-                    # hysteresis: stay locked on the current instance unless a
-                    # clearly closer one appears, so near-ties don't flip the needle
-                    cur = next((c for c in cands if c.addr == self._lock_addr), None)
-                    if cur is not None and cur.dist(*xyz) <= e.dist(*xyz) * 1.25:
-                        e = cur
-            self._lock_addr = e.addr
+            e = self._pick_unit_instance(cands, xyz)
             return (e.x, e.y, e.z, label)
         return None
+
+    def _pick_unit_instance(self, cands, xyz):
+        """The instance of a tracked unit/hero that the needle points at.
+
+        An explicit click (hard lock) stays on that instance; otherwise the
+        nearest wins, and the current lock survives a near tie (1.25x) so two
+        equally close mobs do not flap the needle.
+        """
+        if xyz is None:
+            e = cands[0]
+        else:
+            hard_locked = (next((c for c in cands if c.addr == self._lock_addr), None)
+                           if self._hard_lock else None)
+            if hard_locked is not None:
+                e = hard_locked
+            else:
+                e = min(cands, key=lambda c: c.dist(*xyz))
+                cur = next((c for c in cands if c.addr == self._lock_addr), None)
+                if cur is not None and cur.dist(*xyz) <= e.dist(*xyz) * 1.25:
+                    e = cur
+        self._lock_addr = e.addr
+        return e
 
     def _next_gatherable(self, only_name: str | None = None):
         """Nearest gatherable to walk to: an ENABLED type, or `only_name`.
@@ -599,7 +797,7 @@ class TrackController(QtCore.QObject):
             return
         tgt = self._target()
         if tgt is None:
-            self.clear()
+            self.clear(reason="needle-target-gone")
             return
         xyz = m.player_xyz()
         searching = tgt[0] == "searching"
@@ -653,10 +851,7 @@ class TrackController(QtCore.QObject):
         px, py, pz = xyz
 
         def scr(wx, wy, wz):
-            p = nav.project(M, wx, wy, wz)
-            if p is None:
-                return None
-            return ((p[0] + 1) / 2 * rw, (1 - p[1]) / 2 * rh)
+            return nav.needle_xy(M, wx, wy, wz, rw, rh)
 
         ring = []
         for i in range(16):
@@ -667,6 +862,7 @@ class TrackController(QtCore.QObject):
             ring.append(pt)
 
         head = tail = None
+        track = None
         if searching:
             dist, dz, label = -1.0, 0.0, tgt[1]
         else:
@@ -692,7 +888,26 @@ class TrackController(QtCore.QObject):
                     scr(px - ux * N_BASE - nx * N_TAIL_W, py - uy * N_BASE - ny * N_TAIL_W, pz - N_BASE * slope),
                 ]
                 if any(p is None for p in head) or any(p is None for p in tail):
-                    return False
+                    if not getattr(self.s, "compass_track_line", False):
+                        return False
+                    # Track line on: needle points past the camera plane
+                    # cannot be drawn, so drop the needle for this tick -
+                    # but keep going, so the clamped track line below
+                    # still draws instead of the centred legacy fallback.
+                    head = tail = None
+        # The source-run track line (Settings.compass_track_line): the
+        # player's own ground point and the target's, both projected through
+        # this camera, so the needle can join them. Computing it here is what
+        # keeps the line on the ground the needle already lies on.
+        if (track is None and not searching and dist > ARRIVE
+                and getattr(self.s, "compass_track_line", False)):
+            # `nav.needle_xy` for the player (in front of the camera);
+            # `nav.clamped_target_xy` for the target, whose behind-camera
+            # flip and edge clamp live with the other projection math.
+            here = nav.needle_xy(M, px, py, pz, rw, rh)
+            there = nav.clamped_target_xy(M, tx, ty, tz, rw, rh)
+            if here is not None and there is not None:
+                track = (here, there)
         # window covers the game client area; coords above are window-local
         n = self._needle
         if (n.x(), n.y(), n.width(), n.height()) != (rx, ry, rw, rh):
@@ -700,5 +915,6 @@ class TrackController(QtCore.QObject):
         all_pts = ring + (head or []) + (tail or [])
         text_xy = (sum(p[0] for p in ring) / len(ring),
                    max(p[1] for p in all_pts) + 6)
-        n.set_scene(head, tail, ring, text_xy, dist, dz, label)
+        n.set_scene(head, tail, ring, text_xy, dist, dz, label,
+                    track_line=track)
         return True

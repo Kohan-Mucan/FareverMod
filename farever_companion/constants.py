@@ -7,7 +7,7 @@ feature flags.
 from __future__ import annotations
 
 # --- Branding & Versioning -------------------------------------------------
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 APP_NAME = "FareverMod"
 
 
@@ -45,9 +45,9 @@ NA_DATA_OFF = 0x18   # NativeArray data (8B object pointers)
 # --- Combat Bridge HashLink Function Indexes (functions_ptrs[]) ----------
 # In HashLink VM bytecode, every method call is dispatched through functions_ptrs[findex].
 # These findexes are resolved from hlboot.dat analysis and hooked by dps_bridge.
-HL_FINDEX_INFLICT_DAMAGE = 13005     # ent.Unit.onInflictDamage(dealer, dr)
-HL_FINDEX_PLAY_HIT_HEAL_FX = 12886   # ent.Unit.playHitHealFX(target, hitData)
-HL_FINDEX_SET_HEALTH = 20598        # ent.UnitAttributes.set_health(val)
+HL_FINDEX_INFLICT_DAMAGE = 13065     # ent.Unit.onInflictDamage(dealer, dr)
+HL_FINDEX_PLAY_HIT_HEAL_FX = 12944   # ent.Unit.playHitHealFX(target, hitData)
+HL_FINDEX_SET_HEALTH = 20669        # ent.UnitAttributes.set_health(val)
 # st.Player.notifyUnitKilled__impl(this : st.Player, unitId : String) — a
 # client-side per-death notification carrying ONLY the killed unit's id
 # (no killer / no DamageResult), which confirms a boss defeat host-side by uid.
@@ -57,7 +57,7 @@ HL_FINDEX_SET_HEALTH = 20598        # ent.UnitAttributes.set_health(val)
 # ent.Foe.onDie fired in the same millisecond. The death hook now reads the
 # dying unit's own id and sends the identical uid-only payload. Kept as the
 # documented findex for this function; nothing reads it.
-HL_FINDEX_NOTIFY_KILLED = 45985      # st.Player.notifyUnitKilled__impl(this, unitId)
+HL_FINDEX_NOTIFY_KILLED = 46177      # st.Player.notifyUnitKilled__impl(this, unitId)
 
 # The game-side name per armed findex: the DLL reports the method it armed
 # (`onInflictDamage findex 4932 -> OK`) but never the type it belongs to, and
@@ -72,10 +72,10 @@ HL_FINDEX_NAMES = {
 }
 
 # Static anchors in fmt.hdll to locate functions_ptrs table
-HL_ANCHOR_JPG_DECODE = 51826        # fmt_jpg_decode
-HL_ANCHOR_PNG_DECODE = 51827        # fmt_png_decode
-HL_ANCHOR_INFLATE_INIT = 51830      # fmt_inflate_init
-HL_ANCHOR_INFLATE_BUF = 51831       # fmt_inflate_buffer
+HL_ANCHOR_JPG_DECODE = 52171        # fmt_jpg_decode
+HL_ANCHOR_PNG_DECODE = 52172        # fmt_png_decode
+HL_ANCHOR_INFLATE_INIT = 52175      # fmt_inflate_init
+HL_ANCHOR_INFLATE_BUF = 52176       # fmt_inflate_buffer
 
 # --- GameObject / unit layout ----------------------------------------------
 # ent.Hero / ent.Foe / ent.interactible.* share the ent.GameObject layout, so
@@ -101,6 +101,11 @@ UNIT_BLOCK = 0x530
 # st.GameLayer arrays
 OFF_UNITS_ARR = 0x150
 OFF_ELEMS_ARR = 0x148
+# st.GameLayer.entities: world entities incl. activity objects placed outside
+# mainActivity (live 2026-12-18: Z4_Event / Snowflakes Realms holds
+# `st.activity.Snowball` here while mainActivity is null). Reflected as
+# "entities" first in Scene, this constant is the fallback.
+OFF_ENTITIES_ARR = 0x138
 OFF_WORLDEVENTS_ARR = 0x120
 OFF_MAIN_ACTIVITY = 0xf0
 OFF_CONFIG = 0xd0
@@ -434,7 +439,7 @@ OFF_SCENE_UNIT_ID = 0x20
 # Current Health (f64). Validated live 2026-05-25; reflected per attributes
 # type first since 2026-09-18 (attributes.health_offset) — same drift risk as
 # the element fields, now with the constant as calibrated fallback.
-OFF_HEALTH = 0xF0        # *Attributes + 0xF0 -> current Health (f64)
+OFF_HEALTH = 72        # *Attributes + 0xF0 -> current Health (f64)
 
 # --- st.Player struct ------------------------------------------------------
 OFF_PLAYER_NAME = 0xc0

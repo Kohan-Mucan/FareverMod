@@ -554,13 +554,15 @@ def test_the_encounter_combo_source_is_today_only(tmp_path, monkeypatch):
     assert old not in reads
 
 
-def test_a_trash_row_names_its_boss_from_the_sessions(tmp_path):
-    """A trash pull's row says which boss it ran to, read off the SESSIONS.
+def test_a_trash_row_is_named_by_its_dungeon(tmp_path):
+    """A trash pull's row says its DUNGEON, looked up from the boss it ran to.
 
     The old layout glued `<Dungeon> - <Boss>` into the FILENAME and parsed it
     back out. The clean layout carries the boss on each trash session
-    (`boss_label`); the index surfaces it without opening the log, and the
-    dungeon is no longer a tracked fact (there is no dungeon field anywhere).
+    (`boss_label`); the index looks that name up in the shipped dungeon data
+    (boss names and their mobs) and surfaces the dungeon, so a trash run reads
+    "Mine Estrone", not a boss name. A label the data cannot place keeps the
+    name it already had.
     """
     import farever_companion.ui.combat.history_index as hi
 
@@ -572,10 +574,10 @@ def test_a_trash_row_names_its_boss_from_the_sessions(tmp_path):
     rows = [r for r in hi.scan_history_dir(tmp_path) if r["kind"] == "trash"]
     assert len(rows) == 1
     row = rows[0]
-    assert row["boss"] == "Reblochonk"
+    assert row["name"] == "Mine Estrone"      # the dungeon names the run
+    assert row["boss"] == "Reblochonk"        # the boss it ran to, searchable
     assert row["dungeon"] == ""
     assert row["char"] == "Kartik Warrior A1b2"
-    assert row["name"] == "Trash pulls"
 
 
 # --- the per-log sidecar: the collapsed row and the records are read-free ----
@@ -1835,3 +1837,150 @@ def test_a_rift_log_draws_no_difficulty_chip(tmp_path, monkeypatch):
     other = next(txt for txt in (r[0] for r in rows) if any("Ratsar" in t for t in txt))
     assert "UNKNOWN" not in rift
     assert "UNKNOWN" in other
+
+
+# --- whose fight is it ------------------------------------------------------
+
+def _fight_for(who: str, start: float) -> dict:
+    """One archived boss fight fought by `who`."""
+    f = _fight(start=start, name="Boss Fight")
+    f["players"] = [{"name": f"{who} (You)", "is_me": True,
+                     "hero_class": "Warrior", "total_damage": 500.0}]
+    return f
+
+
+def test_the_fights_list_shows_only_the_loaded_characters_fights(tmp_path,
+                                                               monkeypatch):
+    """A fight belongs to the character that fought it.
+
+    Live report: a fight row wore another character's name, and the list mixed
+    two characters' fights, so the real fight had to be hunted for. The owner
+    is read off each FIGHT (its own `me` row, never the file's first row), and
+    the list is scoped to the character loaded today.
+    """
+    from types import SimpleNamespace
+    from PySide6 import QtWidgets
+
+    day = tmp_path / "2026-12"
+    # One boss log shared by two characters, plus a log only Mira has.
+    _write_log(day, "King Ratsar.json.gz",
+               [_fight_for("Kartik", 1000.0), _fight_for("Mira", 2000.0)])
+    _write_log(day, "Crystalline Crab.json.gz", [_fight_for("Mira", 3000.0)])
+
+    host = _fights_host(tmp_path, monkeypatch)
+    host.model = SimpleNamespace(character_name="Kartik")
+    host._render_past_fights()
+    assert {Path(p).name for p in _drawn_paths(host)} == {"King Ratsar.json.gz"}
+
+    host._toggle_log_row(host._cp_log_rows[0])
+    labels = [lbl.text() for w in _visible_fight_rows(host)
+              for lbl in w.findChildren(QtWidgets.QLabel)]
+    assert "[Kartik]" in labels, labels
+    assert "[Mira]" not in labels, labels
+
+    # The same shared log read as Mira: only her fight, under her own name.
+    host2 = _fights_host(tmp_path, monkeypatch)
+    host2.model = SimpleNamespace(character_name="Mira")
+    host2._render_past_fights()
+    assert {Path(p).name for p in _drawn_paths(host2)} == {
+        "King Ratsar.json.gz", "Crystalline Crab.json.gz"}
+    entry = next(e for e in host2._cp_log_rows
+                 if Path(e["row"]["path"]).name == "King Ratsar.json.gz")
+    host2._toggle_log_row(entry)
+    labels2 = [lbl.text() for w in _visible_fight_rows(host2)
+               for lbl in w.findChildren(QtWidgets.QLabel)]
+    assert "[Mira]" in labels2, labels2
+    assert "[Kartik]" not in labels2, labels2
+
+
+# --- Fights v2 -------------------------------------------------------------
+
+def test_fights_v2_groups_one_bosses_fights_by_their_own_character(tmp_path):
+    """A boss with two characters' pulls shows both, each under its own name.
+
+    The owner is read off each FIGHT (its `is_me` row), so a log shared by two
+    characters keeps every pull where it belongs - never the loaded character,
+    never the file's first character.
+    """
+    from farever_companion.ui.combat import scan_history_dir
+    from farever_companion.ui.pages.combat_fights_v2 import (boss_entries,
+                                                             group_by_char)
+
+    day = tmp_path / "2026-12"
+    _write_log(day, "King Ratsar.json.gz",
+               [_fight_for("Kartik", 1000.0), _fight_for("Mira", 2000.0),
+                _fight_for("Kartik", 3000.0)])
+
+    entries = boss_entries(scan_history_dir(tmp_path))
+    assert len(entries) == 1
+    groups = group_by_char(entries[0]["fights"])
+    assert {who: len(rows) for who, rows in groups} == {"Kartik": 2,
+                                                        "Mira": 1}
+    assert entries[0]["chars"][0][0] == "Kartik"
+    # Every fight keeps the owner it was filed with, numbered oldest first.
+    assert [(f["char"], f["time"], f["n"]) for f in entries[0]["fights"]] == [
+        ("Kartik", 1000.0, 1), ("Mira", 2000.0, 2), ("Kartik", 3000.0, 3)]
+
+
+def test_the_by_character_box_names_each_characters_dps():
+    """The box reads (character, dps) pairs, biggest first.
+
+    The rate is each character's own damage over its own fight time, so a
+    character who joined one pull is not diluted by the other's duration.
+    """
+    from PySide6 import QtWidgets
+    from farever_companion.ui.pages.combat_fights_v2 import (build_char_dps_box,
+                                                             char_dps_text,
+                                                             char_rates)
+    QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    fights = [{"char": "Kohan", "dmg": 5500.0, "duration": 20.0},
+              {"char": "Kartik", "dmg": 1220.0, "duration": 10.0}]
+    assert char_rates(fights) == [("Kohan", pytest.approx(275.0)),
+                                  ("Kartik", pytest.approx(122.0))]
+
+    box = build_char_dps_box()
+    box.body_label.setText(char_dps_text(char_rates(fights)))
+    assert box.body_label.objectName() == "FightsV2CharDpsBody"
+    assert box.body_label.text() == "Kohan 275 dps \u00b7 Kartik 122 dps"
+
+
+def test_clicking_a_boss_shows_that_boss_alone(tmp_path, monkeypatch):
+    """The left list is a selector: the right column answers for one boss.
+
+    It used to draw every boss in turn and scroll to the clicked one, so a
+    click looked like it changed nothing and the answer sat under every other
+    boss (live 2026-12-12: "clicking a boss on the left why is it the full list
+    of every dungeon on the right").
+    """
+    from PySide6 import QtWidgets
+    import farever_companion.ui.pages.combat_fights_v2 as v2
+
+    QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    monkeypatch.setattr(v2, "dps_dir", lambda: tmp_path)
+    day = tmp_path / "2026-12"
+    _write_log(day, "King Ratsar.json.gz",
+               [_fight(start=1000.0, name="King Ratsar")])
+    _write_log(day, "Yet'Iri Anri.json.gz",
+               [_fight(start=2000.0, name="Yet'Iri Anri",
+                       target="\U0001f451 Yet'Iri Anri")])
+
+    class _Host(v2.CombatFightsV2Mixin):
+        pass
+
+    host = _Host()
+    host._build_fights_v2_view()
+    host._render_fights_v2(force=True)
+
+    def headings():
+        return [f.findChild(QtWidgets.QLabel).text()
+                for f in host.cp_f2_body.findChildren(QtWidgets.QFrame,
+                                                      "FightsV2Section")]
+
+    assert host.cp_f2_list.count() == 2
+    # The list names every boss; the column draws only the first one.
+    assert headings() == ["King Ratsar"]
+
+    host.cp_f2_list.setCurrentRow(1)
+    QtWidgets.QApplication.processEvents()
+    assert headings() == ["Yet'Iri Anri"]

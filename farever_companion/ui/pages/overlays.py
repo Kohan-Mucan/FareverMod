@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from PySide6 import QtCore, QtWidgets
 from .. import theme
+from ...config import dev_launch
 from ...data import icons
 from .. import components as C
 from ..overlay_manager import dev_scanner_available
@@ -110,6 +111,27 @@ class OverlaysPageMixin:
                 card.toggled.connect(self._set_show_compass)
                 card.set_checked_silent(self.s.show_compass)
                 self.compass_toggle = card
+                if dev_launch():
+                    # Developer aid (Run.bat / run-log.bat): the minimap's
+                    # dashed track line, on the compass needle. Added in a
+                    # source run only, so a release build never grows the pill.
+                    line_btn = QtWidgets.QPushButton("Track Line")
+                    line_btn.setCheckable(True)
+                    line_btn.setChecked(bool(getattr(self.s, "compass_track_line", False)))
+                    line_btn.setCursor(QtCore.Qt.PointingHandCursor)
+                    line_btn.setFixedHeight(24)
+                    line_btn.setStyleSheet(
+                        "QPushButton {"
+                        f" background: transparent; border: 1px solid {theme.BORDER};"
+                        f" border-radius: 4px; padding: 3px 8px; color: {theme.MUTED};"
+                        " font-size: 11px; font-weight: 600; }"
+                        f" QPushButton:hover {{ color: {theme.TEXT}; }}"
+                        f" QPushButton:checked {{ color: {theme.TEXT};"
+                        f" border-color: {theme.ACCENT}; }}")
+                    line_btn.toggled.connect(self._set_compass_track_line)
+                    if not card.add_option_widget(line_btn):
+                        card.layout().addWidget(line_btn, 0, QtCore.Qt.AlignRight)
+                    self.compass_line_toggle = line_btn
             else:
                 card.toggled.connect(
                     lambda on, k=key: self._on_overlay_open_toggled(k, on))
@@ -307,7 +329,7 @@ class OverlaysPageMixin:
             if tracker.model is not None and tracker.s.track_kind and tracker.s.track_id:
                 tracker._start()
         else:
-            tracker.clear()
+            tracker.clear(reason="overlay-off")
         
         # Synchronize toggles on both pages if loaded
         for t in (getattr(self, "compass_toggle", None), getattr(self, "entity_compass_toggle", None)):
@@ -315,6 +337,19 @@ class OverlaysPageMixin:
                 t.blockSignals(True)
                 t.setChecked(on)
                 t.blockSignals(False)
+
+    def _set_compass_track_line(self, on: bool) -> None:
+        """Developer cue: the minimap's dashed track line, on the needle.
+
+        The setting is the whole switch - `TrackController._tick_projected`
+        reads it each tick and `NeedleOverlay` asks `dev_launch()` before it
+        paints, so a release build keeps the line out.
+        """
+        self._set("compass_track_line", on)
+        tracker = getattr(self.overlay_mgr, "tracker", None)
+        needle = getattr(tracker, "_needle", None)
+        if needle is not None:
+            needle.update()
 
     def _set_overlay_cards_enabled(self, on: bool):
         self.overlay_mgr.set_cards_enabled(on)

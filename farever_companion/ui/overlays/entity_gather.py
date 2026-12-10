@@ -7,6 +7,7 @@ budget) into a mixin so the overlay file stays small. Everything here mutates
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 import re
 from collections import defaultdict
@@ -16,27 +17,155 @@ from ...data import dungeons
 from ...core import chest_resolver, game_state
 from ...core.scene import is_discovered_beacon
 from ...geo import orbs as geo_orbs, pois as geo_pois, zones as geo_zones
-from ..tracker import WAYPOINT_KINDS
+from ..tracker import (WAYPOINT_KINDS, is_goldorb_track_key,
+                       track_id_part)
 from .entity_rows import _is_chest_orb_id
 from .last_death import LastDeathMixin
 
 
-# A chest_orb / TimerCollectRun orb tracked from the minimap is stored under
-# kind "chest" (tracker.track) with a position key, never a chest id. Those
-# tokens in the key are what tell the WAYPOINT row it is a goldorb.
-_GOLDORB_KEY_TOKENS = ("timercollectrun", "chestorb", "chest_orb")
+def _target_in_saved_group(settings, profile, key) -> bool:
+    """True when the tracked key's own id is a child still held in a
+    saved chest-orb group for this profile. Reads only the id part of
+    the key (never coords/label - see `track_id_part`); a settings
+    object with no group store reads as "not held". Never raises."""
+    tid = track_id_part(key)
+    if not tid or not is_goldorb_track_key(key):
+        return False
+    fn = getattr(settings, "get_chest_orb_groups", None)
+    if not callable(fn):
+        return False
+    try:
+        groups = fn(profile) or {}
+    except Exception:
+        return False
+    for kids in groups.values():
+        for k in kids or []:
+            if isinstance(k, dict) and k.get("id") == tid:
+                return True
+    return False
 
 
-def _is_goldorb_track(key) -> bool:
-    """True when a tracked chest key names a goldorb, not a chest."""
-    k = str(key).lower()
-    return "|" in k and any(t in k for t in _GOLDORB_KEY_TOKENS)
+def _dev_hud_log(line: str) -> None:
+    """Dev start only: one [entity-hud] line (crash_log.dev_line)."""
+    from ...runtime import crash_log
+    crash_log.dev_line("entity-hud", line)
+
+
+def one_row_per_activity(rows):
+    """ONE row per activity: a live end chest (`..._ChestOrb_13_Chest_1`) and
+    its own base (`..._ChestOrb_13`) are the same chest, so they collapse into
+    one row named for the base ("Chest Orb 13", never "Chest Orb 13 1").
+
+    No name list here decides this. The base name comes from the existing
+    classifiers: the resolver (`core/chest_resolver.activity_base_id`)
+    names an end chest's base (None for a bare base), and the groups module
+    (`core/chest_orb_groups.activity_base_id`) strips the same tail while
+    keeping the id spelling. Whether that base is an activity base comes
+    from the one ring-fenced orb test (`core/chest_resolver.is_event_orb_id`):
+    probing `<base>_Orb_1` is True only for activity bases, because only
+    they name orbs. A PLAIN zone chest (`W1_Siagarta_Chest_1`) has a plain
+    zone base: the probe is False, so it never folds and keeps its own
+    row - folding it would put every chest in the zone on one row named
+    "W 1 Siagarta" (the 2026-12-11 regression where the CHESTS group lost
+    its rows).
+
+    Order is kept (rows arrive nearest first), the base row keeps its own
+    spelling, and any fault returns the plain list: never raises.
+    """
+    try:
+        from ...core.chest_orb_groups import activity_base_id as _base_of
+
+        def _end_base(cid: str) -> str:
+            # A spawned orb is never an end chest. The resolver names the
+            # base (lowercase); the groups base keeps the spelling and
+            # must name the same base, else this is not a plain end chest.
+            # The base folds only when it is an activity base (probe).
+            if chest_resolver.is_event_orb_id(cid):
+                return ""
+            base = chest_resolver.activity_base_id(cid)
+            if not base:
+                return ""                 # a bare base or a plain chest
+            spelled = _base_of(cid)
+            if not spelled or spelled.casefold() != base:
+                return ""
+            if chest_resolver.is_event_orb_id(spelled + "_Orb_1"):
+                return spelled
+            return ""
+
+        plain = {(getattr(r, "chest_id", "") or "").casefold()
+                 for r in rows
+                 if not _end_base(getattr(r, "chest_id", "") or "")}
+        out, seen = [], set()
+        for r in rows:
+            cid = getattr(r, "chest_id", "") or ""
+            if not cid:
+                continue                      # a bad row is skipped
+            base = _end_base(cid)
+            if not base:
+                out.append(r)                 # plain chest: its own row
+                continue
+            key = base.casefold()
+            if key in plain or key in seen:
+                continue                      # the base row is already listed
+            seen.add(key)
+            out.append(r if base == cid else dataclasses.replace(r, chest_id=base))
+        return out
+    except Exception:
+        return list(rows)
+
+def gold_orb_rows(gold_orbs, xyz=None) -> list[dict]:
+    """One row per burst orb of an open chest: its own id, name and own
+    distance. An EMPTY list when there are no burst orbs - the GOLD ORBS
+    group is then absent (no header, no blank row), never an empty shell.
+    Never raises: a malformed entry is skipped."""
+    import math as _math
+    out = []
+    for c in gold_orbs or []:
+        if not isinstance(c, dict):
+            continue
+        try:
+            tx, ty, tz = float(c["x"]), float(c["y"]), float(c["z"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        cid = str(c.get("id") or "")
+        if not cid:
+            continue
+        d = None
+        if xyz:
+            try:
+                d = _math.hypot(tx - xyz[0], ty - xyz[1])
+            except (TypeError, ValueError, IndexError):
+                d = None
+        out.append({"id": cid,
+                    "label": c.get("label") or names.goldorb_label(cid),
+                    "x": tx, "y": ty, "z": tz, "dist": d})
+    return out
 
 
 class EntityGatherMixin(LastDeathMixin):
     """Provides `_refresh` and its data-collection helpers."""
 
+    # Class-level (not per-instance) {profile: orb ids seen glowing this
+    # session}: the overlay object can be rebuilt, the process cannot, and
+    # the glow memory must survive both. See _sync_done_state section 2.
+    _orb_glow_seen: dict = {}
+
     def _refresh(self):
+        """Guarded HUD refresh: a fault logs one line and shows the last
+        good list (review fix 6). Every caller - the 350 ms timer and
+        each direct tap/select/hide call - goes through here, so no
+        entry path can raise into the UI. The body only touches the
+        rendered lists after it has gathered fresh data, so a fault
+        mid-body leaves the on-screen list as it was."""
+        try:
+            self._refresh_body()
+        except Exception as exc:
+            try:
+                _dev_hud_log(f"REFRESH skipped reason={exc!r}")
+            except Exception:
+                pass
+
+    def _refresh_body(self):
         if self.model is None:
             return
         xyz = self.model.player_xyz()
@@ -44,12 +173,28 @@ class EntityGatherMixin(LastDeathMixin):
             return
 
         profile = self.model.player_profile()
-        # Base on the DISK file, never on possibly-stale/empty memory: a
-        # second instance (or a fresh Settings) that never loaded the profile
-        # must not sync-wipe a populated file to whatever the live scan sees
-        # (the partial-memory wipe). Refuse entirely when the disk holds data
-        # but our base is empty.
-        done_list = self.s.get_poi_done_authoritative(profile)
+        # Database lock cap (review fix 7): the profile flushes below
+        # run with instant=True - a busy database (profdb busy_timeout
+        # 5 s) fails the write at once instead of stalling this HUD
+        # refresh for seconds. The batch stays pending and the 1 Hz
+        # orb tick (the steady drumbeat) retries it, so nothing is
+        # lost and the HUD never waits on the lock.
+        # Character change: land the old character's pending batch now,
+        # so its file is current before play moves on.
+        try:
+            self.s.flush_profile_on_switch(profile, instant=True)
+        except Exception:
+            pass
+        # A queued batch whose 5-minute window closed is due by now:
+        # land it before basing this tick's sync on the list.
+        try:
+            self.s.flush_due_profile_writes(instant=True)
+        except Exception:
+            pass
+        # Memory copy (loaded from disk once per profile; see
+        # get_poi_done_memory). Refuse entirely when our base is
+        # empty while the disk file holds data (the wipe guard).
+        done_list = self.s.get_poi_done_memory(profile)
         if not self.s.sync_done_list_safe(profile, done_list):
             return
 
@@ -64,7 +209,7 @@ class EntityGatherMixin(LastDeathMixin):
                 if self._tracker is not None:
                     self._tracker.blockSignals(True)
                     try:
-                        self._tracker.clear()
+                        self._tracker.clear(reason="dungeon-transition")
                     finally:
                         self._tracker.blockSignals(False)
                 self._sel = None
@@ -120,7 +265,7 @@ class EntityGatherMixin(LastDeathMixin):
         self.death_box.hide()
         tr = getattr(self, "_tracker", None)
         if tr is not None and self.s.track_kind == "death":
-            tr.clear()
+            tr.clear(reason="last-death-gone")
 
     def _track_last_death(self, zone_id, xyz=None) -> None:
         """The corpse spot the minimap's skull marks, remembered only while
@@ -234,7 +379,8 @@ class EntityGatherMixin(LastDeathMixin):
             pa = getattr(self.model, "player_addr", 0) or 0
             if pa and not any(getattr(e, "addr", 0) == pa for e, _d in self._group_members):
                 me = next((e for e in self.model.units()
-                           if e.is_hero and e.addr == pa), None)
+                           if e.is_hero and e.addr == pa
+                           and not udata.is_codex_unit(e.unit_id)), None)
                 if me is not None:
                     self._group_members.insert(0, (me, 0.0))
         # Members in another zone have no scene entity, so the list above can
@@ -248,6 +394,12 @@ class EntityGatherMixin(LastDeathMixin):
             if self.s.show_companions else []
         self._orbs = self._ranked_orbs(xyz, profile, player_zone=None, max_dist=eff_max_dist) if self.s.show_orbs else []
         self._static_pois = []
+        # The burst orbs of an open chest are their OWN group in the HUD
+        # (GOLD ORBS), not rows inside WAYPOINT: one row per orb, each
+        # with its own distance. Empty means the group is not shown.
+        self._gold_orbs = gold_orb_rows(
+            getattr(self._tracker, "group_children", [])
+            if self._tracker is not None else [], xyz)
 
         if getattr(self.s, "show_gatherables", True):
             from ...geo import gatherables as geo_gatherables
@@ -257,10 +409,9 @@ class EntityGatherMixin(LastDeathMixin):
             for g in self.model.gatherables(player_zone=None, max_dist=eff_max_dist, use_2d=True):
                 eid = g.elem_id or ""
                 # A row has to be an id the gatherable TABLES name. The scene's
-                # `is_gatherable` also catches other interactibles, and a
-                # Rogue's thrown dagger (`Rogue_Dagger`) split to the base name
-                # "Rogue": a plant row wearing a player class (live 2026-12-07).
-                # Word lists cannot do this job ("orbiting" contains "tin").
+                # `is_gatherable` also catches other interactibles such as a
+                # Rogue's thrown dagger; word lists cannot do this job
+                # ("orbiting" contains "tin"). See docs/GAME_NOTES.md.
                 if geo_gatherables.get_type_key(eid) is None:
                     continue
                 dg = g.dist2d(xyz[0], xyz[1])
@@ -326,11 +477,12 @@ class EntityGatherMixin(LastDeathMixin):
                             self._enemies.append((ent, dist))
             elif tk == "hero" and tid and taddr:
                 if not any(getattr(e, "addr", None) == taddr for e, _ in self._group_members):
-                    ent = next((e for e in self.model.units() if e.addr == taddr), None)
+                    ent = next((e for e in self.model.units() if e.addr == taddr
+                                and not udata.is_codex_unit(e.unit_id)), None)
                     if ent:
                         self._group_members.append((ent, ent.dist2d(xyz[0], xyz[1])))
             elif tid and (tk in ("pos", "checkpoint", "dungeon", "rift", "obelisk", "soulstone")
-                          or (tk == "chest" and _is_goldorb_track(tid))):
+                          ):
                 try:
                     parts = tid.split("|")
                     coords_str = parts[0]
@@ -448,6 +600,9 @@ class EntityGatherMixin(LastDeathMixin):
                 if o and not self.s.is_done(o.orb_id, profile):
                     self._orbs.append((o, o.dist2d(xyz[0], xyz[1])))
 
+        # (The burst orbs are NOT waypoint rows: `_gold_orbs`, filled
+        # above, is their own HUD group - see entity_render's GOLD ORBS.)
+
     # --- 2) auto-mark opened chests / collected orbs as done in settings
     def _sync_done_state(self, xyz, profile, done_list, eff_max_dist):
         # One-way only: we add to done_list when a chest/orb is opened, but NEVER
@@ -466,16 +621,16 @@ class EntityGatherMixin(LastDeathMixin):
             eid = e.elem_id
             if eid.lower() == "fightstone":
                 # Generic live id shared by EVERY fight-spot chest — resolve
-                # it to the nearest static anchor so done/un-done stays
-                # per-chest (and the generic id never lands in the profile).
-                # live_chests() usually does this; safety net for odd cases.
-                fs = [c for c in self.model.chests if "fightstone" in c.chest_id.lower()]
+                # it to the fight-spot base so done stays per-chest (and the
+                # generic id never lands in the profile).  live_chests()
+                # usually does this; safety net for odd cases.  The bare
+                # chest point is never the target (window: 60 m).
+                # ⛔ ORB-CHEST ACTIVITY LOGIC — user-approved edit 2026-12-11.
+                fs = [c for c in self.model.chests if "fightstone" in c.chest_id.lower() and c.chest_id != "FightStone"]
                 nearest = min(fs, key=lambda c: math.hypot(c.x - e.x, c.y - e.y)) if fs else None
                 if nearest is None or math.hypot(nearest.x - e.x, nearest.y - e.y) >= 60.0:
                     continue  # unresolvable — never touch the generic id
                 eid = nearest.chest_id
-                # ⛔ ORB-CHEST ACTIVITY LOGIC — DO NOT EDIT (see
-                # docs/CHEST_ORB_LOGIC.md).
             is_open = e.state and e.state.lower() in ("opened", "open", "looted")
             if is_open:
                 if eid not in done_list:
@@ -496,11 +651,12 @@ class EntityGatherMixin(LastDeathMixin):
         # Glow disappears reliably when collected. A live `RedOrb_World_<n>`
         # id IS the prefab id the static index keys on, so it resolves by id
         # first (position matching only for an id the index doesn't know).
-        # A dark read only marks an orb that GLOWED earlier this session: the
-        # 2026-11 Z4 placements carry `currentFx == 0` from the start, so a
-        # first-sight dark read is no opinion, not a collection.
-        seen_glow: set[str] = set()
-        for oid, glow, ox, oy in self.model.world_orb_fx():
+        # Session memory of which orbs have glowed (class-level, so it
+        # survives across ticks). A dark read only counts for an orb that
+        # glowed earlier this session, unless the game state is `Disabled`.
+        # See docs/GAME_NOTES.md.
+        seen_glow = EntityGatherMixin._orb_glow_seen.setdefault(profile, set())
+        for oid, glow, ox, oy, ostate in self.model.world_orb_fx():
             orb = geo_orbs.resolve(oid, ox, oy)
             if orb is None:
                 continue
@@ -508,30 +664,27 @@ class EntityGatherMixin(LastDeathMixin):
             if glow:
                 seen_glow.add(sid)
                 continue
-            if sid not in seen_glow:
-                continue        # fx never seen for it -> no opinion, not collected
+            # The game's own state (core/model.world_orb_fx): Disabled =
+            # collected, read directly at any loaded range, with no glow
+            # history needed. See docs/GAME_NOTES.md.
+            if str(ostate or "").strip().lower() != "disabled" \
+                    and sid not in seen_glow:
+                continue        # fx never seen, state not collected -> no opinion
             newly_collected = sid not in done_list
             if newly_collected:
                 done_list.append(sid)
                 changed = True
-            # Tracking hand-off: picked up the orb the compass is
-            # tracking -> clear it and auto-track the next nearest
-            # uncollected orb. Guarded by distance so a LOD-missing
-            # glow far away can't yank the needle across the map.
+            # The orb the compass is tracking was picked up -> CLEAR it. A
+            # tracked orb is locked to the one you picked, so the needle must
+            # not turn to the next nearest orb (reported live 2026-12-13); the
+            # old hand-off did exactly that, and it was the swap. Guarded by
+            # distance so a LOD-missing glow far away cannot clear a target
+            # across the map.
             if (newly_collected and self._tracker is not None
                     and self.s.track_kind == "orb"
                     and self.s.track_id == sid):
-                near_enough = orb.dist2d(xyz[0], xyz[1]) <= 30.0
-                if near_enough:
-                    nxt = min(
-                        (o for o in geo_orbs.load_orbs()
-                         if o.orb_id != sid and o.orb_id not in done_list),
-                        key=lambda o: o.dist2d(xyz[0], xyz[1]),
-                        default=None)
-                    if nxt is not None:
-                        self._tracker.track("orb", nxt.orb_id)
-                    else:
-                        self._tracker.clear()
+                if orb.dist2d(xyz[0], xyz[1]) <= 30.0:
+                    self._tracker.clear(reason="orb-collected")
             # Glow can be missing during load transitions or distance LOD, so
             # it is not sufficient evidence to remove a persisted collection
             # mark. Manual reset only.
@@ -546,11 +699,15 @@ class EntityGatherMixin(LastDeathMixin):
         #    section checks against the done list, so derive it straight from
         #    the opened chest id — no live-orb scan, and no prefix ambiguity
         #    between e.g. ChestOrb_3 and ChestOrb_30.
+        from ...core.chest_orb_groups import activity_base_id as _group_base
         for cid, cx, cy in opened_chests:
             base = chest_resolver.activity_base_id(cid)
             if not base:
                 continue
-            if not any(t in base for t in ("chestorb", "chest_orb", "timercollectrun")):
+            # No name list: the base is an activity base only when it
+            # names orbs, by the one ring-fenced orb test (the same
+            # probe one_row_per_activity uses).
+            if not chest_resolver.is_event_orb_id(_group_base(cid) + "_Orb_1"):
                 continue
             # The reward chest's `_Chest_<n>` number does NOT reliably name its
             # activity (e.g. ..._ChestOrb_10_Chest_2 sits on the ..._ChestOrb_12
@@ -560,8 +717,7 @@ class EntityGatherMixin(LastDeathMixin):
             # no activity is attributed.
             near, nd = None, chest_resolver.ACTIVITY_BASE_MATCH_DIST
             for c in self.model.chests:
-                cid_l = (c.chest_id or "").lower()
-                if "chestorb" not in cid_l and "chest_orb" not in cid_l and "timercollectrun" not in cid_l:
+                if not chest_resolver.is_event_orb_id(c.chest_id + "_Orb_1"):
                     continue
                 d = math.hypot(c.x - cx, c.y - cy)
                 if d <= nd:
@@ -605,7 +761,10 @@ class EntityGatherMixin(LastDeathMixin):
 
         if changed:
             if profile:
-                self.s.save_profile_progress(profile, done_list)
+                # Batch write: memory updates now (the row hides this
+                # tick); the file write lands with the next 5-minute
+                # batch (or on close / character change), never per pickup.
+                self.s.queue_profile_progress(profile, done_list)
             else:
                 self.s.save()
         return done_list
@@ -620,8 +779,14 @@ class EntityGatherMixin(LastDeathMixin):
             b = chest_resolver.activity_base_id(d)
             if b:
                 done_lower.add(b.casefold())
-        raw_chests = self.model.nearest_chests_merged(
-            xyz, self.s.chest_count + 20, eff_max_dist, player_zone=None, use_2d=True) if self.s.show_chests else []
+        try:
+            raw_chests = self.model.nearest_chests_merged(
+                xyz, self.s.chest_count + 20, eff_max_dist,
+                player_zone=None, use_2d=True) if self.s.show_chests else []
+        except Exception as exc:
+            # A busy or half-read model must not kill the list build.
+            _dev_hud_log(f"CHESTS read failed {exc!r}")
+            raw_chests = []
 
         # Filter out recipes, event orbs (ChestOrb/TimerCollectRun) and collected chests
         raw_chests = [c for c in raw_chests if "recipe" not in c.chest_id.lower() and "recipe" not in (c.loot_table or "").lower() and not _is_chest_orb_id(c.chest_id)]
@@ -639,7 +804,15 @@ class EntityGatherMixin(LastDeathMixin):
                 return bool(b and b.casefold() in done_lower)
             raw_chests = [c for c in raw_chests if not _is_done(c.chest_id)]
 
-        self._chests = raw_chests[:self.s.chest_count]
+        # ONE row per activity: the live base element and its end chest are
+        # the same chest and must not show twice ("Chest Orb 13" and
+        # "Chest Orb 13 1"). A fault here falls back to the plain list.
+        try:
+            self._chests = one_row_per_activity(raw_chests)[
+                :self.s.chest_count]
+        except Exception as exc:
+            _dev_hud_log(f"CHESTS dedupe failed {exc!r}")
+            self._chests = raw_chests[:self.s.chest_count]
 
         # Dropped loot on the ground (ent.interactible.LootDrop) — the
         # dungeon HUD owns rift loot; the overworld list shows the rest
@@ -690,14 +863,17 @@ class EntityGatherMixin(LastDeathMixin):
                             loot_table = matching_c.loot_table if matching_c else label
                             level = matching_c.level if matching_c else None
                             self._chests.append(ChestRow(raw_id, dist, loot_table, level, None, False, tx, ty, tz))
-            except (ValueError, IndexError):
-                pass
+            except Exception as exc:
+                # A bad tracked id, a busy model or a missing static index:
+                # name it and keep the rest of the list.
+                _dev_hud_log(f"TRACKED CHEST re-add failed {exc!r}")
 
         # Force active selection into target lists so selection persists across ticks
         if self._sel is not None:
             skind, skey = self._sel
             if skind == "hero" and not any(str(getattr(e, "addr", None)) == str(skey) for e, _ in self._group_members):
-                ent = next((e for e in self.model.units() if str(getattr(e, "addr", None)) == str(skey)), None)
+                ent = next((e for e in self.model.units() if str(getattr(e, "addr", None)) == str(skey)
+                            and not udata.is_codex_unit(getattr(e, "unit_id", None))), None)
                 if ent:
                     self._group_members.append((ent, ent.dist2d(xyz[0], xyz[1])))
             elif skind == "comp" and not any(str(getattr(e, "addr", None)) == str(skey)
@@ -763,12 +939,104 @@ class EntityGatherMixin(LastDeathMixin):
         targets = self._targets()
         if self._sel is not None and self._sel not in targets:
             old_sel = self._sel
+            _chain_cleared = False
             self._sel = None
 
+            # A collected gold orb steps to the next orb IN THE SAME SET
+            # only. Gold orbs have their own rule: never a chest, never a
+            # world orb, never an orb from another set, and not gated by
+            # auto_select_next_collectible (that toggle owns
+            # chests/orbs/gatherables only). This check must run BEFORE
+            # the plain waypoint restore below: a gold orb tracks as kind
+            # "chest", which is a waypoint kind, so the restore would keep
+            # the selection on the collected orb forever.
+            # Two sources, same set (same activity base): the GOLD ORBS
+            # rows (burst orbs of an open chest) and the live event orbs
+            # (model.live_chest_orbs - the only list a time trial chain
+            # ever sits in; it never enters _gold_orbs, so a TimerCollectRun
+            # orb found no next row and the needle stayed on the taken orb).
+            # Lowest orb number first; a start orb is never the next target.
+            # The step fires only when the tracked orb is really gone
+            # (not enabled in the live read): a live time-trial orb has
+            # no HUD row, so its selection looks "gone" every tick, and
+            # stepping on that alone would jump the needle every tick.
+            if getattr(self.s, "track_kind", "") == "chest" and is_goldorb_track_key(getattr(self.s, "track_id", "")):
+                from ...core.chest_orb_groups import (activity_base_id as _set_base,
+                                                      _is_start_orb)
+                _gone_id = track_id_part(self.s.track_id)
+                _gone_base = _set_base(_gone_id)
+                _live = None
+                _read_live = getattr(getattr(self, "model", None), "live_chest_orbs", None)
+                if callable(_read_live):
+                    try:
+                        _live = _read_live()
+                    except Exception:
+                        _live = None
+                _live_by_id = {}
+                if _live is not None:
+                    for _e in _live:
+                        _eid = str(getattr(_e, "elem_id", "") or "")
+                        if _eid:
+                            _live_by_id[_eid] = _e
+                if _live is not None:
+                    _gone_el = _live_by_id.get(_gone_id)
+                    _collected = (_gone_el is None or
+                                  (getattr(_gone_el, "state", "") or "").lower()
+                                  in chest_resolver.ORB_DONE_STATES)
+                else:
+                    # No live read (failed read or a fake model): the GOLD
+                    # ORBS row leaving the list is the collected signal.
+                    _collected = _gone_id not in {
+                        o.get("id") for o in getattr(self, "_gold_orbs", []) or []}
+                _cand = {}
+                for _o in getattr(self, "_gold_orbs", []) or []:
+                    _oid = str(_o.get("id") or "")
+                    if _oid and _oid != _gone_id and _gone_base and _set_base(_oid) == _gone_base:
+                        _cand[_oid] = _o
+                for _oid, _e in _live_by_id.items():
+                    if (_oid == _gone_id or not _gone_base
+                            or _set_base(_oid) != _gone_base
+                            or _is_start_orb(_oid)
+                            or (getattr(_e, "state", "") or "").lower()
+                            in chest_resolver.ORB_DONE_STATES):
+                        continue
+                    _cand.setdefault(_oid, {
+                        "id": _oid, "x": _e.x, "y": _e.y,
+                        "z": getattr(_e, "z", 0.0),
+                        "label": names.goldorb_label(_oid)})
+                def _orb_num(_oid):
+                    _m = re.search(r"_orb_(\d+)$", _oid or "", re.IGNORECASE)
+                    return int(_m.group(1)) if _m else 1 << 30
+                _next = (min(_cand.values(), key=lambda o: _orb_num(o.get("id")))
+                         if _cand else None)
+                if not _collected:
+                    self._sel = old_sel
+                elif _next is not None:
+                    self._sel = ("static", _next["id"])
+                    self._track(
+                        "chest_orb",
+                        f"{_next['x']:.1f},{_next['y']:.1f},{_next.get('z', 0.0):.1f}"
+                        f"|{_next.get('label') or _next['id']}|{_next['id']}",
+                        force=True)
+                elif _live is not None and _gone_id in _live_by_id:
+                    # Last orb of the set just taken (its dead element is
+                    # still in the read): clear, never keep the old spot.
+                    # A gone element with no read at all keeps the waypoint
+                    # below - an unload is not a collection.
+                    if self._tracker is not None:
+                        self._tracker.clear(reason="goldorb-chain-done")
+                        _chain_cleared = True
+                else:
+                    # Last burst orb collected: keep the waypoint so the
+                    # guards below do not treat a gold orb as gone.
+                    # Section 3 clears it once the group drops the child.
+                    self._sel = old_sel
+
             # A tracked waypoint is a world spot ("x,y,z|label|id"), not a row,
-            # so it can match no row key and look gone. Never retarget it; its
-            # own rule clears it - arrival, a done orb, or the goldorb chain.
-            if getattr(self.s, "track_kind", "") in WAYPOINT_KINDS:
+            # so it can match no row key and look gone. Never retarget it here;
+            # the gold-orb step above owns its end. One target in the app:
+            # clearing here dropped a hand-tracked child with no click.
+            elif getattr(self.s, "track_kind", "") in WAYPOINT_KINDS:
                 self._sel = old_sel
 
             # Spark Mobs: Auto-select the next available spark mob ONLY if a spark mob was actively selected by user
@@ -781,14 +1049,19 @@ class EntityGatherMixin(LastDeathMixin):
             # Collectibles: ONLY auto-select the next one if the toggle is actually ON in settings
             elif getattr(self.s, "auto_select_next_collectible", False):
                 old_kind = old_sel[0]
-                if old_kind in ("orb", "chest", "gather"):
-                    # Prioritize finding the exact same kind first
+                # An ORB is locked to the one you picked and never hands over
+                # (reported live 2026-12-13: a tracked orb swapped to a
+                # different one). Its own collected mark ends it, which
+                # section 3 below applies - not the next orb in the list.
+                if old_kind in ("chest", "gather"):
+                    # The next one of the SAME kind, and nothing else: a picked
+                    # chest hands over to another chest. It used to fall back
+                    # to any collectible when none of that kind was left, which
+                    # put the needle on a nearby plant after the last chest of
+                    # a run (reported live 2026-12-13). With none left the
+                    # target clears: section 3 below owns a collected chest's
+                    # end.
                     next_coll = next((t for t in targets if t[0] == old_kind), None)
-
-                    # Fallback to similar types only if the current category is empty
-                    if not next_coll and old_kind in ("chest", "gather"):
-                        # Gatherables can fall back to Orbs/Chests and vice versa
-                        next_coll = next((t for t in targets if t[0] in ("orb", "chest", "gather")), None)
 
                     if next_coll:
                         limit = eff_max_dist if eff_max_dist > 0 else 500.0
@@ -809,9 +1082,16 @@ class EntityGatherMixin(LastDeathMixin):
                             self._sel = next_coll
                             self._track("gather", next_coll[1], force=True)
 
-            # If the selected target is gone and no auto-replacement was found, clear the compass & map pan
-            if self._sel is None and self._tracker is not None:
-                self._tracker.clear()
+            # If the selected target is gone and no auto-replacement was found, clear the compass & map pan.
+            # A tracked fixed waypoint (chest/child included) has no row to
+            # match, so it must not look "gone" here - the needle's own rules
+            # (arrival, done, chain) own its end. One target in the app:
+            # clearing here dropped a hand-tracked child with no click.
+            if (not _chain_cleared and self._sel is None
+                    and self._tracker is not None
+                    and getattr(self.s, "track_kind", "") not in WAYPOINT_KINDS
+                    and getattr(self.s, "track_kind", "") != "orb"):
+                self._tracker.clear(reason="selection-gone")
                 mgr = self._tracker.parent()
                 if mgr:
                     map_ov = getattr(mgr, "overlays", {}).get("map")
@@ -840,5 +1120,12 @@ class EntityGatherMixin(LastDeathMixin):
 
             # Only auto-clear the tracker if we are hiding collected items.
             # If the user is showing collected items, they likely want to be able to point at them.
+            # A burst-orb child held in a saved group is never "done" here:
+            # opening its chest marks the chest's activity base done (see
+            # section 3 above), and the old exact-id pass cleared a tracked
+            # child whose base had just been marked - the waypoint vanished
+            # with no click (2026-12-11 run.log). A child still in its group
+            # is a live target; the group tick prunes it when collected.
             if target_id and self.s.is_done(target_id, profile) and getattr(self.s, "entity_hide_collected", True):
-                self._tracker.clear()
+                if not _target_in_saved_group(self.s, profile, tid):
+                    self._tracker.clear(reason="entity-hud-done")

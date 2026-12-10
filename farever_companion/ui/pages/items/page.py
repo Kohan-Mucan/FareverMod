@@ -25,6 +25,15 @@ _IS_TYPE_HEADER = support.TYPE_HEADER_ROLE
 _CAT = support.CAT_ROLE
 _TYPE = support.TYPE_ROLE
 
+#: Every Quick category that swaps in its own view, mapped to its attribute.
+_GEAR_VIEW_BY_CAT = dict(support.TABLE_VIEW_ATTRS, **{
+    "@dungeon": "_items_dungeon_view"})
+#: The Gear tab's lazy swap-in views: built on first use (see
+#: _items_ensure_view), not with the page.
+_GEAR_VIEWS = frozenset(("_items_jewelry_table", "_items_weapons_table",
+                         "_items_armor_table", "_items_dungeon_view",
+                         "_items_all_view"))
+
 
 def _header_class_segments(rows: list[dict]) -> tuple:
     """Per-class count segments for a type section's header line — one
@@ -96,13 +105,7 @@ class ItemListMixin:
             self._items_list.addItem(th)
             for it in rows:
                     li = QtWidgets.QListWidgetItem(support.pool_row_label(it))
-                    # the tier the tile READS at — normally the DISPLAY
-                    # rarity (Guild Merchant gear, the starter weapons, is
-                    # sold as Rare by the town vendors, so the tile shows
-                    # the shop quality, not the authored starter rarity),
-                    # but on the WEAPONS tab the Rarity row is a projection
-                    # and the tile takes the tier it is read at (see
-                    # `_items_tile_tier`)
+                    # the tile paints at display rarity
                     rar = self._items_tile_tier(it.get("id") or "")
                     col = theme.rarity_color(rar)
                     li.setForeground(QtGui.QColor(col))
@@ -199,12 +202,25 @@ class ItemListMixin:
     def _items_fill_icons_for(self, lw: QtWidgets.QListWidget,
                               batch: int = 160) -> None:
         """`_items_fill_icons`' list-parameterized core: swap a tile list's
-        placeholder tiles for the real game icons in batches (one ~0-ms
-        timer tick per batch), so the page's first paint never blocks on
-        the atlas crops. The gear list's _items_fill_icons delegates here."""
+        placeholder tiles for the real game icons before the page shows,
+        so the first paint already carries the real art. While the list
+        is still hidden the swap is free of paints (no tile is on screen
+        to repaint), and it takes ~0.15 s for the whole gear list —
+        cheaper than the visible settle it replaces. Once the list is
+        shown, the swap falls back to batches on a 0-ms timer, so a
+        late populate never blocks a live page."""
         rows = [lw.item(i) for i in range(lw.count())
                 if not lw.item(i).data(_IS_TYPE_HEADER)]
         if not rows:
+            return
+        if not lw.isVisible():
+            for li in rows:
+                it = idata.item(li.data(_ID)) or {}
+                rar = self._items_tile_tier(it.get("id") or "")
+                col = theme.rarity_color(rar)
+                li.setIcon(QtGui.QIcon(
+                    icons.tile("item", it["id"], support.TILE_ICON, col)))
+            lw.doItemsLayout()
             return
         timer = QtCore.QTimer(lw)
         timer.setInterval(0)
@@ -216,9 +232,8 @@ class ItemListMixin:
                 end = min(idx + batch, len(rows))
                 for li in rows[idx:end]:
                     it = idata.item(li.data(_ID)) or {}
-                    # the same tier the population painted (and the Rarity
-                    # row projects on the WEAPONS tab) — the icon must not
-                    # disagree with the name it sits above
+                    # the same display rarity the population painted -
+                    # the icon must not disagree with the name it sits above
                     rar = self._items_tile_tier(it.get("id") or "")
                     col = theme.rarity_color(rar)
                     li.setIcon(QtGui.QIcon(
@@ -240,62 +255,7 @@ class ItemListMixin:
         timer.start()
 
     def _items_tile_tier(self, item_id: str) -> str:
-        """The tier a tile reads at: the WEAPONS tab's projection when its
-        pick applies to THIS item, else the piece's own display rarity (see
-        `support.weapon_tier_projection` and `support.weapon_tiers`). Both the
-        initial population and the batched icon fill ask here, so a weapon's
-        name and its icon can never disagree about the tier they show.
-
-        The pick only applies to a weapon the game can hand out at it: the
-        tier gate already dropped the others from the list
-        (`support.rarity_passes`), and a tile must never print a tier its own
-        weapon cannot come out at."""
-        it = idata.item(item_id) or {}
-        if (support.weapon_tier_projection(
-                getattr(self, "_items_category", ""))
-                and idata.category(it.get("type")) == "Weapons"):
-            pick = self._items_rarity_pick()
-            if pick in support.weapon_tiers(item_id):
-                return pick
         return idata.item_display_rarity(item_id)
-
-    def _items_apply_weapon_tier(self) -> None:
-        """Re-tint every weapon tile to the tier the WEAPONS tab is reading
-        at — and back to the piece's own rarity once the tab (or a pick that
-        is not the projection) stops projecting. Only weapon rows are
-        touched: a gear slot's tiles keep their authored rarity, the
-        projection being a Weapons rule (see
-        `support.weapon_tier_projection`).
-
-        Cheap by construction: `icons.tile` is an LRU cache keyed by
-        (kind, id, size, colour), so the second pass over 36 rows re-uses
-        the pixmaps the first one cropped — and the restore pass is skipped
-        outright when nothing was ever painted.
-        """
-        lw = getattr(self, "_items_list", None)
-        if lw is None:
-            return
-        projection = support.weapon_tier_projection(
-            getattr(self, "_items_category", ""))
-        painted = getattr(self, "_items_weapon_tier_painted", False)
-        if not projection and not painted:
-            return                      # nothing painted, nothing to undo
-        pick = self._items_rarity_pick() if projection else ""
-        tier = pick if pick in support.weapon_tier_rarities() else ""
-        for i in range(lw.count()):
-            li = lw.item(i)
-            if li.data(_IS_TYPE_HEADER) or li.data(_CAT) != "Weapons":
-                continue
-            iid = li.data(_ID)
-            # per ITEM, never per tab: a weapon the game only hands out Rare
-            # keeps its own colour even while the tab reads another tier, so
-            # the row never claims a rung its weapon cannot come out at
-            read = tier if tier in support.weapon_tiers(iid) else ""
-            col = theme.rarity_color(read or idata.item_display_rarity(iid))
-            li.setForeground(QtGui.QColor(col))
-            li.setIcon(QtGui.QIcon(
-                icons.tile("item", iid, support.TILE_ICON, col)))
-        self._items_weapon_tier_painted = bool(tier)
 
     def _items_all_refilter(self, _=None) -> None:
         """The Items tab's visibility pass over its own list: the category
@@ -395,6 +355,7 @@ class ItemPageBase:
         cols.setSpacing(16)
         left = QtWidgets.QVBoxLayout()
         left.setSpacing(10)
+        self._items_left_lay = left
         self._items_search = C.SearchInput(
             "Search name, type, stat or skill…",
             on_text_changed=self._items_refilter)
@@ -412,7 +373,7 @@ class ItemPageBase:
 
         # Gear category is a plain value driven by the Quick tabs below — no
         # dropdown, the tabs ARE the category picker (Weapons/Armor/Jewelry)
-        self._items_category = "Weapons"
+        self._items_category = "@weapons_table"
         # website-style filter panel: each control gets a labeled cell; the
         # grid is rebuilt per mode (gear: class + the Quick group,
         # items: the category cascade dropdown)
@@ -448,14 +409,12 @@ class ItemPageBase:
                                              parent=self._items_class_chips_box)
         self._items_only_chip.toggled.connect(self._items_toggle_only)
         self._items_class_chips_lay.addWidget(self._items_only_chip)
-        # Rarity buttons: single-select FLOOR, built once in the pinned row
-        # above the list (see _items_chips_box) — the filter panel doesn't
-        # repeat them. Exactly one is ALWAYS lit: picking a tier clears the
-        # others and shows that tier and above (EPIC = the epic gear), and
-        # the lit one can't be switched off (Clear all restores it). Rare is
-        # the default floor, so the list opens on Rare+ (Uncommon/Common
-        # hidden).
-        self._items_rarity_filter = set(support.RARITY_DEFAULT)
+        # Rarity buttons: multi-select EXACT match, built once in the pinned row
+        # above the list. Rare + Epic are lit at rest,
+        # so the list opens showing those two tiers (Uncommon/Common
+        # hidden). Clear all restores them.
+        self._items_rarity_filter = self._items_rarity_choice_for(
+            self._items_category)
         # the combat-rating filter: single-select chips (ArPen / Crit /
         # MaPen / Fervor) — every rated piece rolls exactly one, so picking
         # one shows only gear with that rating. Re-clicking clears it.
@@ -524,7 +483,7 @@ class ItemPageBase:
         self._items_list.itemClicked.connect(self._items_show)
 
         left.addWidget(self._items_filter_box)
-        # the row above the list: the pinned Rarity buttons (one at a time,
+        # the row above the list: the pinned Rarity buttons (multi-select exact,
         # always present — the quickest place to drop a tier) beside the
         # removable per-filter chips + Clear all
         self._items_chips_box = QtWidgets.QWidget()
@@ -557,17 +516,16 @@ class ItemPageBase:
         self._items_chips_box.hide()
         left.addWidget(self._items_chips_box)
         left.addWidget(self._items_list, 1)
-        # the Dungeons tab's faction accordion swaps in place of the list
-        from .dungeon_view import DungeonView
-        self._items_dungeon_view = DungeonView(self)
-        self._items_dungeon_view.hide()
-        left.addWidget(self._items_dungeon_view, 1)
-        # the Items tab's non-gear pool view swaps in the same way: its own
-        # tile list + category chips replace the gear list, while the search
-        # box, the count header and the detail card stay shared
-        self._items_all_view = self._page_all_items_view()
-        self._items_all_view.hide()
-        left.addWidget(self._items_all_view, 1)
+        # the Weapons table tab: one sortable row per weapon, replacing the
+        # old weapon tile grid. It is the default tab, so it is the one view
+        # built with the page; the Jewelry table, Armor table, Dungeons
+        # accordion and Items pool view wait for their tab
+        # (_items_ensure_view), which keeps ~0.4 s of hidden widget builds
+        # off the first open.
+        from .weapons_table import WeaponsTable
+        self._items_weapons_table = WeaponsTable(self)
+        self._items_weapons_table.hide()
+        left.addWidget(self._items_weapons_table, 1)
         cols.addLayout(left, 1)
 
         right = QtWidgets.QVBoxLayout()
@@ -582,6 +540,12 @@ class ItemPageBase:
         # would stretch it to fill the column, leaving a huge empty card)
         right.addWidget(self._items_scroll, 1)
         cols.addLayout(right, 1)
+
+        # Dev-only Armor Table layout variants (table_layout.py): the env
+        # var picks the starting variant; nothing moves in a normal run.
+        from . import table_layout
+        self._items_detail_toggle_btn = table_layout.make_toggle_button(self)
+        table_layout.init_variant(self)
 
         # the Enchants tab is a full second page — a stacked widget swaps
         # it in place of the Items/Gear browse layout without rebuilding
@@ -620,7 +584,14 @@ class ItemPageBase:
         self._items_farm_sync_tab()   # the Farm tab shows its count on open
         v.addWidget(self._items_body, 1)
 
+        # The browse split is applied once the stack owns the browse widget:
+        # before this the layout walk in table_layout finds no columns.
+        table_layout.sync_detail(self)
+
+        # the default Weapons tab is a table: hide the tile list up front
+        self._items_list.hide()
         self._items_refilter()   # gear default: hide non-gear rows up front
+        self._items_weapons_table.setVisible(True)
         self._items_list.setCurrentItem(None)
         self._items_list.clearSelection()
         self._items_list.setCurrentIndex(QtCore.QModelIndex())
@@ -643,12 +614,71 @@ class ItemPageBase:
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(8)
         lay.addWidget(self._items_search, 1)
+        btn = getattr(self, "_items_detail_toggle_btn", None)
+        if btn is not None:
+            lay.addWidget(btn, 0, QtCore.Qt.AlignVCenter)
         if hasattr(hdr, "_tick"):
             lay.addWidget(hdr._tick, 0, QtCore.Qt.AlignVCenter)
         if hasattr(hdr, "_tag"):
             lay.addWidget(hdr._tag, 0, QtCore.Qt.AlignVCenter)
         if getattr(self, "_items_stat_mode_btn", None) is not None:
             lay.addWidget(self._items_stat_mode_btn, 0, QtCore.Qt.AlignVCenter)
+
+    def _items_view(self, name: str):
+        """A Gear swap-in view if it has been built, else None (never builds)."""
+        return self.__dict__.get(name)
+
+    def _items_ensure_view(self, name: str):
+        """Build one of the Gear swap-in views on first use and return it.
+
+        Only the Weapons table is built with the page; the Jewelry and Armor
+        tables, the Dungeons accordion and the Items pool view each cost
+        ~0.1-0.25 s, so they wait for the tab that shows them. The view joins
+        the left column hidden, exactly as if the page had built it up front.
+        """
+        w = self.__dict__.get(name)
+        if w is not None:
+            return w
+        if name == "_items_jewelry_table":
+            from .jewelry_table import JewelryTable
+            w = JewelryTable(self)
+        elif name == "_items_weapons_table":
+            from .weapons_table import WeaponsTable
+            w = WeaponsTable(self)
+        elif name == "_items_armor_table":
+            from .armor_table import ArmorTable
+            w = ArmorTable(self)
+        elif name == "_items_dungeon_view":
+            from .dungeon_view import DungeonView
+            w = DungeonView(self)
+        elif name == "_items_all_view":
+            w = self._page_all_items_view()
+        else:
+            raise AttributeError(name)
+        self.__dict__[name] = w
+        lay = self.__dict__.get("_items_left_lay")
+        if lay is not None:
+            lay.addWidget(w, 1)
+        w.hide()
+        if name == "_items_armor_table":
+            # a dev layout variant picked before the table was built
+            variant = int(getattr(self, "_items_table_variant", 0) or 0)
+            if variant:
+                from . import table_layout
+                w.set_variant(variant,
+                              detail_hidden=table_layout._detail_should_hide(self))
+        return w
+
+    def __getattr__(self, name: str):
+        # Caller and test compatibility: reading one of the Gear views by
+        # name builds it on first use. Page code that only hides or inspects
+        # views already built uses _items_view / support.built_view instead,
+        # so it never triggers a build.
+        if name in ("_items_jewelry_table", "_items_weapons_table",
+                    "_items_armor_table", "_items_dungeon_view",
+                    "_items_all_view") and "_items_left_lay" in self.__dict__:
+            return self._items_ensure_view(name)
+        raise AttributeError(name)
 
     def _items_make_tile_list(self) -> QtWidgets.QListWidget:
         """The codex-style tile grid used by both browse lists (the gear list
@@ -784,32 +814,44 @@ class ItemPageBase:
                 pass
         if self._items_search.text():
             self._items_search.setText("")   # fires nothing: detached
-        self._items_all_view.setVisible(on)
+        all_view = (self._items_ensure_view("_items_all_view") if on
+                    else self._items_view("_items_all_view"))
+        if all_view is not None:
+            all_view.setVisible(on)
         if on:
-            # the pool replaces BOTH gear views (list + Dungeons
-            # accordion) — arriving from Dungeons with its accordion
-            # still shown left both stacked over the pool
+            # the pool replaces every gear view — the tile list, the Dungeons
+            # accordion and all three tables would otherwise stack over it
             self._items_list.hide()
-            dv = getattr(self, "_items_dungeon_view", None)
-            if dv is not None:
-                dv.hide()
+            for name in _GEAR_VIEWS:
+                if name == "_items_all_view":
+                    continue
+                w = self._items_view(name)
+                if w is not None:
+                    w.hide()
         else:
-            self._items_all_view.hide()
-            # restore whichever gear view the category calls for
-            # (the Dungeons accordion when its tab is live)
-            if getattr(self, "_items_category", "") == "@dungeon":
-                dv = getattr(self, "_items_dungeon_view", None)
-                if dv is not None:
-                    dv.show()
-                self._items_list.hide()
-            else:
-                dv = getattr(self, "_items_dungeon_view", None)
-                if dv is not None:
-                    dv.hide()
-                self._items_list.show()
+            # restore the one gear view the category calls for
+            want = _GEAR_VIEW_BY_CAT.get(
+                getattr(self, "_items_category", ""), "")
+            for name in _GEAR_VIEWS:
+                if name == "_items_all_view" or name == want:
+                    continue
+                w = self._items_view(name)
+                if w is not None:
+                    w.setVisible(False)
+            if want:
+                w = self._items_ensure_view(want)
+                if want in ("_items_armor_table", "_items_weapons_table"):
+                    w.refresh()      # filled before it is shown
+                w.setVisible(True)
+            self._items_list.setVisible(not want)
         self._items_search.textChanged.connect(target)
         self._items_search_target = target
         if on:
+            # the pool list uses the shared search box; show it again (the
+            # Armor Table tab hides it, and this swap can be entered from it)
+            hdr = getattr(self, "_items_search_header", None)
+            if hdr is not None:
+                hdr.show()
             # the Merchants chip stays lit across a tab round trip, so the
             # body it picked has to be re-shown on the way back in — without
             # this the pool list returns under a chip that still reads as the

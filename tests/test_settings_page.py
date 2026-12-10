@@ -478,19 +478,20 @@ def test_loot_filters_have_all_option_and_write(host):
 
 def test_tabs_built_and_switch(host):
     assert [t for t in host._settings_tabs._btns] == \
-        ["Layers", "HUD's", "DPS", "Rift", "Pages", "Dev"]
-    assert host._settings_stack.count() == 6
+        ["Layers", "HUD's", "DPS", "Rift", "Pages", "Data", "Dev"]
+    assert host._settings_stack.count() == 7
     host._settings_tabs._pick("DPS")
     assert host._settings_stack.currentIndex() == 2
     host._settings_tabs._pick("Rift")
     assert host._settings_stack.currentIndex() == 3
     host._settings_tabs._pick("Layers")
     assert host._settings_stack.currentIndex() == 0
-    # Dev is a developer-run tab: present in the strip and the stack (indices
-    # stay stable for the lazy builders), but its button is hidden in a normal
-    # run. isHidden() is the explicit-hide check; isVisible() would also be
-    # False for every tab of an unshown parent.
+    # Dev and Data are developer-run tabs: present in the strip and the
+    # stack (indices stay stable for the lazy builders), but their buttons
+    # are hidden in a normal run. isHidden() is the explicit-hide check;
+    # isVisible() would also be False for every tab of an unshown parent.
     assert host._settings_tabs._btns["Dev"].isHidden() is True
+    assert host._settings_tabs._btns["Data"].isHidden() is True
 
 
 def test_settings_tabs_build_lazily():
@@ -500,7 +501,7 @@ def test_settings_tabs_build_lazily():
     h = _FakeHost()
     h._page = h._page_settings()   # keep the widget tree alive
     assert set(h._settings_tab_pages) == {"Layers"}
-    assert h._settings_stack.count() == 6     # placeholders hold the slots
+    assert h._settings_stack.count() == 7     # placeholders hold the slots
 
     # first open of a tab builds it on demand and lands on the right index
     h._settings_tabs._pick("HUD's")
@@ -518,7 +519,7 @@ def test_settings_tabs_build_lazily():
 
     # the hidden Dev tab still builds through the same lazy path
     h._settings_tabs._pick("Dev")
-    assert h._settings_stack.currentIndex() == 5
+    assert h._settings_stack.currentIndex() == 6
     assert set(h._settings_tab_pages) == {"Layers", "HUD's", "Pages", "Dev"}
 
 
@@ -536,7 +537,7 @@ def test_the_dev_tab_shows_in_a_dev_run_and_stays_hidden_otherwise(
     dev._page = dev._page_settings()
     assert dev._settings_tabs._btns["Dev"].isHidden() is False
     dev._settings_tabs._pick("Dev")
-    assert dev._settings_stack.currentIndex() == 5
+    assert dev._settings_stack.currentIndex() == 6
     assert getattr(dev, "_dev_flag_toggle", None) is not None
     # ...and the run rows say the two things this run already has on
     rows = dict(dev._dev_run_rows())
@@ -1529,26 +1530,58 @@ def test_collected_id_lookup_is_case_insensitive(monkeypatch, tmp_path):
     assert not s.is_done("RedOrb_World_38", "Mage")
 
 
-def test_poi_done_authoritative_reads_disk_fresh(monkeypatch, tmp_path):
-    """The sync writers base on the DISK file, not on possibly-stale/empty
-    memory: a second instance (or fresh Settings) that never loaded the
-    profile must not wipe a populated file. Reading authoritative also
-    refreshes the whole cached dict so a save keeps orbs/hidden."""
+def _prof_dict(tmp_path, name="Mage"):
+    """The stored profile for `name` as a dict (database first, legacy
+    JSON fallback) - what the app itself reads back."""
+    from farever_companion.config import profdb
+    d = profdb.read_profile_dict_from_db(name)
+    if d is None:
+        p = tmp_path / f"progress_{name}.json"
+        d = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    return d
+
+
+def _seed_profile_db(tmp_path, name, data):
+    """Write `data` as the stored profile through the database layer (the
+    same store the app reads). Used to act as instance B."""
+    from farever_companion.config import profdb
+    profdb.profile_dict_to_db(name, data)
+
+
+def test_poi_done_memory_seeds_from_disk_once(monkeypatch, tmp_path):
+    """The sync writers base on MEMORY, seeded from the stored profile once
+    when this process first sees it: a fresh Settings (the second copy the
+    user warns about) starts from the real stored state, never from an
+    empty base. Later reads serve the cached list without re-opening the
+    store."""
     monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
-    atomic_write_json(tmp_path / "progress_Mage.json", {
+    _seed_profile_db(tmp_path, "Mage", {
         "poi_done": [f"poi_{i}" for i in range(448)],
         "dungeon_orb_done": ["orb_1"],
         "entity_hidden_units": ["u_1"],
-    }, compact_lists=True)
+    })
     from farever_companion.config import Settings
     s = Settings.load()
-    # simulate a second instance whose memory never loaded the profile
-    s._profile_progress["Mage"] = {"poi_done": []}
-    got = s.get_poi_done_authoritative("Mage")
+    # simulate a second instance whose memory never loaded the profile:
+    # its first authoritative read seeds the cache from the stored profile.
+    s._profile_progress.pop("Mage", None)
+    got = s.get_poi_done_memory("Mage")
     assert len(got) == 448
-    # memory refreshed wholesale -> a save right after keeps the other lists
+    # the seeding load brings the whole dict -> a save keeps the other lists
     assert s._profile_progress["Mage"].get("dungeon_orb_done") == ["orb_1"]
     assert s._profile_progress["Mage"].get("entity_hidden_units") == ["u_1"]
+    # The tick read serves memory (no per-tick disk read). A later stored
+    # edit is picked up only when a SAVE checks the stamp - see
+    # test_toggle_done_is_disk_authoritative.
+    _seed_profile_db(tmp_path, "Mage", {"poi_done": []})
+    assert len(s.get_poi_done_memory("Mage")) == 448
+    # A save checks the stamp and refreshes its base from disk first: the
+    # stale memory list (448) must not resurrect over the new stored state.
+    s.save_dps_best("Mage", {"best": 1})
+    s.flush_all_profile_writes()   # the change lands in the batch flush
+    d = _prof_dict(tmp_path, "Mage")
+    assert d.get("dps_best") == {"best": 1}
+    assert d.get("poi_done", []) == []               # stored state was the base
 
 
 def test_sync_done_list_safe_refuses_empty_base_over_populated_file(
@@ -1570,11 +1603,13 @@ def test_sync_done_list_safe_refuses_empty_base_over_populated_file(
 
 
 def _write_prof(tmp_path, name="Mage", pois=448, orbs=0, hidden=0):
-    atomic_write_json(tmp_path / f"progress_{name}.json", {
+    # Seed the stored profile through the database (the app's primary
+    # store). The legacy JSON file is only a migration source now.
+    _seed_profile_db(tmp_path, name, {
         "poi_done": [f"poi_{i}" for i in range(pois)],
         **({"dungeon_orb_done": [f"orb_{i}" for i in range(orbs)]} if orbs else {}),
         **({"entity_hidden_units": [f"u_{i}" for i in range(hidden)]} if hidden else {}),
-    }, compact_lists=True)
+    })
 
 
 def test_save_profile_data_seeds_disk_when_memory_empty(monkeypatch, tmp_path):
@@ -1587,27 +1622,117 @@ def test_save_profile_data_seeds_disk_when_memory_empty(monkeypatch, tmp_path):
     s = Settings.load()
     s._profile_progress["Mage"] = {}          # as if the load failed
     s.save_profile_data("Mage")               # would previously write {}
-    d = json.loads((tmp_path / "progress_Mage.json").read_text(encoding="utf-8"))
+    d = _prof_dict(tmp_path, "Mage")
     assert len(d["poi_done"]) == 448          # not wiped
     assert len(d["entity_hidden_units"]) == 220
 
 
+def test_save_profile_data_is_disk_authoritative(monkeypatch, tmp_path):
+    """The full-save stale-cache case: instance A caches the profile,
+    changes one key in its cache and deletes another, then a SECOND copy
+    adds rows to OTHER keys on disk. A's save_profile_data must refresh
+    from disk first and apply only A's changed keys: B's rows survive,
+    A's change lands, A's deletion lands."""
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    _write_prof(tmp_path, pois=4, orbs=1, hidden=2)   # poi_0..3, orb_0, u_0/u_1
+    from farever_companion.config import Settings
+    a = Settings.load()
+    a.get_poi_done("Mage")                        # A caches the profile
+    cache = a._profile_progress["Mage"]
+    cache["poi_done"] = [p for p in cache["poi_done"] if p != "poi_1"]
+    cache.pop("entity_hidden_units", None)       # A deletes a key outright
+    # Instance B adds rows to the keys A did NOT change, after A cached.
+    _seed_profile_db(tmp_path, "Mage", {
+        "poi_done": [f"poi_{i}" for i in range(4)],
+        "dungeon_orb_done": ["orb_0", "orb_b"],
+        "entity_hidden_units": ["u_0", "u_1"],
+        "extra_kind": ["keep_b"],
+    })
+    a.save_profile_data("Mage")
+    a.flush_all_profile_writes()
+    d = _prof_dict(tmp_path, "Mage")
+    assert "poi_b" not in d["poi_done"]
+    assert "poi_1" not in d["poi_done"]            # A's change landed
+    assert "poi_0" in d["poi_done"]
+    assert d.get("dungeon_orb_done") == ["orb_0", "orb_b"]   # B's rows survive
+    assert d.get("extra_kind") == ["keep_b"]       # B-only kind survives
+    assert "entity_hidden_units" not in d          # A's deletion landed
+    # A's cache is the merged disk state now, with no stale rows left.
+    assert a._profile_progress["Mage"].get("dungeon_orb_done") == ["orb_0", "orb_b"]
+
+
+def test_migration_archives_json_into_backup_folder(monkeypatch, tmp_path):
+    """Legacy JSON -> DB migration: once the database copy verifies
+    against the source AND a backup copy of the new database exists, the
+    old JSON moves into db_backups/ (kept, content intact) - the data
+    folder root gains no *.migrated pile. Idempotent on a second call."""
+    import json as _json
+    import sqlite3 as _sqlite3
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    src = {"poi_done": ["poi_1", "poi_0", "poi_1"],
+           "entity_hidden_units": ["u_1"], "dps_best": {"best": 7}}
+    atomic_write_json(tmp_path / "progress_Mage.json", src, compact_lists=True)
+    from farever_companion.config import profdb
+    assert profdb.migrate_profile_json("Mage") is True
+    written = profdb.read_profile_dict_from_db("Mage")
+    assert written["poi_done"] == ["poi_0", "poi_1"]    # cleaned copy
+    assert written["entity_hidden_units"] == ["u_1"]
+    assert written["dps_best"] == {"best": 7}
+    # root is clean: no legacy JSON, no *.migrated pile
+    assert not (tmp_path / "progress_Mage.json").exists()
+    assert list(tmp_path.glob("*.migrated")) == []
+    # the old JSON is kept in the backup folder, content intact
+    archived = tmp_path / "db_backups" / "progress_Mage.json.migrated"
+    assert archived.exists()
+    assert _json.loads(archived.read_text(encoding="utf-8")) == src
+    # and a verified database backup copy sits beside it
+    backups = sorted((tmp_path / "db_backups").glob("profile_Mage-*.db"))
+    assert len(backups) == 1
+    conn = _sqlite3.connect(f"file:{backups[0].as_posix()}?mode=ro", uri=True)
+    try:
+        n = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+    finally:
+        conn.close()
+    assert n == 3
+    # idempotent: a second call migrates and archives nothing new
+    assert profdb.migrate_profile_json("Mage") is False
+    assert len(list((tmp_path / "db_backups").glob("*.migrated*"))) == 1
+    assert len(list((tmp_path / "db_backups").glob("profile_Mage-*.db"))) == 1
+
+
+def test_migration_keeps_json_when_backup_fails(monkeypatch, tmp_path):
+    """No verified backup copy = no move: when the database backup fails,
+    the migrated JSON stays in place (never deleted, never archived
+    blind) even though the database copy itself verified."""
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    atomic_write_json(tmp_path / "progress_Mage.json",
+                      {"poi_done": ["poi_1"]}, compact_lists=True)
+    from farever_companion.config import profdb
+    monkeypatch.setattr(profdb, "snapshot_profile_db", lambda *a, **k: False)
+    assert profdb.migrate_profile_json("Mage") is True
+    assert (tmp_path / "progress_Mage.json").exists()
+    assert list(tmp_path.glob("*.migrated")) == []
+    assert profdb.read_profile_dict_from_db("Mage")["poi_done"] == ["poi_1"]
+
+
 def test_toggle_done_is_disk_authoritative(monkeypatch, tmp_path):
     """The stale-cache two-instance case: instance A cached 4 POIs, instance B
-    adds poi_e to disk. A then toggles poi_b off - the toggle must apply to the
-    CURRENT disk list so B's poi_e survives instead of being clobbered."""
+    adds poi_e to disk. A then toggles poi_b off - the stamp check must spot
+    B's write, refresh the base from disk, and apply the toggle to the
+    CURRENT list so B's poi_e survives instead of being clobbered."""
     monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
     _write_prof(tmp_path, pois=4)              # poi_0..poi_3
     from farever_companion.config import Settings
     a = Settings.load()
     assert a.get_poi_done("Mage") == ["poi_0", "poi_1", "poi_2", "poi_3"]
-    # instance B adds poi_e on disk after A cached its copy
-    atomic_write_json(tmp_path / "progress_Mage.json", {
-        "poi_done": [f"poi_{i}" for i in range(4)] + ["poi_e"]}, compact_lists=True)
+    # instance B adds poi_e in the stored profile after A cached its copy
+    _seed_profile_db(tmp_path, "Mage", {
+        "poi_done": [f"poi_{i}" for i in range(4)] + ["poi_e"]})
 
     done = a.toggle_done("poi_1", "Mage")    # unmark poi_1 in A's UI
     assert done is False
-    d = json.loads((tmp_path / "progress_Mage.json").read_text(encoding="utf-8"))
+    a.flush_all_profile_writes()
+    d = _prof_dict(tmp_path, "Mage")
     assert "poi_e" in d["poi_done"]           # B's addition survived
     assert "poi_1" not in d["poi_done"]       # A's toggle applied
     assert len(d["poi_done"]) == 4
@@ -1615,24 +1740,27 @@ def test_toggle_done_is_disk_authoritative(monkeypatch, tmp_path):
 
 def test_hidden_and_best_saves_are_disk_authoritative(monkeypatch, tmp_path):
     """toggle_unit_hidden / save_dps_best must not drag a stale cache over
-    newer disk state (hidden list and other keys survive)."""
+    newer disk state (hidden list and other keys survive) - the stamp
+    check refreshes the base first."""
     monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
     _write_prof(tmp_path, pois=10, hidden=3)   # u_0..u_2
     from farever_companion.config import Settings
     a = Settings.load()
     assert len(a.get_entity_hidden_units("Mage")) == 3
-    # instance B hides u_new and collects poi_9 on disk afterwards
-    atomic_write_json(tmp_path / "progress_Mage.json", {
+    # instance B hides u_new in the stored profile afterwards
+    _seed_profile_db(tmp_path, "Mage", {
         "poi_done": [f"poi_{i}" for i in range(10)],
-        "entity_hidden_units": ["u_0", "u_1", "u_2", "u_new"]}, compact_lists=True)
+        "entity_hidden_units": ["u_0", "u_1", "u_2", "u_new"]})
 
     a.toggle_unit_hidden("u_1", False, "Mage")    # A un-hides u_1
-    d = json.loads((tmp_path / "progress_Mage.json").read_text(encoding="utf-8"))
+    a.flush_all_profile_writes()
+    d = _prof_dict(tmp_path, "Mage")
     assert "u_new" in d["entity_hidden_units"]     # B's hide survived
     assert "u_1" not in d["entity_hidden_units"]   # A's toggle applied
 
     a.save_dps_best("Mage", {"best": 12345})
-    d = json.loads((tmp_path / "progress_Mage.json").read_text(encoding="utf-8"))
+    a.flush_all_profile_writes()
+    d = _prof_dict(tmp_path, "Mage")
     assert d.get("dps_best") == {"best": 12345}
     assert "u_new" in d["entity_hidden_units"]     # still not clobbered
     assert len(d["poi_done"]) == 10
@@ -1651,7 +1779,8 @@ def test_the_dummy_baseline_is_saved_per_profile(monkeypatch, tmp_path):
             "skills": {"Sword_Base_Attack": {"name": "Sword", "dps": 900.0}}}
 
     a.save_dps_baseline("Mage", snap)
-    d = json.loads((tmp_path / "progress_Mage.json").read_text(encoding="utf-8"))
+    a.flush_all_profile_writes()
+    d = _prof_dict(tmp_path, "Mage")
     assert d.get("dps_baseline") == snap
     assert len(d["poi_done"]) == 10                  # other keys intact
     assert "dps_baseline" not in a._serialized_settings()   # never in settings.json
@@ -1676,7 +1805,8 @@ def test_the_dummy_personal_best_is_saved_per_profile(monkeypatch, tmp_path):
             "skills": {"Axe_Base_Attack": {"name": "Axe", "dps": 4000.0}}}
 
     a.save_dps_best_dummy("Mage", best)
-    d = json.loads((tmp_path / "progress_Mage.json").read_text(encoding="utf-8"))
+    a.flush_all_profile_writes()
+    d = _prof_dict(tmp_path, "Mage")
     assert d.get("dps_best_dummy") == best
     assert len(d["poi_done"]) == 10                 # other keys intact
     assert "dps_best_dummy" not in a._serialized_settings()
@@ -1687,23 +1817,421 @@ def test_the_dummy_personal_best_is_saved_per_profile(monkeypatch, tmp_path):
     assert b.get_dps_best_dummy("Rogue") != best
 
 
-def test_save_profile_progress_preserves_other_keys_from_disk(monkeypatch, tmp_path):
-    """save_profile_progress writes onto the CURRENT file (not the stale
-    cache), so orbs/hidden added by another instance survive a poi save."""
+def test_profile_write_preserves_other_keys_from_disk(monkeypatch, tmp_path):
+    """_profile_write writes onto the CURRENT file state (the stamp
+    check refreshes a stale cache first), so orbs/hidden added by another
+    instance survive a poi save."""
     monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
     _write_prof(tmp_path, pois=10, orbs=2)     # orb_0..orb_1
     from farever_companion.config import Settings
     a = Settings.load()
     assert len(a.get_poi_done("Mage")) == 10
-    # instance B collects orb_9 after A cached its copy
-    atomic_write_json(tmp_path / "progress_Mage.json", {
+    # instance B collects orb_9 in the stored profile after A cached it
+    _seed_profile_db(tmp_path, "Mage", {
         "poi_done": [f"poi_{i}" for i in range(10)],
-        "dungeon_orb_done": ["orb_0", "orb_1", "orb_9"]}, compact_lists=True)
+        "dungeon_orb_done": ["orb_0", "orb_1", "orb_9"]})
 
-    a.save_profile_progress("Mage", [f"poi_{i}" for i in range(11)])  # A adds poi_10
-    d = json.loads((tmp_path / "progress_Mage.json").read_text(encoding="utf-8"))
+    a._profile_write("Mage", "poi_done", [f"poi_{i}" for i in range(11)])  # A adds poi_10
+    a.flush_all_profile_writes()
+    d = _prof_dict(tmp_path, "Mage")
     assert "orb_9" in d["dungeon_orb_done"]    # B's orb survived
     assert "poi_10" in d["poi_done"]
+
+
+def test_profile_stamp_covers_committed_write_with_open_connection(monkeypatch, tmp_path):
+    """DELETE journal mode: a committed write goes straight into the
+    .db file (no -wal carries it), so the stamp moves on the .db file's
+    own mtime/size even while the writing connection stays open. A
+    second copy must still spot the write and keep its rows."""
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    _write_prof(tmp_path, pois=4)              # poi_0..poi_3 in the database
+    from farever_companion.config import Settings, profdb
+    a = Settings.load()
+    assert a.get_poi_done("Mage") == ["poi_0", "poi_1", "poi_2", "poi_3"]
+    stamp0 = profdb.profile_store_stamp("Mage")
+    assert stamp0 is not None
+
+    # Instance B writes through a connection it keeps open.
+    conn = profdb.open_profile_db("Mage")
+    assert conn is not None
+    try:
+        conn.execute("INSERT OR REPLACE INTO items (kind, item_id, done)"
+                     " VALUES ('poi_done', 'poi_wal', 1)")
+        assert profdb.profile_store_stamp("Mage") != stamp0, \
+            "stamp missed a committed write"
+        wal = profdb.db_path("Mage").with_name(
+            profdb.db_path("Mage").name + "-wal")
+        assert not wal.exists(), "DELETE mode must not make a -wal file"
+    finally:
+        conn.close()
+
+    # A now toggles: the stamp check spots B's write, refreshes the
+    # base, and poi_wal survives; poi_1 is toggled off.
+    done = a.toggle_done("poi_1", "Mage")
+    assert done is False
+    a.flush_all_profile_writes()
+    d = _prof_dict(tmp_path, "Mage")
+    assert "poi_wal" in d["poi_done"]
+    assert "poi_1" not in d["poi_done"]
+
+
+def test_clean_close_checkpoint_leaves_only_db_files(monkeypatch, tmp_path):
+    """DELETE journal mode: ordinary reads and writes make no -wal/-shm
+    side files at all - only the one .db file per character. A
+    committed row is readable by a fresh connection even while the
+    writing connection is still open, so closing the app without the
+    clean-close step (a crash) loses nothing either. The clean-close
+    check then confirms only .db files remain, rows intact."""
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    _write_prof(tmp_path, "Mage", pois=4)
+    _write_prof(tmp_path, "Rogue", pois=2)
+    from farever_companion.config import profdb
+
+    def _side_files(name):
+        base = profdb.db_path(name)
+        return [s for s in ("-wal", "-shm", "-journal")
+                if base.with_name(base.name + s).exists()]
+
+    # Seeding and reading wrote nothing beside the .db files...
+    assert _side_files("Mage") == []
+    assert _side_files("Rogue") == []
+    # ...and a plain read writes nothing either.
+    assert len(profdb.read_profile_dict_from_db("Mage")["poi_done"]) == 4
+    assert _side_files("Mage") == []
+
+    # Crash safety: a committed row is visible to a fresh connection
+    # while the writer is still open, with no -wal file involved.
+    conn = profdb.open_profile_db("Mage")
+    assert conn is not None
+    try:
+        conn.execute("INSERT OR REPLACE INTO items (kind, item_id, done)"
+                     " VALUES ('poi_done', 'poi_wal', 1)")
+        fresh = profdb.read_profile_dict_from_db("Mage") or {}
+        assert "poi_wal" in fresh["poi_done"]
+        assert _side_files("Mage") == []
+    finally:
+        conn.close()
+
+    # Clean close: every character confirmed, only .db files remain.
+    cleaned = profdb.checkpoint_all_profile_dbs()
+    assert set(cleaned) == {"Mage", "Rogue"}
+    for name in ("Mage", "Rogue"):
+        assert profdb.db_path(name).exists()
+        assert _side_files(name) == [], name
+
+    # Nothing lost: the extra row and all seeded rows read back.
+    mage = _prof_dict(tmp_path, "Mage")
+    assert "poi_wal" in mage["poi_done"]
+    assert len(mage["poi_done"]) == 5
+    rogue = _prof_dict(tmp_path, "Rogue")
+    assert len(rogue["poi_done"]) == 2
+
+
+def test_queued_profile_progress_bursts_into_one_write(monkeypatch, tmp_path):
+    """Auto-scan writes queue in memory and land once per 5-minute batch
+    window: two queued lists write nothing until the window closes, and
+    the flush writes only the newest list - onto the current disk state,
+    so another instance's newer keys survive."""
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    _write_prof(tmp_path, pois=10, orbs=2)
+    from farever_companion.config import Settings
+    a = Settings.load()
+    assert len(a.get_poi_done("Mage")) == 10
+
+    assert a.queue_profile_progress("Mage", [f"poi_{i}" for i in range(11)]) is True
+    assert a.queue_profile_progress("Mage", [f"poi_{i}" for i in range(12)]) is True
+    # nothing stored yet, but memory already shows the newest list
+    d = _prof_dict(tmp_path, "Mage")
+    assert len(d["poi_done"]) == 10
+    assert len(a.get_poi_done("Mage")) == 12
+    # not due yet
+    assert a.flush_due_profile_writes() == []
+    # another instance changes a different key while the burst is pending
+    _seed_profile_db(tmp_path, "Mage", {
+        "poi_done": [f"poi_{i}" for i in range(10)],
+        "dungeon_orb_done": ["orb_0", "orb_1", "orb_9"]})
+    # past the deadline: one write, newest list, the newer key survives
+    a._profile_dirty["Mage"][0] = 0.0
+    assert a.flush_due_profile_writes() == ["Mage"]
+    d = _prof_dict(tmp_path, "Mage")
+    assert len(d["poi_done"]) == 12
+    assert "orb_9" in d["dungeon_orb_done"]
+    # queueing the list the profile already holds is a no-op
+    assert a.queue_profile_progress(
+        "Mage", [f"poi_{i}" for i in range(12)]) is False
+    assert a.flush_profile_progress() is False
+
+
+def test_snapshot_summary_counts_red_orbs_and_dungeon_orbs():
+    """Regression: the snapshot summary counted only dungeon_orb_done
+    rows as "orbs", so saved RED orbs (RedOrb_World_* ids inside
+    poi_done) never showed in the count - it read as if red orbs were
+    never saved. Both kinds now count, deduplicated."""
+    from farever_companion.backup.summary import summarize_snapshot
+    snap = {"profiles": {"Kartik_Priest_X": {
+        "poi_done": ["RedOrb_World_1", "RedOrb_World_2", "chest_a",
+                     "redorb_world_1"],
+        "dungeon_orb_done": ["dungeon_orb_9"],
+    }}}
+    text = summarize_snapshot(snap)
+    assert "4 POIs" in text
+    assert "3 orbs" in text   # 2 red orbs (deduped) + 1 dungeon orb
+
+
+def test_queued_progress_sees_inplace_mutated_memory_list(monkeypatch, tmp_path):
+    """Regression: the orb/entity ticks mutate the cached done list IN
+    PLACE (get_poi_done_memory returns the live list) and pass that same
+    list to queue_profile_progress. Comparing against that list always
+    read "unchanged", so collected orbs never marked the profile dirty
+    and never reached disk - not even on a clean close."""
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    _write_prof(tmp_path, pois=4)
+    from farever_companion.config import Settings
+    a = Settings.load()
+    done = a.get_poi_done_memory("Mage")
+    done.append("orb_new_1")
+    done.append("orb_new_2")
+    assert a.queue_profile_progress("Mage", done) is True
+    a.flush_all_profile_writes()
+    d = _prof_dict(tmp_path, "Mage")
+    assert "orb_new_1" in d["poi_done"]
+    assert "orb_new_2" in d["poi_done"]
+    assert len(d["poi_done"]) == 6
+    # A second in-place change after the flush queues again.
+    done2 = a.get_poi_done_memory("Mage")
+    done2.append("orb_new_3")
+    assert a.queue_profile_progress("Mage", done2) is True
+    a.flush_all_profile_writes()
+    assert "orb_new_3" in _prof_dict(tmp_path, "Mage")["poi_done"]
+
+
+def test_flush_all_profile_writes_on_exit(monkeypatch, tmp_path):
+    """The exit hook lands a still-pending burst write."""
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    _write_prof(tmp_path, pois=10)
+    from farever_companion.config import Settings
+    a = Settings.load()
+    assert a.queue_profile_progress("Mage", [f"poi_{i}" for i in range(13)]) is True
+    a.flush_all_profile_writes()
+    d = _prof_dict(tmp_path, "Mage")
+    assert len(d["poi_done"]) == 13
+
+def test_changes_stay_in_memory_until_the_batch_flush(monkeypatch, tmp_path):
+    """Deferred batch saving: a toggle, a best and a hidden-unit change
+    are visible in memory at once but write NOTHING to disk - no row
+    changes and no side files - until the batch flush. Clean close
+    (flush_all_profile_writes) then loses nothing."""
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    _write_prof(tmp_path, pois=4, hidden=2)
+    from farever_companion.config import Settings, profdb
+    a = Settings.load()
+    assert a.get_poi_done("Mage") == ["poi_0", "poi_1", "poi_2", "poi_3"]
+
+    assert a.toggle_done("poi_1", "Mage") is False     # unmark
+    assert a.toggle_done("poi_new", "Mage") is True    # mark
+    a.toggle_unit_hidden("u_0", False, "Mage")         # un-hide
+    a.save_dps_best("Mage", {"best": 7})
+
+    # Memory already shows every change...
+    assert a.get_poi_done("Mage") == ["poi_0", "poi_2", "poi_3", "poi_new"]
+    assert "u_0" not in a.get_entity_hidden_units("Mage")
+    assert a._profile_progress["Mage"].get("dps_best") == {"best": 7}
+    # ...and disk holds none of them yet.
+    d = _prof_dict(tmp_path, "Mage")
+    assert d["poi_done"] == ["poi_0", "poi_1", "poi_2", "poi_3"]
+    assert d["entity_hidden_units"] == ["u_0", "u_1"]
+    assert "dps_best" not in d
+    # No write happened, so no journal/side file sits beside the .db.
+    base = profdb.db_path("Mage")
+    assert not base.with_name(base.name + "-journal").exists()
+    assert a.flush_due_profile_writes() == []        # not due yet
+
+    # Clean close: the batch lands, nothing is lost.
+    a.flush_all_profile_writes()
+    d = _prof_dict(tmp_path, "Mage")
+    assert d["poi_done"] == ["poi_0", "poi_2", "poi_3", "poi_new"]
+    assert d["entity_hidden_units"] == ["u_1"]
+    assert d.get("dps_best") == {"best": 7}
+    assert a._profile_dirty == {}
+
+
+def test_batch_flush_is_one_write_for_many_changes(monkeypatch, tmp_path):
+    """One flush = ONE database write transaction carrying every changed
+    key - never one write per change."""
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    _write_prof(tmp_path, pois=4)
+    from farever_companion.config import Settings, profdb
+    a = Settings.load()
+    a.get_poi_done("Mage")
+
+    batches: list[dict] = []
+    singles: list[str] = []
+    real_batch = profdb.apply_profile_writes
+    real_single = profdb.apply_profile_write
+
+    def _batch(profile, writes, **kwargs):
+        batches.append(dict(writes))
+        return real_batch(profile, writes, **kwargs)
+
+    def _single(profile, key, value):
+        singles.append(key)
+        return real_single(profile, key, value)
+
+    monkeypatch.setattr(profdb, "apply_profile_writes", _batch)
+    monkeypatch.setattr(profdb, "apply_profile_write", _single)
+
+    a.toggle_done("poi_9", "Mage")
+    a.toggle_dungeon_orb_done("orb_9", "Mage")
+    a.save_dps_best("Mage", {"best": 3})
+    assert batches == [] and singles == []            # all held in memory
+
+    a.flush_all_profile_writes()
+    assert singles == []                              # no per-change writes
+    assert len(batches) == 1                          # one transaction
+    assert set(batches[0]) == {"poi_done", "dungeon_orb_done", "dps_best"}
+    d = _prof_dict(tmp_path, "Mage")
+    assert "poi_9" in d["poi_done"] and "orb_9" in d["dungeon_orb_done"]
+    assert d.get("dps_best") == {"best": 3}
+
+
+def test_later_changes_stay_dirty_across_an_external_write(
+        monkeypatch, tmp_path):
+    """While a batch is pending, another copy writes other keys: the
+    flush must not reload over the pending memory (the changes would be
+    lost) and must apply only this copy's changed keys."""
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    _write_prof(tmp_path, pois=4, orbs=1)
+    from farever_companion.config import Settings
+    a = Settings.load()
+    a.get_poi_done("Mage")
+    a.toggle_done("poi_1", "Mage")                     # pending in memory
+    # Another copy adds an orb while A's batch is pending.
+    _seed_profile_db(tmp_path, "Mage", {
+        "poi_done": [f"poi_{i}" for i in range(4)],
+        "dungeon_orb_done": ["orb_0", "orb_b"]})
+    # A's pending toggle still reads from memory, not the reloaded disk.
+    assert "poi_1" not in a.get_poi_done("Mage")
+    a.flush_all_profile_writes()
+    d = _prof_dict(tmp_path, "Mage")
+    assert "poi_1" not in d["poi_done"]               # A's change landed
+    assert d.get("dungeon_orb_done") == ["orb_0", "orb_b"]   # B's orb survived
+
+
+def test_the_batch_window_stays_fixed_while_changes_join(
+        monkeypatch, tmp_path):
+    """The first change opens one 5-minute window; later changes join
+    the same batch and never move the deadline. A character switch
+    flushes the old character at once."""
+    import time as _time
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    _write_prof(tmp_path, pois=2)
+    from farever_companion.config import Settings, profdb
+    a = Settings.load()
+    a.get_poi_done("Mage")
+    a.toggle_done("poi_x", "Mage")
+    now = _time.monotonic()
+    (deadline,) = a._profile_dirty["Mage"]
+    assert 0 < deadline - now <= a.BATCH_INTERVAL_S + 0.1
+    # A further change inside the window keeps the SAME deadline.
+    a.toggle_done("poi_y", "Mage")
+    (deadline2,) = a._profile_dirty["Mage"]
+    assert deadline2 == deadline
+    # Not due yet: nothing on disk, and a switch to the SAME character
+    #flushes nothing.
+    assert a.flush_due_profile_writes() == []
+    assert a.flush_profile_on_switch("Mage") == []
+    assert "poi_x" not in profdb.read_profile_dict_from_db("Mage").get("poi_done", [])
+    # Switch to another character: Mage's batch lands at once.
+    assert a.flush_profile_on_switch("Other") == ["Mage"]
+    assert "poi_x" in profdb.read_profile_dict_from_db("Mage")["poi_done"]
+    assert a._profile_dirty == {}
+
+
+def test_failed_batch_write_stays_pending_and_retries(monkeypatch, tmp_path):
+    """A failed batch write must not look landed: the profile stays
+    dirty, nothing reaches disk, and the next flush retries and lands
+    the same changes."""
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    _write_prof(tmp_path, pois=4)
+    from farever_companion.config import Settings, profdb
+    a = Settings.load()
+    a.get_poi_done("Mage")
+    a.toggle_done("poi_9", "Mage")                     # pending in memory
+
+    real_batch = profdb.apply_profile_writes
+    calls = []
+
+    def _flaky(profile, writes, **kwargs):
+        calls.append(profile)
+        if len(calls) == 1:
+            return None                                # failed write
+        return real_batch(profile, writes, **kwargs)
+
+    monkeypatch.setattr(profdb, "apply_profile_writes", _flaky)
+
+    assert a.flush_profile_progress("Mage") is False   # not landed
+    assert "Mage" in a._profile_dirty                  # still pending
+    assert "poi_9" not in _prof_dict(tmp_path, "Mage")["poi_done"]
+
+    assert a.flush_profile_progress("Mage") is True    # retry lands it
+    assert "poi_9" in _prof_dict(tmp_path, "Mage")["poi_done"]
+    assert a._profile_dirty == {}
+
+
+def test_instant_flush_never_waits_on_a_locked_database(monkeypatch, tmp_path):
+    """Item 7, proved on a real locked file: the HUD (instant) flush
+    returns at once with the batch still pending and its deadline
+    unmoved, while the patient drumbeat flush keeps its old wait.
+    The lock is held by a second connection in BEGIN IMMEDIATE, so
+    any wait would show up as seconds of wall time."""
+    import sqlite3
+    import time as _time
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    _write_prof(tmp_path, pois=4)
+    from farever_companion.config import Settings, profdb
+    a = Settings.load()
+    a.get_poi_done("Mage")
+    a.toggle_done("poi_new", "Mage")              # pending batch
+    a._profile_dirty["Mage"][0] = 0.0             # due now
+    deadline = a._profile_dirty["Mage"][0]
+
+    lock = sqlite3.connect(str(profdb.db_path("Mage")), isolation_level=None)
+    try:
+        lock.execute("BEGIN IMMEDIATE")           # hold the write lock
+        t0 = _time.monotonic()
+        assert a.flush_due_profile_writes(instant=True) == []
+        waited = _time.monotonic() - t0
+        assert waited < 1.0, waited               # no seconds-long stall
+        # The read-back after a write honours the instant setting too.
+        # A RESERVED lock blocks writers, not readers, so the instant
+        # read-back returns the current rows at once (never a wait) -
+        # the assertion is the timing, plus the value it read.
+        t0 = _time.monotonic()
+        read_back = profdb.read_profile_dict_from_db(
+            "Mage", busy_timeout_ms=0)
+        assert _time.monotonic() - t0 < 1.0
+        assert read_back is not None
+        assert "poi_new" not in read_back.get("poi_done", [])
+        # The write itself under the same lock fails at once with the
+        # instant setting (this is the connect-timeout fix: timeout 0
+        # from the first statement, not only after the PRAGMA).
+        t0 = _time.monotonic()
+        assert profdb.apply_profile_writes(
+            "Mage", {"poi_done": ["poi_x"]},
+            busy_timeout_ms=0, retry_locked=False) is None
+        assert _time.monotonic() - t0 < 1.0
+        # Batch still pending, deadline unmoved: the next drumbeat
+        # retries it at once instead of after a moved-out window.
+        assert "Mage" in a._profile_dirty
+        assert a._profile_dirty["Mage"][0] == deadline
+        assert "poi_new" not in _prof_dict(tmp_path, "Mage")["poi_done"]
+    finally:
+        lock.execute("ROLLBACK")
+        lock.close()
+    # Lock gone: the patient drumbeat flush lands the same batch.
+    assert a.flush_due_profile_writes() == ["Mage"]
+    assert "poi_new" in _prof_dict(tmp_path, "Mage")["poi_done"]
+    assert a._profile_dirty == {}
 
 
 # --- settings.json may only be rewritten by an instance that owns it -------
@@ -2173,3 +2701,510 @@ def test_the_marker_button_walks_four_styles_and_names_old_ones(host):
         host._minimap_player_marker.click()
         assert host.s.minimap_player_marker == styles[
             (styles.index(shown) + 1) % len(styles)]
+
+def test_poi_type_column_old_db_reads_and_gains_column(monkeypatch, tmp_path):
+    """An old database (items without a poi_type column) stays readable:
+    the plain poi_done list is unchanged, the column appears on open,
+    and the typed view classifies the rows on read."""
+    import sqlite3 as _sqlite3
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    from farever_companion.config import profdb
+    p = profdb.db_path("Mage")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    conn = _sqlite3.connect(str(p))
+    try:
+        conn.execute("CREATE TABLE items (kind TEXT NOT NULL,"
+                     " item_id TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 1,"
+                     " PRIMARY KEY (kind, item_id))")
+        conn.execute("CREATE TABLE records (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+        conn.executemany(
+            "INSERT INTO items (kind, item_id, done) VALUES ('poi_done', ?, 1)",
+            [("RedOrb_World_37",), ("Poi_Probe_Xyz",)])
+        conn.commit()
+    finally:
+        conn.close()
+
+    data = profdb.read_profile_dict_from_db("Mage")
+    assert data["poi_done"] == ["Poi_Probe_Xyz", "RedOrb_World_37"]
+
+    conn = _sqlite3.connect(str(p))
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(items)")}
+    finally:
+        conn.close()
+    assert "poi_type" in cols
+
+    typed = dict(profdb.list_poi_done_items("Mage"))
+    assert typed["RedOrb_World_37"] == "orb"
+    assert typed["Poi_Probe_Xyz"] == "unknown"
+
+    rows = profdb.list_profile_db_items("Mage")
+    assert all(len(r) == 5 for r in rows)
+    assert all(r[4] is False for r in rows)      # old rows: not tracked
+
+
+def test_poi_done_rows_carry_their_type_after_a_flush(monkeypatch, tmp_path):
+    """A batch flush stamps each poi_done row's type; the plain list
+    read is unchanged, and the by-type accessors filter on the stored
+    types (beacon = obelisk + respawn together)."""
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    _seed_profile_db(tmp_path, "Mage", {"poi_done": ["RedOrb_World_37"]})
+    from farever_companion.config import Settings, profdb
+    a = Settings.load()
+    assert a.toggle_done("Poi_Probe_Xyz", "Mage") is True
+    # Seeded typed beacon row written straight through the db layer.
+    profdb.profile_dict_to_db(
+        "Mage", {"poi_done": ["DbBeacon_1", "RedOrb_World_37", "Poi_Probe_Xyz"]},
+        types_by_kind={"poi_done": {"DbBeacon_1": "obelisk"}})
+    a.flush_all_profile_writes()
+
+    rows = dict(profdb.list_poi_done_items("Mage"))
+    assert "Poi_Probe_Xyz" in rows
+    assert "Poi_Probe_Xyz" in a.get_poi_done("Mage")     # plain list intact
+
+    orb_rows = a.get_poi_done_by_type("orb", "Mage")
+    assert "RedOrb_World_37" in orb_rows
+    assert "Poi_Probe_Xyz" not in orb_rows
+    unknown_rows = a.get_poi_done_by_type("unknown", "Mage")
+    assert "Poi_Probe_Xyz" in unknown_rows
+    assert a.poi_type_of("RedOrb_World_37") == "orb"
+    assert a.poi_type_of("Poi_Probe_Xyz") == "unknown"
+    assert set(a.get_poi_done_by_type(None, "Mage")) == set(
+        a.get_poi_done("Mage"))
+
+    # A stored type (written through the db layer, as a flush would)
+    # beats a fresh classification of the same id: `DbBeacon_1` has no
+    # beacon shape, so only the stored row can call it an obelisk -
+    # and `beacon` matches it in the by-type view.
+    profdb.profile_dict_to_db(
+        "Mage",
+        {"poi_done": ["DbBeacon_1", "RedOrb_World_37", "Poi_Probe_Xyz"]},
+        types_by_kind={"poi_done": {"DbBeacon_1": "obelisk"}})
+    b = Settings.load()
+    beacon_rows = b.get_poi_done_by_type("beacon", "Mage")
+    assert "DbBeacon_1" in beacon_rows
+    # With a profile, poi_type_of reads the stored row first: the
+    # stored `obelisk` wins even though the classifier alone has no
+    # beacon shape for this id.
+    assert b.poi_type_of("DbBeacon_1", "Mage") == "obelisk"
+    # Without a profile there is no stored row: classifier only.
+    assert b.poi_type_of("DbBeacon_1") != "obelisk"
+
+def test_tracked_poi_roundtrip_old_db_and_done_wins(monkeypatch, tmp_path):
+    """Tracked-but-not-done rows: written as poi_done rows with done=0,
+    they read back as the `poi_tracked` list side key (done list
+    unchanged), survive an old-schema database, and never double-count
+    an id that is already done. Accessors: set/get/is, by-type filter,
+    and marking done untracks."""
+    import sqlite3 as _sqlite3
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    from farever_companion.config import Settings, profdb
+
+    # Old schema: no poi_type / tracked columns at all.
+    p = profdb.db_path("Mage")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    conn = _sqlite3.connect(str(p))
+    try:
+        conn.execute("CREATE TABLE items (kind TEXT NOT NULL,"
+                     " item_id TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 1,"
+                     " PRIMARY KEY (kind, item_id))")
+        conn.execute("CREATE TABLE records (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+        conn.executemany(
+            "INSERT INTO items (kind, item_id, done) VALUES ('poi_done', ?, 1)",
+            [("RedOrb_World_37",)])
+        conn.commit()
+    finally:
+        conn.close()
+
+    a = Settings.load()
+    assert a.set_poi_tracked("Poi_Probe_Xyz", True, "Mage") is True
+    assert a.set_poi_tracked("RedOrb_World_99", True, "Mage") is True
+    # Tracking a done id is a no-op; done wins.
+    assert a.set_poi_tracked("RedOrb_World_37", True, "Mage") is False
+    assert a.is_tracked("Poi_Probe_Xyz", "Mage")
+    assert not a.is_tracked("RedOrb_World_37", "Mage")
+    a.flush_all_profile_writes()
+
+    data = profdb.read_profile_dict_from_db("Mage")
+    assert data["poi_done"] == ["RedOrb_World_37"]          # unchanged
+    assert data["poi_tracked"] == ["Poi_Probe_Xyz", "RedOrb_World_99"]
+
+    typed = dict(profdb.list_poi_tracked_items("Mage"))
+    assert typed["RedOrb_World_99"] == "orb"
+    assert typed["Poi_Probe_Xyz"] == "unknown"
+    assert "RedOrb_World_37" not in typed
+
+    rows = profdb.list_profile_db_items("Mage")
+    states = {i: ("done" if d else ("tracked" if tr else "pending"))
+              for _k, i, d, _t, tr in rows}
+    assert states["RedOrb_World_37"] == "done"
+    assert states["Poi_Probe_Xyz"] == "tracked"
+    assert "tracked" in profdb.export_profile_text("Mage")
+
+    # Stored types on tracked rows, filtered by type like done rows.
+    b = Settings.load()
+    assert b.get_poi_tracked("Mage") == ["Poi_Probe_Xyz", "RedOrb_World_99"]
+    assert b.get_poi_tracked_by_type("orb", "Mage") == ["RedOrb_World_99"]
+    assert b.get_poi_tracked_by_type(None, "Mage") == [
+        "Poi_Probe_Xyz", "RedOrb_World_99"]
+
+    # Marking done untracks (same batch), done list gains the id once.
+    assert b.toggle_done("Poi_Probe_Xyz", "Mage") is True
+    b.flush_all_profile_writes()
+    data2 = profdb.read_profile_dict_from_db("Mage")
+    assert "Poi_Probe_Xyz" in data2["poi_done"]
+    assert "Poi_Probe_Xyz" not in (data2.get("poi_tracked") or [])
+    assert b.get_poi_tracked("Mage") == ["RedOrb_World_99"]
+    assert not b.is_tracked("Poi_Probe_Xyz", "Mage")
+
+    # Untracking removes the mark; the done row stays.
+    assert b.set_poi_tracked("RedOrb_World_99", False, "Mage") is True
+    b.flush_all_profile_writes()
+    data3 = profdb.read_profile_dict_from_db("Mage")
+    assert "poi_tracked" not in data3
+    assert data3["poi_done"] == ["Poi_Probe_Xyz", "RedOrb_World_37"]
+
+    # A full-replace write with both lists survives (backup restore shape).
+    profdb.profile_dict_to_db(
+        "Mage",
+        {"poi_done": ["RedOrb_World_37"],
+         "poi_tracked": ["Poi_Probe_Xyz", "RedOrb_World_99"]},
+        types_by_kind={"poi_tracked": {"RedOrb_World_99": "orb"}})
+    back = profdb.read_profile_dict_from_db("Mage")
+    assert back["poi_done"] == ["RedOrb_World_37"]
+    assert back["poi_tracked"] == ["Poi_Probe_Xyz", "RedOrb_World_99"]
+    typed2 = dict(profdb.list_poi_tracked_items("Mage"))
+    assert typed2["RedOrb_World_99"] == "orb"
+
+def test_data_tab_shows_classified_types_for_old_schema_rows(
+        host, monkeypatch, tmp_path):
+    """Old poi_done rows (before the poi_type column) show their
+    classified type in the Data tab and its type filter, with no
+    database rewrite on read: the stored rows stay NULL, the plain
+    done list is unchanged, and only a later write stamps a type."""
+    import sqlite3 as _sqlite3
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    from farever_companion.config import profdb
+
+    # Old schema: no poi_type / tracked columns, NULL types implied.
+    p = profdb.db_path("Mage")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    conn = _sqlite3.connect(str(p))
+    try:
+        conn.execute("CREATE TABLE items (kind TEXT NOT NULL,"
+                     " item_id TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 1,"
+                     " PRIMARY KEY (kind, item_id))")
+        conn.execute("CREATE TABLE records (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+        conn.executemany(
+            "INSERT INTO items (kind, item_id, done) VALUES ('poi_done', ?, 1)",
+            [("RedOrb_World_37",), ("Poi_Probe_Xyz",)])
+        conn.commit()
+    finally:
+        conn.close()
+
+    # The row list the Data tab reads classifies the old rows on read.
+    rows = {i: t for _k, i, _d, t, _tr in profdb.list_profile_db_items("Mage")}
+    assert rows["RedOrb_World_37"] == "orb"
+    assert rows["Poi_Probe_Xyz"] == "unknown"
+    assert "RedOrb_World_37\tdone\torb" in profdb.export_profile_text("Mage")
+
+    # Stored rows are still type-less: a read wrote no type back.
+    conn = _sqlite3.connect(str(p))
+    try:
+        stored = dict(conn.execute(
+            "SELECT item_id, poi_type FROM items WHERE kind = 'poi_done'"))
+    finally:
+        conn.close()
+    assert stored == {"Poi_Probe_Xyz": None, "RedOrb_World_37": None}
+
+    # The Data tab shows the classified type, and its filter lists it.
+    # The host built the tab against the module tmp folder; point the
+    # character picker at this test's profile, then refresh.
+    if host._data_profile_combo.findText("Mage") < 0:
+        host._data_profile_combo.addItem("Mage")
+    host._data_profile_combo.setCurrentText("Mage")
+    host._refresh_data_tab()
+    assert host._data_profile_combo.currentText() == "Mage"
+    table = host._data_table
+
+    def _data_rows():
+        out = {}
+        for r in range(table.rowCount()):
+            head = table.item(r, 0)
+            if head is not None and head.data(QtCore.Qt.UserRole) == "heading":
+                continue
+            out[table.item(r, 1).text()] = table.item(r, 3).text()
+        return out
+
+    shown = _data_rows()
+    assert shown["RedOrb_World_37"] == "orb"
+    assert shown["Poi_Probe_Xyz"] == "unknown"
+
+    # Rows sit under zone headings, one group per zone; the Zone
+    # column names each row's zone, and the zone filter narrows to
+    # the orb's zone only.
+    headings = [table.item(r, 0).text() for r in range(table.rowCount())
+                if table.item(r, 0) is not None
+                and table.item(r, 0).data(QtCore.Qt.UserRole) == "heading"]
+    assert any(h.startswith("Z") and " (" in h for h in headings)
+    zone_combo = host._data_zone_combo
+    zone_options = [zone_combo.itemData(k) for k in range(zone_combo.count())]
+    orb_zone = zone_combo.itemData(zone_options.index(
+        next(z for z in zone_options if z and z != "Other")))
+    assert "Z1" in zone_options
+    orb_row = next(r for r in range(table.rowCount())
+                   if table.item(r, 1) is not None
+                   and table.item(r, 1).text() == "RedOrb_World_37")
+    assert table.item(orb_row, 4).text() == orb_zone
+
+    type_combo = host._data_type_combo
+    options = [type_combo.itemData(i) or "" for i in range(type_combo.count())]
+    assert "orb" in options
+    assert "unknown" in options
+    # Labels carry the row count, so a type with one row reads plain.
+    labels = {type_combo.itemData(i) or "": type_combo.itemText(i)
+              for i in range(type_combo.count())}
+    assert labels["orb"] == "orb (1)"
+    assert labels["unknown"] == "unknown (1)"
+
+    # The type filter narrows to the classified rows only.
+    idx = type_combo.findData("orb")
+    assert idx >= 0
+    type_combo.setCurrentIndex(idx)
+    host._refresh_data_tab()
+    visible = {table.item(r, 1).text() for r in range(table.rowCount())
+               if table.item(r, 0) is None
+               or table.item(r, 0).data(QtCore.Qt.UserRole) != "heading"}
+    assert visible == {"RedOrb_World_37"}
+
+    # The Zone filter narrows to that zone's rows only (and clears
+    # are not needed: 'All zones' brings every row back).
+    zidx = zone_combo.findData(orb_zone)
+    assert zidx >= 0
+    zone_combo.setCurrentIndex(zidx)
+    host._refresh_data_tab()
+    zoned = {table.item(r, 1).text() for r in range(table.rowCount())
+             if table.item(r, 1) is not None
+             and table.item(r, 0).data(QtCore.Qt.UserRole) != "heading"}
+    assert zoned == {"RedOrb_World_37"}
+    zone_combo.setCurrentIndex(zone_combo.findData(""))
+    host._refresh_data_tab()
+
+    # A repeat refresh is cheap and identical: rows and zones are
+    # cached, so changing a filter never re-scans the world. Clear
+    # the filters first, so the table shows every row again.
+    type_combo.setCurrentIndex(0)
+    host._refresh_data_tab()
+    first = _data_rows()
+    host._refresh_data_tab()
+    assert _data_rows() == first
+    assert _data_rows() == rows
+
+    # The picker follows the character now in the game: with a cached
+    # current profile set to a second character, a refresh selects it
+    # over the stale pick. The fake host has no game model, so give it
+    # a stand-in with just the cached profile the tab reads.
+    from types import SimpleNamespace as _NS
+    host.model = _NS(_last_profile="Mage")
+    try:
+        host._data_profile_combo.setCurrentIndex(0)
+        host._refresh_data_tab()
+        assert host._data_profile_combo.currentText() == "Mage"
+    finally:
+        del host.model
+        host._refresh_data_tab()
+
+    # The by-type accessor agrees, and the plain list is untouched.
+    s = Settings.load()
+    assert s.get_poi_done_by_type("orb", "Mage") == ["RedOrb_World_37"]
+    assert s.get_poi_done("Mage") == ["Poi_Probe_Xyz", "RedOrb_World_37"]
+
+    # Still type-less on disk after every read above.
+    conn = _sqlite3.connect(str(p))
+    try:
+        stored = dict(conn.execute(
+            "SELECT item_id, poi_type FROM items WHERE kind = 'poi_done'"))
+    finally:
+        conn.close()
+    assert stored == {"Poi_Probe_Xyz": None, "RedOrb_World_37": None}
+
+def _data_table_items(table):
+    out = []
+    for r in range(table.rowCount()):
+        head = table.item(r, 0)
+        if head is not None and head.data(QtCore.Qt.UserRole) == "heading":
+            continue
+        out.append(table.item(r, 1).text())
+    return out
+
+
+def test_data_tab_reads_one_bounded_page_and_more_loads_the_next(
+        host, monkeypatch, tmp_path):
+    """One page is 100 rows (profdb.DATA_TAB_PAGE_ROWS): the tab shows
+    100 of 250 rows on open, and each "Show more" ask adds one page."""
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    from farever_companion.config import profdb
+
+    ids = [f"RedOrb_World_{i:04d}" for i in range(250)]
+    profdb.profile_dict_to_db("Mage", {"poi_done": ids})
+    if host._data_profile_combo.findText("Mage") < 0:
+        host._data_profile_combo.addItem("Mage")
+    host._data_profile_combo.setCurrentText("Mage")
+    host._refresh_data_tab()
+
+    assert profdb.DATA_TAB_PAGE_ROWS == 100
+    assert len(_data_table_items(host._data_table)) == 100
+    assert host._data_shown == 100
+    assert host._data_total == 250
+    assert "Showing 100 of 250 rows" in host._data_summary.text()
+
+    host._data_load_more()
+    assert len(_data_table_items(host._data_table)) == 200
+    assert host._data_shown == 200
+
+    host._data_load_more()
+    assert len(_data_table_items(host._data_table)) == 250
+    assert host._data_shown == 250
+    assert sorted(_data_table_items(host._data_table)) == sorted(ids)
+
+
+def test_data_tab_never_writes_and_game_save_lands_while_open(
+        host, monkeypatch, tmp_path):
+    """Tab reads leave the file byte-identical (no migrate, no schema
+    setup, no write lock). With the tab still open, a game save lands
+    and reads back. Closing the read state leaves nothing behind."""
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    from farever_companion.config import profdb
+
+    ids = [f"RedOrb_World_{i:04d}" for i in range(250)]
+    profdb.profile_dict_to_db("Mage", {"poi_done": ids})
+    path = profdb.db_path("Mage")
+    before_bytes = path.read_bytes()
+    before_stat = path.stat()
+    before_files = sorted(p.name for p in path.parent.iterdir())
+
+    if host._data_profile_combo.findText("Mage") < 0:
+        host._data_profile_combo.addItem("Mage")
+    host._data_profile_combo.setCurrentText("Mage")
+    host._refresh_data_tab()
+    assert len(_data_table_items(host._data_table)) == 100
+
+    # The tab touched nothing: same bytes, same mtime, no new files
+    # (no backup, no journal leftovers, no aside-moved copy).
+    assert path.read_bytes() == before_bytes
+    after_stat = path.stat()
+    assert (after_stat.st_size, after_stat.st_mtime_ns) == \
+        (before_stat.st_size, before_stat.st_mtime_ns)
+    assert sorted(p.name for p in path.parent.iterdir()) == before_files
+
+    # The game's own save lands while the tab is open, and reads back.
+    stamp = profdb.apply_profile_writes(
+        "Mage", {"poi_done": ids + ["ZZGameWrite_1"]})
+    assert stamp is not None
+    assert "ZZGameWrite_1" in Settings.load().get_poi_done("Mage")
+
+    # Refreshing the tab after the save shows the new total.
+    host._refresh_data_tab()
+    assert host._data_total == 251
+
+    # Tab close / character change: no read state survives.
+    host._data_close_reads()
+    assert host._data_cache == {}
+    assert host._data_profile_open == ""
+    assert host._data_shown == 0 and host._data_total == 0
+
+
+def test_data_tab_busy_file_shows_message_and_file_stays(
+        host, monkeypatch, tmp_path):
+    """A held write lock: the tab read backs off fast, shows a short
+    message, and the file is not closed, moved, rewritten or repaired."""
+    import time as _time
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    from farever_companion.config import profdb
+
+    ids = [f"RedOrb_World_{i:04d}" for i in range(30)]
+    profdb.profile_dict_to_db("Mage", {"poi_done": ids})
+    path = profdb.db_path("Mage")
+    before_bytes = path.read_bytes()
+
+    writer = profdb._connect(path)
+    try:
+        writer.execute("BEGIN EXCLUSIVE")
+        writer.execute(
+            "INSERT OR REPLACE INTO items (kind, item_id, done)"
+            " VALUES ('poi_done', 'Held_1', 1)")
+        if host._data_profile_combo.findText("Mage") < 0:
+            host._data_profile_combo.addItem("Mage")
+        host._data_profile_combo.setCurrentText("Mage")
+        t0 = _time.monotonic()
+        host._refresh_data_tab()
+        assert _time.monotonic() - t0 < 5.0
+        assert "busy" in host._data_summary.text().lower()
+        assert path.exists()
+        assert path.read_bytes() == before_bytes
+    finally:
+        writer.execute("ROLLBACK")
+        writer.close()
+
+    # Once the save finishes, the tab reads normally again.
+    host._refresh_data_tab()
+    assert sorted(_data_table_items(host._data_table)) == sorted(ids)
+
+
+def test_poi_type_of_prefers_stored_type_over_classifier(monkeypatch, tmp_path):
+    """`poi_type_of(id, profile)` returns the stored type word first,
+    even when it differs from the classifier's verdict for the same
+    id; with no profile (or no stored type) the classifier answers."""
+    monkeypatch.setenv("FAREVER_MODDATA_DIR", str(tmp_path))
+    from farever_companion.config import Settings, profdb
+    from farever_companion.geo.poi_types import classify_poi_id
+
+    # `RedOrb_World_37` classifies as `orb` by shape and index; store it
+    # as a `chest` in the database - the stored word must win for this
+    # character's row.
+    assert classify_poi_id("RedOrb_World_37") == "orb"
+    profdb.profile_dict_to_db(
+        "Mage", {"poi_done": ["RedOrb_World_37", "Poi_Probe_Xyz"]},
+        types_by_kind={"poi_done": {"RedOrb_World_37": "chest"}})
+
+    a = Settings.load()
+    # Stored wins over the classifier for this profile.
+    assert a.poi_type_of("RedOrb_World_37", "Mage") == "chest"
+    # No profile: classifier only.
+    assert a.poi_type_of("RedOrb_World_37") == "orb"
+    # A stored `unknown` (or a missing type) falls through to the
+    # classifier, so a pre-types row still answers.
+    assert a.poi_type_of("Poi_Probe_Xyz", "Mage") == "unknown"
+    assert a.poi_type_of("Poi_Probe_Xyz") == "unknown"
+
+    # A tracked row's stored type wins too.
+    profdb.profile_dict_to_db(
+        "Mage",
+        {"poi_done": ["RedOrb_World_37"],
+         "poi_tracked": ["RedOrb_World_99"]},
+        types_by_kind={"poi_done": {"RedOrb_World_37": "chest"},
+                       "poi_tracked": {"RedOrb_World_99": "rift"}})
+    b = Settings.load()
+    assert classify_poi_id("RedOrb_World_99") == "orb"
+    assert b.poi_type_of("RedOrb_World_99", "Mage") == "rift"
+    assert b.poi_type_of("RedOrb_World_99") == "orb"
+    assert b.poi_type_of("RedOrb_World_37", "Mage") == "chest"
+
+    # An unknown profile has no stored rows: classifier answers.
+    assert b.poi_type_of("RedOrb_World_37", "Other") == "orb"
+
+
+def test_poi_zone_of_resolves_orbs_chests_and_junk():
+    """`poi_zone_of` reads the static indexes: a world orb resolves to
+    its region tag, a junk id stays 'Other', and the Data tab export
+    carries the zone as its last column."""
+    from farever_companion.geo.poi_types import poi_zone_of
+
+    assert poi_zone_of("") == "Other"
+    assert poi_zone_of("Poi_Probe_Xyz") == "Other"
+    tag = poi_zone_of("RedOrb_World_37")
+    assert tag.startswith("Z") and tag != "Z0"
+    assert poi_zone_of("Z1_World_Greenlands_ProbeChest") in ("Z1", "Other")

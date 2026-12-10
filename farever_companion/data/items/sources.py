@@ -224,7 +224,7 @@ def _soulstone_pois() -> tuple[dict, ...]:
 # The Guild Merchants (WanderingMerchant NPCs in the town hubs) sell the
 # town weapons — Credence / Glory / Radiance / the Grimoire / Judgement —
 # and the starter gear — scaled to each town's item level (Tyrna sells L20,
-# Lower Ramburg L25). They're SHOP gear, not crafted pieces:
+# Lower Ramburg L25, Saligos L35). They're SHOP gear, not crafted pieces:
 # item_fixed_level uses this regex to tell those `_Craft` ids apart from the
 # genuinely crafted `_Craft` pieces, and the item page shows the per-town
 # level next to each hub. Re-exported from the shared rule module, which the
@@ -233,13 +233,14 @@ _GUILD_MERCHANT_RE = GUILD_MERCHANT_RE
 
 # The town hubs' item levels, per vendor source: each Guild Merchant town
 # sells its shop stock scaled to the town's item level, so a vendor row can
-# show the level next to the town name (Tyrna · L20, Lower Ramburg · L25).
-# The Primeval Valley / Meridion merchants sell no scanned items yet, so
-# they have no stamped level.
+# show the level next to the town name (Tyrna · L20, Lower Ramburg · L25,
+# Saligos · L35). The Primeval Valley / Meridion merchants sell no scanned
+# items yet, so they have no stamped level.
 # HAND-FACT: _TOWN_ITEM_LEVELS
 _TOWN_ITEM_LEVELS = {
     "WanderingMerchant_Npc_Azuram": 20,     # Tyrna
     "WanderingMerchant_Npc_Crimson": 25,    # Lower Ramburg
+    "WanderingMerchant_NPC_1": 35,          # Saligos
 }
 
 
@@ -405,20 +406,21 @@ def acquisition_note(item_id: str) -> str | None:
         # the crucible in the social hubs
         return ("One guaranteed pattern per Heroic kill — applied to "
                 "heroic gear at the Infusion crucible in the social hubs.")
+    caches = _caches_by_item().get(item_id) or ()
+    if caches:
+        # A piece shared by the I and II boxes is listed in both, with each
+        # box's own level model. The scan's single note only kept the first
+        # cache it walked, which hid the level-35 II box from every card.
+        specs = heroic_cache_spec()
+        ordered = sorted(caches, key=lambda c: (
+            specs.get(c, {}).get("level_min") or 0,
+            cache_display_name(c)))
+        return " · ".join(_cache_acquisition_phrase(c) for c in ordered) + "."
     return note
 
 
-# The Medal-of-Glory vendor is Shiro James. unit.json carries him as
-# `MedalogGloryTrader` — display name "Shiro James", with his own trader
-# model and portrait. `TODO_MOG_Merchant`, the "Glory Merchant" placeholder on
-# the generic BaseNPC_01, is a SEPARATE unit and is not him. An earlier note
-# here claimed the 2026 patch removed both and that Shiro now sells the Hero
-# caches; unit.json contradicts that, and the placeholders are still there.
-# The Glory Merchant scan attributes those two boxes to the id-shaped FName
-# `Glory_Merchant`, a placed-NPC id that matches no unit row —
-# _HEROIC_CACHE_VENDORS says why the seller keeps the "Shiro James" name.
-# Match on his NAME as well as the id, because the scan writes the
-# npc_sources `name` from the unit's display name while the id may not
+# Medal-of-Glory vendor: Shiro James (`MedalogGloryTrader` in unit.json).
+# Match on his name too; the scan's placed id (`Glory_Merchant`) may not
 # carry it.
 _MOG_VENDOR_KEY = "shirojames"
 
@@ -440,14 +442,8 @@ def is_mog_source(row_or_id) -> bool:
 
 
 def _mog_merchant_towns() -> tuple[str, ...]:
-    """The towns Shiro James stands in, from the scan's npc_sources (the
-    vendor rows — one per social hub); their zone ids resolve through
-    names.zone_name. Progression order (Z1 -> Z3), deduped; empty when the
-    scan predates the patch (no vendor captured).
-
-    Kept for the vendor's own location only. It is deliberately NOT used to
-    describe where the CACHES come from: a cache is a heroic BOSS drop, and
-    listing hub towns for it sent the reader to the wrong place."""
+    """Towns Shiro James stands in, from npc_sources, in progression order.
+    """
     rows = [r for r in (_data().get("npc_sources") or [])
             if is_mog_source(r)]
     towns: dict[str, str] = {}
@@ -458,149 +454,247 @@ def _mog_merchant_towns() -> tuple[str, ...]:
     return tuple(towns.values())
 
 
-# The Heroic / Hardmode caches and the loot tables they open into. The cache
-# ITEMS carry no drops[] rows of their own (the scan never captured the boss
-# -> cache edge), but the sheet's `HM_*` loot tables hold the real contents,
-# so the box is read from there instead of being described in prose.
-#
-# Which box each cache opens into, and the few facts the runtime cannot read
-# back. The link itself comes from the source sheet's
-# `props.gainItem.lootTable`, but the compiler PRUNES `props`, so the level
-# range and `max_items` below have to be maintained here by hand (verified
-# against assets/data/item.json on 2026-09-26). The compiler ALSO bakes the
-# whole gainItem onto each container's drops row as `gain_item` (see
-# compiled_container_facts below), so the hand facts are no longer unpinned:
-# the cache contract tests in tests/test_item_drops.py check `table` /
-# `level_min` / `level_max` / `max_items` against that compiled copy, which is
-# why they no longer need the loose sheet and now run in CI. `rarity` is NOT
-# here — the container's own `rarity` field survives compilation, so it is read
-# live. The roll's rarity SPAN is not here either: the compiler bakes a
-# gainItem clamp onto the drops row as `roll_rarity_min`/`roll_rarity_max`, and
-# container_roll_span() reads it live (see below).
-#
-#   HM_Gear_Cache_25   "Hero Gear Cache I"    -> HM_Items  (24 Epic, fixed 25)
-#   HM_Gear_Cache_35   "Hero Gear Cache II"   -> HM_Items  (24 Epic, fixed 35)
-#   HM_Weapon_Cache_25 "Hero Weapon Cache I"  -> WorldWeaponWithAffinity
-#   HM_Weapon_Cache_35 "Hero Weapon Cache II" -> WorldWeaponWithAffinity
-#   HM_Demon_Cache_25  "Chaotic Gear Cache I" -> HM_DemonGear (25 Epic, fixed 25)
-#   HM_Demon_Cache_35  "Chaotic Gear Cache II"-> HM_DemonGear (25 Epic, fixed 35)
-#   Rift_Gear_Cache    "Chaotic Gear Cache I" -> Rift_GearWithAffinity
-#   Rift_Gear_Cache_35 "Chaotic Gear Cache II"-> Rift_GearWithAffinity (fixed 35)
-#   Rift_Weapon_Cache  "Chaotic Weapon Cache I"-> Rift_WeaponWithAffinity
-#   Rift_Weapon_Cache_35 "Chaotic Weapon Cache II"-> Rift_WeaponWithAffinity
-#   Rift_Gift_Cache    "Chaotic Gift Cache I" -> Demon_Leg_Upgrade
-#   Rift_Gift_Cache_35 "Chaotic Gift Cache II"-> Demon_Leg_Upgrade (fixed 35)
-#
-# The 2026-12 refresh split every box into an "I" (the original, level 25 or
-# player-scale 1-25) and a "II" fixed-35 variant that reuses the SAME loot
-# table at the higher level. The sheet carries the numeral in the name now, so
-# the level is readable from the box itself rather than inferred from its id.
-#
-# WATCH THE NAME COLLISION: `Rift_Gear_Cache` and `HM_Demon_Cache_25` are both
-# named "Chaotic Gear Cache I" in game, and they are nothing alike — one is the
-# RARE player-scale box Mira sells for rift currency (what you have been
-# opening), the other the EPIC fixed-25 set. Nothing may resolve a box by
-# display name; always by item id.
-#
-# `player_scale` marks a box that rolls at YOUR level (level_min < level_max
-# with no fixed value), so a row's level is not knowable until it drops.
-#
-# `template` marks a table whose row NAMES are base templates rather than the
-# pieces you actually receive. `WorldWeaponWithAffinity` is the only one: its
-# four rows are the level-4 RARE craft-starter weapons (Glory, Dominion,
-# Radiance, Credence), but the cache that points at it advertises "Contains an
-# Epic world weapon level 25" — the weapon is rolled from the template at the
-# box's level and rarity, so neither the template's Rare/4 nor its name is what
-# you get. Without this flag the box renders as a Rare box, which is the exact
-# misreading the rest of this module exists to prevent.
-#
-# `via` is prose naming WHO hands the box over, and it is OPTIONAL: it is only
-# meaningful for a box that actually has a seller, and a hand-written string
-# cannot be kept true as the scan grows. Where we have a RECORDED seller it
-# lives in _HEROIC_CACHE_VENDORS below and the prose is derived from it, so
-# there is exactly one fact to keep true. The one `HM_` box with no recorded
-# seller carries no `via` at all: `HM_Demon_Cache_25` says UNRELEASED, which
-# is what the data supports, and it clears itself the moment a scan records a
-# source. The three Rift boxes keep theirs because Mira really does sell them
-# for Nightblood — which `cache_vendor()` independently recovers from the
-# sheet, so the string is a label, not the only evidence.
-#
-# THE TWO FACTS A SHOP CAPTURE CANNOT RECOVER. Keyed by item id, because the
-# shop UI does not use the item ids: the Medal of Glory trader's stock list
-# names them "HeroGearCache" and "HeroWeaponCache", which are the DISPLAY ids
-# of `HM_Gear_Cache_25` and `HM_Weapon_Cache_25` — the same two boxes, under
-# the names the sheet drops the HM_ prefix from.
-#
-# This started as a full hand-written record, added 2026-09-26 by dumping the
-# open shop: a `ui.win.MerchantUI` over an `ent.interactible.Npc` with exactly
-# two rows, "Hero Gear Cache" x1 @ 100 and "Hero Weapon Cache" x1 @ 100,
-# category General, iLevel 200, budgetScale 0.6551, scaledPrice 66. The
-# Glory Merchant scan has since recorded that SAME shop row for row, so
-# everything it could prove is now read back from the scan by
-# `_recorded_cache_vendor` and only the two leftovers below stay here.
-#
-# They matter because the item sheet records NEITHER box as a drop — the
-# whole `HM_` family has `drops: []` — and the Hero Weapon Cache's loot table
-# holds the level-4 RARE craft starters, whose own Guild Merchant rows
-# describe the base weapon rather than the box. So nothing in the item data
-# points at a seller, and reading it said "unreleased" for a box sitting in a
-# vendor's stock at 100 medals.
-#
-# `currency` — the shop charges through a CurrencyCounter the scanner never
-# read, so the scan's `price` is a bare number. THAT 100 is provable; that
-# those 100 are medals is not. Reading it as Nightblood or Demonic Souls
-# would be precisely the invention this module exists to prevent, so the
-# currency is named here and the amount is taken from the scan.
-#
-# `vendor` — the scan records an id-shaped FName read off the live NPC,
-# `Glory_Merchant`, which matches no unit in unit.json. That sheet holds two
-# candidates: `MedalogGloryTrader`, display name "Shiro James", with its own
-# trader model and portrait, and `TODO_MOG_Merchant`, display name "Glory
-# Merchant", a placeholder on the generic BaseNPC_01. Humanising the scan's id
-# would name the seller after the TODO stub, so the real trader keeps the
-# name — an independent memory scan of the 2026-09-26 session found the FName
-# `MedalogGloryTrader` sitting immediately beside both `HM_*_Cache_25` ids.
-# This is the one string to revisit if a scan ever records a display name.
+# Heroic / Hardmode cache specs and hand-recorded Hero-cache sellers.
+# The boxes carry no drops[] rows; contents come from their loot tables.
 # HAND-FACT: _HEROIC_CACHE_VENDORS
 _HEROIC_CACHE_VENDORS = {
-    # `price` is the ONE hand fact left: the Hero caches have `drops: []` and
-    # no Shop row in the index, so nothing derivable points at a seller. The
-    # old MerchantUI sheet supplied the 100-medal amount; with the sheet gone
-    # it is recorded here, and `_recorded_cache_vendor` reports no seller when
-    # it is missing rather than inventing one.
+    # Seller, currency and price are hand-recorded; no price means no seller.
+    # Both Hero tiers are on Shiro James's counter (Z4 shop lists Hero Gear
+    # Cache II and Hero Weapon Cache II at 100, same as the level-25 pair).
     "HM_Gear_Cache_25": {"vendor": "Shiro James, the Medal of Glory vendor",
                          "currency": "BadgeOfGlory", "price": 100},
     "HM_Weapon_Cache_25": {"vendor": "Shiro James, the Medal of Glory vendor",
                            "currency": "BadgeOfGlory", "price": 100},
+    "HM_Gear_Cache_35": {"vendor": "Shiro James, the Medal of Glory vendor",
+                         "currency": "BadgeOfGlory", "price": 100},
+    "HM_Weapon_Cache_35": {"vendor": "Shiro James, the Medal of Glory vendor",
+                           "currency": "BadgeOfGlory", "price": 100},
+    # Mira's live shop lists the Epic Chaotic Gear Cache I and II at 10, the
+    # price her gear caches have always carried.
+    "HM_Demon_Cache_25": {"vendor": "Mira, Demon Huntress",
+                          "currency": "Nightblood", "price": 10},
+    "HM_Demon_Cache_35": {"vendor": "Mira, Demon Huntress",
+                          "currency": "Nightblood", "price": 10},
 }
+
+# HAND-FACT: _SCANNED_VENDOR_TOWNS
+# Towns a recorded seller was seen in during a live UI scan when no
+# npc_sources row places her there. Each entry is (zone, (x, y)) from the
+# scan's vendor_pos; the town name comes from the zone, so it sorts with the
+# npc_sources towns. Keyed by the vendor display name.
+_SCANNED_VENDOR_TOWNS = {
+    # merchant_npc_Riftstalker_Mira_flat.json (2026-12-17): Mira's Z4 shop.
+    "Mira, Demon Huntress": (("Z4_Almaz_HUB", (1446.5, -1459.3)),),
+}
+
+# HAND-FACT: _SCANNED_VENDOR_OFFERS
+# Live shop scans whose price is readable but currency is not: the amount
+# rides `shop_price` (bare SHOP n), not `cost`; never guess a coin.
+# Each entry: vendor title, scanner id, zone, scan pos, {item_id: price}.
+_SCANNED_VENDOR_OFFERS = (
+    {
+        "vendor": "Rumi, Demon Huntress",
+        "source_id": "Riftstalker_Intendant",
+        "zone": "Z4_Almaz_HUB",
+        "pos": (1448.8, -1442.0, 247.5),
+        "items": {
+            "HM_Demon_Cache_35": 20,
+            "Mount_Demon_07": 10000,
+            "Glider_Demon_Hunters_01": 10000,
+            "Mount_Bear_Demon": 10000,
+            "Glider_Feather_Demon": 10000,
+            "TPRiftStone_Perma": 1000,
+        },
+    },
+    # Mira's live shops: Z4 (Riftstalker_Mira) and Z3 (DemonicSoul). Both
+    # scans list her Epic Rogue sigil; her caches already have their sellers
+    # and towns from the item data and the scan-town record.
+    {
+        "vendor": "Mira, Demon Huntress",
+        "source_id": "Riftstalker_Mira",
+        "zone": "Z4_Almaz_HUB",
+        "pos": (1446.5, -1459.3, 247.5),
+        "items": {"DemonSigil_Rogue_Vampiric_Mark": 5},
+    },
+    {
+        "vendor": "Mira, Demon Huntress",
+        "source_id": "DemonicSoul",
+        "zone": "Z3_CrimsonIsland_South",
+        "pos": (578.8, -86.7, 57.0),
+        "items": {"DemonSigil_Rogue_Vampiric_Mark": 5},
+    },
+    # Zoey's Z4 counter: mounts, gliders, pets, upgrade dust/crystals, stones
+    # and her recipe/plan/formula stock. Scan ids are mapped to the real item
+    # ids (DarkDemodoggo -> DemonDog_Blue, Plan:... -> Recipe_..., etc.).
+    {
+        "vendor": "Zoey, Demon Huntress",
+        "source_id": "Riftstalker_Zoey",
+        "zone": "Z4_Almaz_HUB",
+        "pos": (1454.7, -1454.6, 247.5),
+        "items": {
+            "Mount_Demon_01": 10000,
+            "Mount_Demon_05": 10000,
+            "Mount_Goat_06": 5000,
+            "Mount_Boar_06": 5000,
+            "Mount_Griffin_Demon": 10000,
+            "Glider_Demon_Blue": 7500,
+            "Glider_Demon_Red02": 7500,
+            "Glider_Bagon_Demon": 7500,
+            "Glider_CristalRacoon_Demon": 7500,
+            "DemonDog_Blue": 5000,
+            "Goat_Demon": 5000,
+            "UpgradeAll": 100,
+            "UpgradeEpic": 100,
+            "UpgradeAll_2": 100,
+            "UpgradeEpic_2": 100,
+            "TPRiftStone_Perma": 100,
+            "TPDeathStone": 100,
+            "Recipe_VesselPotion": 1000,
+            "Recipe_SacrificePotion": 1000,
+            "Recipe_DominationCursedCutEye": 1000,
+            "Recipe_BrutalityCursedCutEye": 1000,
+            "Recipe_ViceCursedCutEye": 1000,
+            "Recipe_FanatismCursedCutEye": 1000,
+            "Recipe_Cook_Demon_1": 1000,
+            "Recipe_Cook_Demon_2": 1000,
+            "Recipe_Cook_Demon_3": 1000,
+            "Recipe_Cook_Demon_4": 1000,
+            "Recipe_Cook_Demon_5": 1000,
+            "Recipe_Cook_Demon_6": 1000,
+            "Recipe_ScrollOfCorruptedStrength": 1000,
+            "Recipe_ScrollOfCorruptedDexterity": 1000,
+            "Recipe_ScrollOfCorruptedIntellect": 1000,
+            "Recipe_ScrollOfCorruptedFaith": 1000,
+        },
+    },
+    {
+        "vendor": "Nelly Xyr",
+        "source_id": "Pilgrim_Intendant",
+        "zone": "Z3_CrimsonIsland_South",
+        "pos": (585.1, -72.2, 57.0),
+        "items": {
+            "Mount_Goat_07": 10000,
+            "Glider_Crimson07": 10000,
+            "SparkCube": 1000,
+            "Mount_SnowPanther_04": 10000,
+            "Glider_Feather_Green": 10000,
+        },
+    },
+    # Major Frostbite (Snowman_Event, scanner id MountIdle): the same mount
+    # and glider counter in all four main towns. The Z4 offer comes from
+    # merchant_npc_MountIdle_flat.json (2026-12-18); the other three positions
+    # come from the Snowman_Event placements in W1_Siagarta gameplayData.
+    {
+        "vendor": "Major Frostbite",
+        "source_id": "MountIdle",
+        "zone": "Z1_Primevalley_Hub",
+        "pos": (-338.8, 1437.7, 52.5),
+        "items": {
+            "Mount_Bear_Beige": 1000,
+            "Mount_SnowPanther_06": 1000,
+            "Glider_Bagon_Grey_01": 500,
+            "Glider_CristalOwl_Brown_02": 500,
+            "Beetle_Ice_01": 2000,
+        },
+    },
+    {
+        "vendor": "Major Frostbite",
+        "source_id": "MountIdle",
+        "zone": "Z2_Azuram_Hub",
+        "pos": (1340.5, 230.3, 180.0),
+        "items": {
+            "Mount_Bear_Beige": 1000,
+            "Mount_SnowPanther_06": 1000,
+            "Glider_Bagon_Grey_01": 500,
+            "Glider_CristalOwl_Brown_02": 500,
+            "Beetle_Ice_01": 2000,
+        },
+    },
+    {
+        "vendor": "Major Frostbite",
+        "source_id": "MountIdle",
+        "zone": "Z3_CrimsonIsland_South",
+        "pos": (556.8, -92.7, 57.6),
+        "items": {
+            "Mount_Bear_Beige": 1000,
+            "Mount_SnowPanther_06": 1000,
+            "Glider_Bagon_Grey_01": 500,
+            "Glider_CristalOwl_Brown_02": 500,
+            "Beetle_Ice_01": 2000,
+        },
+    },
+    {
+        "vendor": "Major Frostbite",
+        "source_id": "MountIdle",
+        "zone": "Z4_Almaz_HUB",
+        "pos": (1343.6, -1479.1, 247.5),
+        "items": {
+            "Mount_Bear_Beige": 1000,
+            "Mount_SnowPanther_06": 1000,
+            "Glider_Bagon_Grey_01": 500,
+            "Glider_CristalOwl_Brown_02": 500,
+            "Beetle_Ice_01": 2000,
+        },
+    },
+)
+
+
+def _scanned_offer_loc(entry: dict) -> str:
+    """The scan row's raw location string, in the index's zone/pos shape."""
+    zone = entry.get("zone") or ""
+    town = names.zone_name(zone) if zone else None
+    head = f"{zone} ({town})" if town else zone
+    pos = entry.get("pos") or ()
+    coords = f"({pos[0]:.1f},{pos[1]:.1f})" if len(pos) >= 2 else ""
+    return " | ".join(bit for bit in (head, coords) if bit)
+
+
+def _scanned_offer_rows(item_id: str) -> list[dict]:
+    """Resolved drop-row shape for scanned sales with no readable currency."""
+    out: list[dict] = []
+    for entry in _SCANNED_VENDOR_OFFERS:
+        price = (entry.get("items") or {}).get(item_id)
+        if price is None:
+            continue
+        pos = entry.get("pos") or ()
+        vpos = ({"x": pos[0], "y": pos[1], "z": pos[2]}
+                if len(pos) >= 3 else {})
+        loc = _scanned_offer_loc(entry)
+        out.append({
+            "source": entry.get("vendor") or "",
+            "source_id": entry.get("source_id") or "",
+            "kind": "npc",
+            "loc": loc,
+            "table": "Shop",
+            "prob": 1.0,
+            "amount": None,
+            "cost": None,
+            "rolls": 1,
+            "quiet": False,
+            "rift": is_rift_location(loc),
+            "boss": False,
+            "dungeon": None,
+            "shop_price": int(price),
+            "shop_qty": 1,
+            "vendor_pos": vpos,
+        })
+    return out
 
 
 # HAND-FACT: _HEROIC_CACHE_SPECS
+# Loot table, level range and max items for each box; `via` is optional.
 _HEROIC_CACHE_SPECS = {
-    # no `via` on the `HM_` boxes: Shiro's two are derived from
-    # _HEROIC_CACHE_VENDORS, and the third says UNRELEASED.
     "HM_Gear_Cache_25": {
         "table": "HM_Items", "level_min": 25, "level_max": 25,
         "max_items": 2, "player_scale": False, "template": False},
-    # The ONE box whose roll is clamped rather than fixed: its source sheet
-    # carries `props.gainItem.rarity = {min: "Epic"}` (re-read 2026-10-05) — a
-    # FLOOR, not a rarity, so an open hands out Epic OR any rung above it (the
-    # in-game Choose a Reward screen showed an Epic "Glory" beside a Legendary
-    # "Dominion" from one open). Every other box has no `rarity` on its
-    # gainItem and hands out the container's own rarity. The clamp is NOT
-    # recorded here: the compiler bakes it onto this container's drops row as
-    # `roll_rarity_min`, and container_roll_span() reads the span from there, so
-    # a patch that adds or removes a clamp is picked up without editing this
-    # table.
+    # Both Hero Weapon Caches clamp at Epic; container_roll_span() reads it.
     "HM_Weapon_Cache_25": {
         "table": "WorldWeaponWithAffinity", "level_min": 25, "level_max": 25,
         "max_items": 2, "player_scale": False, "template": True},
     "HM_Demon_Cache_25": {
         "table": "HM_DemonGear", "level_min": 25, "level_max": 25,
         "max_items": 2, "player_scale": False, "template": False},
-    # The 2026-12 "II" tier: the same loot tables at a fixed level 35. The
-    # compiled `gain_item` confirms 35-35 for every one of them, and the Rift
-    # pair stops being player-scale (the 1-25 originals above still are).
+    # Level-35 "II" boxes reuse the same tables at fixed level 35.
     "HM_Gear_Cache_35": {
         "table": "HM_Items", "level_min": 35, "level_max": 35,
         "max_items": 2, "player_scale": False, "template": False},
@@ -639,19 +733,8 @@ _HEROIC_CACHE_SPECS = {
 # cache id -> its loot table (the one fact every caller needs)
 _HEROIC_CACHE_TABLES = {cid: s["table"] for cid, s in _HEROIC_CACHE_SPECS.items()}
 
-# Boxes whose SHEET name collides with another box's, given a name to be
-# listed under instead. This is a DISPLAY disambiguator, never a lookup key:
-# `Rift_Gear_Cache` and `HM_Demon_Cache_25` are both "Chaotic Gear Cache I"
-# in game (and the level-35 pair both "Chaotic Gear Cache II"), and on Mira's
-# vendor line they sit side by side, so the chips read as the same box —
-# different tier, different level model, different contents, same words.
-#
-# The qualifier is ours, not the game's. The game still calls it "Chaotic
-# Gear Cache I/II", which is what its own item page shows; this name is for
-# LISTS, where telling two boxes apart is the whole job. The Hero Gear/Weapon
-# boxes need nothing: following their "Hero" prefix is what makes the
-# Nightling's read as the Heroic member of its own family rather than a second
-# rarity of the Rare one.
+# Display-only names for boxes whose sheet names collide (Rift vs Heroic).
+# Never use these as lookup keys.
 # HAND-FACT: _CACHE_DISPLAY_NAME
 _CACHE_DISPLAY_NAME = {
     "HM_Demon_Cache_25": "Heroic Chaotic Gear Cache I",
@@ -674,26 +757,10 @@ def cache_display_name(cache_id: str) -> str:
 
 
 def container_roll_span(row: dict) -> tuple[str, str]:
-    """The rarity span an open of the container `row` can hand out, as
-    (floor, ceiling).
+    """The (floor, ceiling) rarity span an open of `row` can hand out.
 
-    A container's `props.gainItem.rarity` clamps the roll; the compiler bakes
-    its `min`/`max` onto the drops row as `roll_rarity_min`/`roll_rarity_max`.
-    A FLOOR alone means the roll is clamped there and climbs to the best
-    rarity the game has (the ladder top); both ends mean exactly that span;
-    neither means the roll IS the container's own `rarity` — a point.
-
-    Two containers in the game's data carry a clamp today (both Hero Weapon
-    Caches, an Epic floor up to Legendary), and this READS it instead of
-    hard-coding it, so a patch that adds or drops a clamp needs no edit here.
-
-    NO CLAMP means the span is a POINT equal to the container's own `rarity`
-    — which is the tier every surface already shows. That is the whole of the
-    non-Heroic boxes: both Rift gear caches, the Rift gift cache and the
-    starter "Mysterious Cache" (`Z1_WeaponBundle`) all come back as a single
-    rarity, so printing a separate "span" for them would only repeat the
-    tier. That is why nothing does; only the clamped box reads wider than its
-    own tier, and only there is a span worth rendering.
+    Reads the compiled `roll_rarity_min` / `roll_rarity_max` clamp. A floor
+    alone climbs to the top rarity; no clamp is a point at the box's rarity.
     """
     box = row.get("rarity") or ""
     if row.get("roll_rarity_max"):
@@ -706,19 +773,9 @@ def container_roll_span(row: dict) -> tuple[str, str]:
 
 
 def compiled_container_facts() -> dict[str, dict]:
-    """Every `LootableContainer` the COMPILED drops shim declares, as
-    `{item id: {"gain": <its props.gainItem>, "rarity": <the box's rarity>}}`.
+    """Every compiled `LootableContainer`: id -> {gain, rarity}.
 
-    The item sheet prunes `props`, so the compiler bakes each container's
-    whole `gainItem` (loot table, level range, `maxItems`, rarity clamp) onto
-    its drops row as `gain_item` — beside `roll_rarity_min`. Reading it HERE,
-    not the loose `assets/data/item.json`, is what lets the cache contract
-    tests run in CI where the game dump is absent: the same spec-vs-truth
-    check is now pinned against the shim the app actually ships.
-
-    A container is recognised by its compiled `type`, never a hand-written id
-    list, so a box the game gains turns up here — and fails the contract — as
-    soon as a scan records it.
+    Reads the compiler-baked `gain_item` on the drops row, not the loose sheet.
     """
     out: dict[str, dict] = {}
     for iid, row in (_data().get("items") or {}).items():
@@ -733,21 +790,9 @@ def compiled_container_facts() -> dict[str, dict]:
 
 @lru_cache(maxsize=None)
 def heroic_cache_spec() -> dict[str, dict]:
-    """Cache item id -> what the sheet says the box itself is, as
-    {table, level_min, level_max, max_items, player_scale, template, rarity,
-    rarity_min, rarity_max, name}. `rarity`/`name` are read live off the
-    container item, and the `rarity_min`/`rarity_max` span off the container's
-    compiled `roll_rarity_min` clamp; the rest comes from _HEROIC_CACHE_SPECS.
-    Resolve by ITEM ID: the I/II pairs share their names across the Rift and
-    Heroic tiers, so use cache_display_name() for anything a human reads and
-    this only for facts.
-
-    `rarity` is the CONTAINER's own field — the box's tier in a list. What an
-    open HANDS OUT is the span `rarity_min`..`rarity_max`, and for ten of the
-    twelve boxes the span is a point equal to `rarity`. The two Hero Weapon
-    Caches are the exception: their gainItem clamps the roll at Epic and leaves
-    the ceiling open, so their span is Epic..the ladder top (Legendary) — see
-    container_roll_span()."""
+    """Cache item id -> {table, level_min, level_max, max_items, player_scale,
+    template, rarity, rarity_min, rarity_max, name}. Resolve by item id.
+    """
     items = _data().get("items", {})
     out: dict[str, dict] = {}
     for cid, spec in _HEROIC_CACHE_SPECS.items():
@@ -763,35 +808,11 @@ def heroic_cache_spec() -> dict[str, dict]:
 
 @lru_cache(maxsize=None)
 def heroic_cache_contents() -> dict[str, tuple[dict, ...]]:
-    """Cache item id -> what is inside it, one dict per piece.
+    """Cache item id -> tuple of piece dicts from its loot table.
 
-    Read from the sheet's `HM_*` loot tables (via the normal cdb path, so it
-    works in the frozen build and needs no scan of its own). Each entry:
-    {item, label, slot, rarity, type, level, template}. Ordered by slot
-    progression using the same order the gear tiles use, so the box reads
-    head -> boots.
-
-    Every row reports the BOX's `rarity`, not the table row's own: the table is
-    the pool, the container's `rarity` is what the roll hands you. That agrees
-    for every non-templated box; it disagrees for the weapon caches, whose rows
-    are level-4 RARE craft starters inside an Epic box.
-
-    `rarity_min`/`rarity_max` report the SPAN an open can hand out — equal for
-    ten of the twelve boxes, and Epic..Legendary for the weapon caches, whose
-    gainItem clamps the roll at Epic and lets it climb (see
-    `heroic_cache_spec`). A surface that prints "Epic" alone is telling the
-    floor as the whole story.
-
-    `level` is the box's fixed level, or None for a `player_scale` box — Mira's
-    Chaotic Gear/Weapon caches roll at YOUR level (1-25), so the level is not
-    knowable until it drops and is reported as the range instead.
-
-    `template` marks a box where the row's NAME is a base template rather than
-    the granted piece (the Hero Weapon Cache, whose four names are craft-starter
-    weapons). The rest name the real pieces.
-
-    A cache with no table (or an empty one) maps to () rather than being
-    omitted, so the UI can say "contents not recorded" honestly.
+    Each piece: {item, label, slot, type, rarity, rarity_min, rarity_max,
+    level, template}. Rows are sorted by slot. A box with no table maps to ()
+    rather than being omitted.
     """
     from .. import cdb
     order = _SLOT_ORDER
@@ -834,19 +855,7 @@ def heroic_cache_contents() -> dict[str, tuple[dict, ...]]:
 
 
 def _derived_container_spec(cache_id: str, row: dict) -> dict | None:
-    """The spec for a compiled `LootableContainer` the hand table does NOT
-    claim, derived entirely from the compiler-baked `gain_item`.
-
-    A specced box carries hand facts the game data does not hold (whether its
-    table is a rolling TEMPLATE, and who sells it); a box the hand table never
-    claimed is described from what the shim DOES carry — the loot table, the
-    level range, `maxItems` and the rarity clamp — so it is surfaced instead
-    of left as an invisible test-only exclusion.
-
-    `template` is False here on purpose: the app does not claim a rolling
-    template it cannot evidence, so the contents report each row's OWN
-    rarity/level — the table's real pool — rather than the box's. `None` when
-    the row is not a container with a gainItem, so the caller can skip it.
+    """Spec for a compiled container not in the hand table, from `gain_item`.
     """
     gain = row.get("gain_item")
     if not isinstance(gain, dict) or not gain.get("lootTable"):
@@ -871,16 +880,7 @@ def _derived_container_spec(cache_id: str, row: dict) -> dict | None:
 
 @lru_cache(maxsize=None)
 def container_spec() -> dict[str, dict]:
-    """Container item id -> the facts an open needs, for EVERY compiled
-    `LootableContainer`: the hand-specced Heroic/Rift boxes
-    (`heroic_cache_spec`) plus the ones the hand table never claimed, derived
-    from the compiled `gain_item` by `_derived_container_spec`.
-
-    This generic layer is what makes the Items page SURFACE every box the game
-    ships — the starter "Mysterious Cache" (`Z1_WeaponBundle`) included —
-    instead of hiding the unclaimed ones behind a test-only exclusion list.
-    `container_contents` lists what they hold and the item page's Contains
-    section renders them exactly like a specced box.
+    """Container id -> facts for every compiled `LootableContainer`.
     """
     out = dict(heroic_cache_spec())
     for cid, row in (_data().get("items") or {}).items():
@@ -896,16 +896,7 @@ def container_spec() -> dict[str, dict]:
 
 @lru_cache(maxsize=None)
 def container_contents() -> dict[str, tuple[dict, ...]]:
-    """Container item id -> what is inside it, for EVERY compiled container.
-
-    A hand-specced box is served by `heroic_cache_contents` unchanged — its
-    hand spec says the table is the pool and the container is the roll, so its
-    rows report the BOX's rarity/level. A DERIVED box reports each table row's
-    OWN rarity and level instead: the app has no hand claim that its table is a
-    rolling template, so it states only the real pool it can read.
-
-    Every container the shim declares maps to a (possibly empty) tuple, so a
-    caller can tell "no pieces recorded" from "not a container".
+    """Container id -> contents for every compiled container (empty if none).
     """
     from .. import cdb
     order = _SLOT_ORDER
@@ -954,46 +945,14 @@ def is_heroic_cache(item_id: str) -> bool:
 
 @lru_cache(maxsize=1)
 def _unreleased_cache_ids() -> frozenset[str]:
-    """The boxes no source anywhere in the scan points at.
-
-    A box is RELEASED when at least one of its contents carries a recorded
-    drop row — Mira's Chaotic Gear Cache is, because every one of its 25
-    pieces names her and a Nightblood price. The `HM_` Hardmode boxes (the
-    level-25 Demon box plus the three level-35 boxes the 2026-12 refresh
-    added) are not: `HM_DemonGear` and `HM_Items` have no vendor, boss, chest
-    or crate row on any of their 49 pieces, and no vendor NPC exists in a rift
-    to sell one (verified live 2026-09-26: a rift scene holds 25 elements,
-    every one a chest / portal / trigger / spawn, zero NPCs).
-
-    That is the signature of authored-but-unreachable content: the boxes ship
-    with real tooltips and real loot tables, but nothing hands them out. They
-    are labelled UNRELEASED rather than given an invented source, and the
-    moment a scan records one they stop being unreleased with no code change.
-
-    A vendor we have RECORDED beats any inference from the pieces: the two
-    Hero caches are sold by the Medal of Glory trader (proved live, see
-    _HEROIC_CACHE_VENDORS) even though nothing in the item sheet points at
-    them, so they are released. That check has to come first — otherwise a
-    box with a known seller can still read as unreleased, which is how the
-    Hero Weapon Cache was briefly mislabelled.
+    """The boxes with no recorded source; a recorded seller counts as released.
     """
     out = set()
     for cid, box in heroic_cache_contents().items():
         if _HEROIC_CACHE_VENDORS.get(cid):
             continue          # we have seen this one sold
-        # resolve_drops, NOT merge_drops: merge_drops appends the box row
-        # this function is deciding whether to append, so asking it would
-        # recurse (cache_is_unreleased -> _unreleased_cache_ids ->
-        # merge_drops -> _with_cache_row -> cache_is_unreleased). Only a
-        # REAL recorded source counts, which is exactly resolve_drops.
-        #
-        # A `template` box's rows are base weapons, so their own drop rows
-        # describe the WEAPON (the craft starters' Guild Merchant rows), not
-        # the box. Judge it on the box's OWN recorded sources instead: a
-        # drop/shop row on the container itself, or a vendor row attributed
-        # to the box's loot table (the edge cache_vendor follows to Mira).
-        # A future scan that records either one releases the box with no
-        # code change, exactly like a non-templated box's piece rows do.
+        # resolve_drops, not merge_drops, avoids recursion. A template box is
+        # judged on the box's own sources, not its base-weapon pieces.
         spec = heroic_cache_spec().get(cid) or {}
         if spec.get("template"):
             table = spec.get("table") or ""
@@ -1009,26 +968,50 @@ def _unreleased_cache_ids() -> frozenset[str]:
 
 
 def cache_is_unreleased(cache_id: str) -> bool:
-    """True when nothing in the scan hands out this box — the data exists and
-    is fully authored, but no source points at it. Not a guess about a gate:
-    it is the absence of every recorded edge."""
+    """True when no recorded source hands out this box.
+    """
     return (cache_id or "") in _unreleased_cache_ids()
 
 
-def _recorded_cache_vendor(cache_id: str, rec: dict) -> dict | None:
-    """A box's seller, from the one hand fact the index does not carry.
+def _recorded_vendor_towns(vendor: str) -> tuple[str, ...]:
+    """Towns a recorded seller stands in, from npc_sources plus any live
+    scan row that places her somewhere else, in progression order. Shiro
+    James matches through `is_mog_source`; any other recorded seller matches
+    by display name, the same name the index rows carry.
+    """
+    if is_mog_source(vendor):
+        return _mog_merchant_towns()
+    want = (vendor or "").strip().lower()
+    if not want:
+        return ()
+    towns: dict[str, str] = {}
+    for r in _data().get("npc_sources") or []:
+        nm = (r.get("name") or "").strip().lower()
+        if not nm or not (nm == want or nm in want or want in nm):
+            continue
+        zone = r.get("zone") or ""
+        town = names.zone_name(zone)
+        if town:
+            towns[zone] = town
+    for who, rows in _SCANNED_VENDOR_TOWNS.items():
+        nm = who.strip().lower()
+        if nm != want:
+            continue
+        for zone, _pos in rows:
+            town = names.zone_name(zone)
+            if town:
+                towns[zone] = town
+    return tuple(towns[z] for z in sorted(towns))
 
-    The Hero caches have `drops: []` in the item sheet and no Shop row in the
-    drops index, so nothing derivable points at Shiro James. `rec` is the
-    whole record: the seller's name, the currency, and the listed price. None
-    when the record carries no price, so a missing fact reports the box as
-    having no seller rather than inventing one.
+
+def _recorded_cache_vendor(cache_id: str, rec: dict) -> dict | None:
+    """A box's recorded seller, or None when the record has no price.
     """
     price = rec.get("price")
     if not isinstance(price, (int, float)):
         return None
     cost = [{"kind": rec.get("currency") or "", "amount": int(price)}]
-    locs = list(_mog_merchant_towns())
+    locs = list(_recorded_vendor_towns(rec.get("vendor") or ""))
     return {"source": rec.get("vendor") or "", "source_id": "",
             "cost": cost,
             "locs": locs, "n_locs": len(locs)}
@@ -1036,24 +1019,11 @@ def _recorded_cache_vendor(cache_id: str, rec: dict) -> dict | None:
 
 @lru_cache(maxsize=None)
 def cache_vendor(cache_id: str) -> dict | None:
-    """The vendor that sells a box, and what it costs — or None.
+    """The vendor that sells a box and its cost, or None.
 
-    A RECORDED seller wins: _HEROIC_CACHE_VENDORS names the boxes we have
-    actually watched being sold, which is stronger evidence than anything the
-    sheet can offer, since the sheet records no container at all. The sale
-    itself is read back from the scan, so that table is only the two facts
-    the scan cannot see (see _recorded_cache_vendor).
-
-    Failing that, the vendor is recovered indirectly. The scan never records
-    the CONTAINER (every box's own `drops` is empty), but it records the
-    vendor's LOOT TABLE against every item inside that table. So look for a
-    piece of this box whose npc drop row names the box's own table: that row
-    is the sale, one level up from the piece. This is how Mira is found.
-
-    Returns {source, source_id, cost, locs, n_locs} — the same shape the Drops
-    From npc rows use. None when there is neither a recorded seller nor a
-    piece carrying such a row, which is the whole story for the one `HM_`
-    box nothing in the data points at.
+    A recorded seller wins. Otherwise, look for a piece of the box whose npc
+    drop row names the box's own loot table. Return shape: {source,
+    source_id, cost, locs, n_locs}.
     """
     rec = _HEROIC_CACHE_VENDORS.get(cache_id)
     if rec:
@@ -1085,19 +1055,10 @@ def cache_vendor(cache_id: str) -> dict | None:
 
 
 def cache_vendors(cache_id: str) -> tuple[dict, ...]:
-    """EVERY recorded seller of a box, the one cache_vendor names first.
+    """Every recorded seller of a box, in cache_vendor shape.
 
-    A box can sit on more than one counter. Rift_Gear_Cache is the case that
-    proves it: the drops index puts Mira on it (recovered from the pieces
-    inside, one level below the container), while the scan recorded the
-    Intendant putting the box itself on his counter. Both are true, and
-    cache_vendor alone could only ever report Mira — so a player watching the
-    Intendant was told the box came from someone else.
-
-    Each entry is the cache_vendor shape, with `shop_price` added for a
-    recorded sale (the sheet names no currency, only an amount). Primary
-    first, then the others in the order the drops list them. () when the box
-    has no seller at all.
+    The primary seller comes first, then other counters in drops order.
+    `shop_price` is added for a recorded sale. Returns () when none sell it.
     """
     primary = cache_vendor(cache_id)
     out: list[dict] = [dict(primary)] if primary else []
@@ -1134,12 +1095,7 @@ def currency_label(kind: str) -> str:
 
 
 def cache_via(cache_id: str) -> str:
-    """Who hands this box over, in prose. Only called for a RELEASED box.
-
-    Prefers the hand-written `via` label, and falls back to the vendor the
-    scan actually recorded — so a released box with no string still names its
-    real seller instead of the old bare "a drop", which was both vague and
-    wrong for every box here (they are bought, not killed for).
+    """Who hands this box over, in prose. Prefer `via`, else cache_vendor().
     """
     via = (heroic_cache_spec().get(cache_id) or {}).get("via")
     if via:
@@ -1163,22 +1119,10 @@ def cache_via(cache_id: str) -> str:
 
 @lru_cache(maxsize=None)
 def vendor_caches(vendor: str) -> tuple[dict, ...]:
-    """Every box a vendor sells, as the vendor's actual STOCK.
-
-    The gear tab flattened each box into the pieces inside it, so a vendor's
-    pane read "VENDOR GEAR - 25 pieces - sold by Mira" and never showed the
-    three boxes you actually walk up and buy. This returns the boxes, so the
-    pane can name them.
+    """Every box a vendor sells, ordered gear / weapon / gift.
 
     Each: {cache, name, rarity, cost, locs, n_pieces, player_scale, level}.
-    Boxes with no recorded vendor (the `HM_` Hardmode three) are NOT here —
-    use unreleased_caches() for those. Ordered gear / weapon / gift, then by
-    name, so the pane reads in the order a vendor's stock is presented.
-
-    `vendor` matches case-insensitively and need not be the full name, so
-    "Mira" finds "Mira, Demon Huntress"; an exact match wins over a partial
-    one, and a partial match over a longer unrelated name. An unknown vendor
-    returns () rather than raising.
+    `vendor` matches case-insensitively; exact match wins over partial.
     """
     want = (vendor or "").strip().lower()
     if not want:
@@ -1335,6 +1279,33 @@ def _caches_by_item() -> dict[str, tuple[str, ...]]:
             for iid, caches in out.items()}
 
 
+def _cache_acquisition_phrase(cache_id: str) -> str:
+    """One cache's line in a piece's acquisition note: its listed name and
+    how it levels — player-scale chest (1-25), fixed level 35 chest, or the
+    piece count for a non-leveled gift cache — plus an unreleased marker
+    when no source hands the box out."""
+    spec = heroic_cache_spec().get(cache_id) or {}
+    name = cache_display_name(cache_id)
+    table = spec.get("table") or ""
+    max_items = spec.get("max_items") or 1
+    lo, hi = spec.get("level_min"), spec.get("level_max")
+    if table == "Demon_Leg_Upgrade":
+        tail = (f"rolls {max_items} "
+                f"piece{'s' if max_items != 1 else ''}")
+    elif spec.get("player_scale"):
+        tail = f"player-scale chest ({lo or '?'}-{hi or '?'})"
+    elif hi:
+        tail = f"level {hi} chest"
+    elif max_items:
+        tail = (f"rolls {max_items} "
+                f"piece{'s' if max_items != 1 else ''}")
+    else:
+        tail = "chest"
+    if cache_is_unreleased(cache_id):
+        tail += " (unreleased)"
+    return f"{name} — {tail}"
+
+
 def _cache_contents_note(caches: tuple[str, ...]) -> str:
     """The card line for a piece that comes out of one or more boxes.
 
@@ -1400,18 +1371,12 @@ def _heroic_cache_summary() -> str:
 
 @lru_cache(maxsize=1)
 def mog_exchange() -> tuple[dict, ...]:
-    """Shiro James's stock (the Medal of Glory vendor) — items priced at
-    Medal of Glory cost (the BadgeOfGlory spend list).
+    """Shiro James's stock priced in Medal of Glory (`BadgeOfGlory`).
 
-    Vendor stock rides the ITEM's drops[] rows with table=Shop and a cost
-    list (the same convention as Zoey's Spark Crystals at 100 DemonicSoul
-    and Mira's sigils at 5 Nightblood): a Shiro James source row on the
-    item + cost entries naming BadgeOfGlory. Each dict: {item, label, qty,
-    currency}, in the sheet's order. His capture may predate the priced
-    rows (the shop rows exist but carry no costs), so unpriced rows are
-    skipped rather than rendered as
-    invented listings; a future scan that records the real stock lights
-    this up with no code change. () while the stock is unrecorded."""
+    Reads item drops[] rows with table=Shop and a BadgeOfGlory cost. Each
+    entry: {item, label, qty, currency}. Unpriced rows are skipped; returns
+    () while no stock is recorded.
+    """
     srcs, tbls = _sources(), _tables()
     mog_srcs = {i for i, s in enumerate(srcs) if is_mog_source(s)}
     if not mog_srcs:
@@ -1706,14 +1671,52 @@ def item_source_max_level(item_id: str) -> int | None:
     return None
 
 
+@lru_cache(maxsize=1)
+def _dungeon_unit_ids() -> frozenset[str]:
+    """Every unit the dungeon sheet places inside an instance (boss + mobs)."""
+    from .. import dungeons
+    return frozenset(dungeons.unit_to_dungeon_map())
+
+
+@lru_cache(maxsize=None)
+def item_is_dungeon_gear(item_id: str) -> bool:
+    """True when a piece drops inside a dungeon instance.
+
+    Two proofs, both real: the per-faction set pieces come from the
+    dungeons' own crate / WorldLoot pools (the scan records no rows for
+    them, and the id names the faction), and any other piece counts when
+    one of its unit sources is a boss or mob the dungeon sheet places
+    inside an instance.
+
+    The level matters: a dungeon ships Normal, Veteran and Heroic runs,
+    and the Veteran and Heroic drops are at the game's max level, so the
+    gear tables read dungeon gear at the cap, never at the dungeon's
+    base level.
+    """
+    if not item_id:
+        return False
+    if _DUNGEON_SET_RE.search(item_id):
+        return True
+    it = _data().get("items", {}).get(item_id) or {}
+    srcs = _sources()
+    units = _dungeon_unit_ids()
+    for dr in it.get("drops") or []:
+        si = dr.get("s", -1)
+        s = srcs[si] if isinstance(si, int) and 0 <= si < len(srcs) else {}
+        if s.get("kind") == "unit" and s.get("id") in units:
+            return True
+    return False
+
+
 @lru_cache(maxsize=None)
 def item_vendor_levels(item_id: str) -> tuple[int, ...]:
     """The item levels at which the Guild Merchants sell an item — one per
-    stamped town (Tyrna L20, Lower Ramburg L25), sorted ascending. Shop
-    gear sold by the town vendors scales to each town's item level, so the
-    item page restricts the gear-scale slider to exactly these positions
-    and opens on the highest one. Empty when no stamped Guild Merchant
-    sells the piece (or it has no scanned merchant rows at all)."""
+    stamped town (Tyrna L20, Lower Ramburg L25, Saligos L35), sorted
+    ascending. Shop gear sold by the town vendors scales to each town's
+    item level, so the item page restricts the gear-scale slider to exactly
+    these positions and opens on the highest one. Empty when no stamped
+    Guild Merchant sells the piece (or it has no scanned merchant rows at
+    all)."""
     if not item_id:
         return ()
     it = _data().get("items", {}).get(item_id) or {}
@@ -1727,15 +1730,46 @@ def item_vendor_levels(item_id: str) -> tuple[int, ...]:
     return tuple(sorted(lvls))
 
 
+# the faction mob types whose tables roll the WorldLoot token
+_WORLD_LOOT_MOB_TYPES = ("Manfish", "Kobold", "Bee", "Crimson",
+                         "Swarowl", "Bagon")
+
+
+@lru_cache(maxsize=1)
+def world_drop_max_level() -> int:
+    """Highest level a world drop can roll: the top WorldLoot mob's `maxLvl`
+    plus the WorldLootLevel max offset (+2), capped at the gear cap.
+
+    Only the WorldLoot faction mobs count, and only units with a real
+    `maxLvl`: the level-34 Egglektra adds carry no `maxLvl` and are not
+    world mobs, and the other level-34 wildlife does not roll WorldLoot.
+    The top WorldLoot mob is Bagon at L32, so world-drop jewelry such as
+    Necklace of Zeal drops up to L34 (the game rolls WorldLoot at mob
+    level -1..+2).
+    """
+    cap = int(_data().get("scaling", {}).get("max_level") or 25)
+    try:
+        from .. import cdb
+        rows = cdb.lines("unit") or []
+    except Exception:
+        rows = []
+    max_mob = max((r.get("maxLvl") for r in rows
+                   if isinstance(r.get("maxLvl"), int)
+                   and 0 < r.get("maxLvl") <= cap
+                   and r.get("type") in _WORLD_LOOT_MOB_TYPES),
+                  default=cap - 3)
+    return min(max_mob + 2, cap)
+
+
 @lru_cache(maxsize=None)
 def item_scale_max_level(item_id: str) -> int:
     """The top level of the gear-scale slider for an item: the highest town
     level when a Guild Merchant sells it (vendor gear's slider is
     restricted to the vendor levels and opens on the top sale — the Rare
-    stats at L25 are what the vendor actually sells, even when the piece
-    also drops elsewhere, e.g. Judgement from the L19 boss Munster Chuck),
-    else the real-source cap (item_source_max_level), else the global max
-    level."""
+    stats at L35 are what the Saligos vendor actually sells, even when the
+    piece also drops elsewhere, e.g. Judgement from the L19 boss Munster
+    Chuck), else the real-source cap (item_source_max_level), else the
+    global max level."""
     lvls = item_vendor_levels(item_id)
     if lvls:
         return lvls[-1]
@@ -1746,10 +1780,10 @@ def item_scale_max_level(item_id: str) -> int:
 
 # The quality the Guild Merchants sell their stock at: the town vendors
 # sell their gear as RARE, scaled to each town's item level (Tyrna L20 /
-# Lower Ramburg L25). The starter weapons (Apprentice's Grimoire, Rusty
-# Knives, ...) are authored Uncommon in the item data — that's the
-# character-creation handout quality, not the shop's — so the items page
-# displays the shop quality on gear a Guild Merchant sells.
+# Lower Ramburg L25 / Saligos L35). The starter weapons (Apprentice's
+# Grimoire, Rusty Knives, ...) are authored Uncommon in the item data —
+# that's the character-creation handout quality, not the shop's — so the
+# items page displays the shop quality on gear a Guild Merchant sells.
 _GUILD_MERCHANT_RARITY = "Rare"
 
 
@@ -1757,8 +1791,9 @@ _GUILD_MERCHANT_RARITY = "Rare"
 def item_display_rarity(item_id: str) -> str:
     """The rarity an item's tiles / header / badge should display: 'Rare'
     for gear a Guild Merchant sells (the town vendors' shop quality — the
-    piece is bought at Rare, L20/L25, even when the base row is authored
-    Uncommon, like the starter weapons), else the item's authored rarity.
+    piece is bought at Rare, L20/L25/L35, even when the base row is
+    authored Uncommon, like the starter weapons), else the item's authored
+    rarity.
     Non-gear merchant stock (materials, tools) keeps its authored rarity —
     the shop-quality claim only applies to gear."""
     it = _data().get("items", {}).get(item_id) or {}
@@ -2030,6 +2065,37 @@ def _dungeon_set_rows(item_id: str) -> list[dict]:
     return rows
 
 
+# A faction TRINKET the scan has no rows for: the Z4 families' trinkets
+# (Trinket_Bagon, Trinket_Swarowl) ship with no sheet table that names them —
+# the game rolls them from WorldLoot by faction and slot, so the drop scan
+# records nothing for them. The only real evidence the dump holds is which
+# units ROLL WorldLoot for a faction, so that is the whole row set: no crate
+# row is invented (the dump never says these pieces sit in a crate pool) and
+# no odds are quoted (the pool's size is not in the sheet, see Z4_POOL_NOTE).
+_TRINKET_FACTION_RE = re.compile(r"^Trinket_([A-Za-z]+?)(?:_E)?$")
+
+
+@lru_cache(maxsize=256)
+def _faction_trinket_rows(item_id: str) -> list[dict]:
+    """Rows for a faction trinket the scan has no rows for, built from the
+    faction's own WorldLoot rollers. [] for every other item."""
+    m = _TRINKET_FACTION_RE.match(item_id or "")
+    if not m:
+        return []
+    faction = m.group(1)
+    it = _data().get("items", {}).get(item_id) or {}
+    if (it.get("faction") or "") != faction or it.get("direct_roots"):
+        # a recorded root (the Demon heroic trinket's cache) is the real
+        # answer even when it carries no display label; do not overlay it
+        return []
+    rows: list[dict] = []
+    for r in resolve_drops("WorldLoot"):
+        if r["kind"] == "unit" and r.get("table") == faction:
+            rows.append(dict(r, source=f"{faction} mobs", prob=0.0,
+                             rift=False))
+    return rows
+
+
 def human_loc(loc: str | None) -> str | None:
     """The human-readable name of a drop location.
 
@@ -2088,15 +2154,16 @@ def merge_drops(item_id: str) -> list[dict]:
     source, collecting the human location names. Vendor rows split per
     VENDOR when their offers differ — the Guild Merchants sell the starter
     gear at different prices per town (Tyrna 1000 / Lower Ramburg 2000 Gold)
-    and the town weapons at different town levels (L20 / L25), so those
-    rows stay separate with each town's own price + level; vendors whose
-    offers match (Mira's three hubs) collapse into one row. Each row:
+    and the town weapons at different town levels (L20 / L25 / L35), so
+    those rows stay separate with each town's own price + level; vendors
+    whose offers match (Mira's three hubs) collapse into one row. Each row:
     {source, source_id, kind, table, prob (the per-location chance, not a
     sum), amount, cost, rolls, rift, boss, hub_level (the town's item level
     for Guild Merchant rows, else None), shop_price (what a recorded
     MerchantUI counter charged, else None), shop_qty, locs (human names,
     deduped), n_locs (distinct raw locations merged)}. Sorted with
-    rift/dungeon sources first, then by chance descending.
+    rift/dungeon sources first, then by chance descending, then town level
+    descending for equal-chance rows of one vendor.
     """
     agg: dict[tuple, dict] = {}
     for d in resolve_drops(item_id):
@@ -2176,9 +2243,29 @@ def merge_drops(item_id: str) -> list[dict]:
             by_offer[offer] = r
         final.append(r)
     rows = final
+    if item_id in heroic_cache_spec():
+        # A box with a hand-recorded seller (Shiro James's Hero Gear/Weapon
+        # Caches, Mira's Chaotic Gear Caches) has no drops row of its own in
+        # the scan, so its card read 0 SOURCES even though the note named the
+        # seller. Surface the same cache_vendor fact as a real vendor row,
+        # even when another counter's scanned sale row is already present.
+        v = cache_vendor(item_id)
+        seen = {r.get("source") for r in rows if r.get("kind") == "npc"}
+        if v and v.get("source") and v["source"] not in seen:
+            rows.append({
+                "source": v["source"], "kind": "npc", "table": "Shop",
+                "prob": 1.0, "amount": None, "cost": v.get("cost"),
+                "rolls": 1, "rift": False, "derived": True,
+                "quiet": False, "boss": False,
+                "source_id": v.get("source_id") or "", "hub_level": None,
+                "dungeon": None, "locs": list(v.get("locs") or ()),
+                "n_locs": v.get("n_locs") or 0, "shop_price": None,
+                "shop_qty": 1, "vendor_pos": {},
+            })
     for r in rows:
         r["locs"] = _dedupe_locs(r["locs"])
-    rows.sort(key=lambda r: (not r["rift"], -r["prob"], r["source"].lower()))
+    rows.sort(key=lambda r: (not r["rift"], -r["prob"], r["source"].lower(),
+                             -(r.get("hub_level") or 0)))
     return _with_cache_row(item_id, rows)
 
 
@@ -2227,19 +2314,10 @@ def _with_cache_row(item_id: str, rows: list[dict]) -> list[dict]:
 def upgrade_locked(item_id: str) -> bool:
     """True when a piece's UPGRADE LADDER must render base-only.
 
-    ALL armor (Chest, Legs, Head, Feet, Waist, Hands, Shoulders, Back) and
-    ALL jewelry (Ring / Neck / Trinket — the Accessory slots) render base-only.
-    Weapons upgrade at Rare/Epic/Legendary; armor's Epic +1..+4 path is
-    authored in the rarity sheet but the live game has no way to apply it yet,
-    so showing those step gains would advertise upgrades a player cannot buy
-    (live 2026-10-05: "epic gear cant be upgraded yet"). Like crafted gear,
-    every locked piece hides its step gains and shows only the base stats.
-    Jewelry also only ever drops at its authored zone-tier level (a max drop
-    level, never scaled up), so the base value there is the whole story.
-    Source-agnostic: boss drops, faction crates, vendor caches (Smile of the
-    Demolisher from the Chaotic Gear Cache) and town sales are all locked the
-    same way. When Epic armor upgrades ship, narrow this back to the
-    own-rarity check."""
+    Weapons upgrade at Rare/Epic/Legendary; all armor and jewelry render
+    base-only because the live game cannot apply armor's Epic upgrades yet.
+    Jewelry also only drops at its authored zone-tier level. Source-agnostic:
+    every source obeys the same lock. See docs/GAME_NOTES.md."""
     if not item_id:
         return False
     it = _data().get("items", {}).get(item_id) or {}
@@ -2347,7 +2425,16 @@ def _family_boss_rows(boss_tables: frozenset[str]) -> tuple[dict, ...]:
             continue
         units = set(d.get("mobs") or ())
         units.add(bid)
-        if not any(units & rollers.get(t, frozenset()) for t in boss_tables):
+        # A Rift arena is not a faction dungeon: its shared trash pack can
+        # roll a faction table (e.g. Fly_Demon_Z3W rolls Bee) without its
+        # boss dropping the piece. A Rift boss joins only when the boss
+        # itself rolls one of the tables; a normal dungeon keeps the
+        # any-unit match (its mobs and boss share the faction table).
+        if d.get("entrance_zone") == "Rifts":
+            hit = any(bid in rollers.get(t, frozenset()) for t in boss_tables)
+        else:
+            hit = any(units & rollers.get(t, frozenset()) for t in boss_tables)
+        if not hit:
             continue
         out.append({
             "source": d.get("boss_name") or bid,
@@ -2417,7 +2504,9 @@ def has_drops(item_id: str) -> bool:
     if _is_crafted(item_id):
         return False
     return (bool(it.get("drops")) or bool(_dungeon_set_rows(item_id))
-            or bool(_reward_root_rows(item_id)))
+            or bool(_reward_root_rows(item_id))
+            or bool(_faction_trinket_rows(item_id))
+            or bool(_scanned_offer_rows(item_id)))
 
 
 def shown_drops(item_id: str) -> list[dict]:
@@ -2453,16 +2542,8 @@ def is_rift_location(loc: str | None) -> bool:
 # ---------------------------------------------------------------------------
 # Vendor stock — read straight from the drops index
 # ---------------------------------------------------------------------------
-# A merchant's counter is not a separate observation any more. The drops index
-# already carries one npc row per (vendor, item, town) a shop sells, WITH the
-# currency it charges, because the same data that authors a shop authors its
-# rows. The old `npc_shop.json` MerchantUI sheet duplicated every one of those
-# rows and could name no currency; it is gone, and so is the resolution
-# machinery that put its display-derived ids back on real items.
-#
-# What still needs a home is the per-vendor GROUPING the Merchants view is
-# built from — "what does each counter carry" — which a flat Drops From list
-# cannot answer, because two shops' rows would interleave.
+# Merchant stock comes from the drops index: one npc row per item and town,
+# with its currency. The per-vendor grouping below serves the Merchants view.
 
 #: The `kind` an offer that is a critter-unit (a pet) carries. Kept for API
 #: compatibility with the old sheet; the index resolves pets as items, so it is
@@ -2549,6 +2630,52 @@ def vendor_stock() -> tuple[dict, ...]:
                 out[(vendor, iid)] = row
             if loc and loc not in row["locs"]:
                 row["locs"].append(loc)
+    # Scanned sales whose currency was not readable: the price is known and
+    # rides `price`, while `cost` stays empty so no currency is invented.
+    # Cache boxes are skipped here; the Heroic cache loop below adds them via
+    # cache_vendors(), which already sees the scanned seller row.
+    for entry in _SCANNED_VENDOR_OFFERS:
+        vendor = entry.get("vendor") or ""
+        if not vendor:
+            continue
+        loc = _scanned_offer_loc(entry)
+        for iid, price in (entry.get("items") or {}).items():
+            if iid in heroic_cache_spec():
+                continue
+            key = (vendor, iid)
+            row = out.get(key)
+            if row is None:
+                cat = catalog.item(iid) or {}
+                unit_id = None
+                if not cat:
+                    # A pet/critter has no item row. Resolve the codex unit
+                    # so the offer shows its name, icon and Codex card.
+                    from .. import codex
+                    unit = codex.enemies_data().get(iid) or {}
+                    if unit:
+                        unit_id = iid
+                        cat = {"name": unit.get("name") or iid,
+                               "type": unit.get("type") or ""}
+                row = {
+                    "item": iid,
+                    "name": cat.get("name") or iid,
+                    "vendor": vendor,
+                    "source_id": entry.get("source_id") or "",
+                    "rarity": str(cat.get("rarity") or ""),
+                    "category": str(cat.get("type") or ""),
+                    "level": cat.get("level"),
+                    "qty": 1,
+                    "cost": [],
+                    "price": int(price),
+                    "scaled_price": None,
+                    "kind": "npc",
+                    "codex": None,
+                    "unit": unit_id,
+                    "locs": [],
+                }
+                out[key] = row
+            if loc and loc not in row["locs"]:
+                row["locs"].append(loc)
     # The Heroic cache counters. A cache BOX carries no `drops` row of its own
     # in the sheet (`HM_*_Cache_25` is `drops: []`), so the index alone never
     # shows the vendor that sells it — the Medal of Glory trader (Shiro James)
@@ -2569,6 +2696,8 @@ def vendor_stock() -> tuple[dict, ...]:
                     for c in (v.get("cost") or ())]
             amount = next((int(c["amount"]) for c in cost
                            if isinstance(c.get("amount"), (int, float))), None)
+            if amount is None and isinstance(v.get("shop_price"), (int, float)):
+                amount = int(v["shop_price"])
             out[(who, cid)] = {
                 "item": cid,
                 "name": cache_display_name(cid),
@@ -2606,21 +2735,10 @@ def has_vendor_stock(item_id: str) -> bool:
 def shop_item_ids() -> frozenset[str]:
     """Shop-ONLY items: a counter sells them and nothing else obtains them.
 
-    The cash-shop / premium set has always meant "you can only buy this" —
-    cosmetic gear with no drop row (`catalog.is_shop_item`). The index's own
-    marker for that counter is the `Shop` loot table: a mount/glider sold at a
-    counter carries a `Shop` row, while a gear vendor's stock (Mira's
-    `Rift_GearWithAffinity` pieces) is a different table and stays ordinary
-    gear. So an item counts only when EVERY source it has is a `Shop`-table
-    vendor row — a piece a vendor sells AND a boss drops keeps its drops and is
-    not pulled out of the loot lists. Derived from the item data itself, so it
-    replaces the old `raw_shop`/`shop.json` plumbing (retired 2026-10-05: the
-    dump never shipped the sheet, so `raw_shop` was a placeholder and every
-    read fell back to an id pattern).
-
-    The derivation itself lives in `shop_item_ids_from_payload` so the compiler
-    derives the identical set from the same JSON; this wrapper only supplies
-    the live payload and its crafted-item set.
+    An item counts only when EVERY source is a `Shop`-table vendor row. A piece
+    a vendor sells AND a boss drops keeps its drops. Derived from the item
+    data itself; `shop_item_ids_from_payload` shares the derivation with the
+    compiler, and this wrapper supplies the live payload and crafted set.
     """
     return shop_item_ids_from_payload(_data(), _crafted_ids())
 
@@ -2827,6 +2945,18 @@ def resolve_drops(item_id: str) -> list[dict]:
         # compiler._stamp_heroic_boss_edges — so every consumer sees it.)
         rows.extend(_reward_root_rows(item_id))
         rows.extend(_dungeon_set_rows(item_id))
+        if not rows:
+            rows.extend(_faction_trinket_rows(item_id))
+    # Live scanned sales with a known price and no readable currency (Rumi's
+    # Chaotic Gear Cache II, Nelly Xyr's mounts/glider/Spark Cube). They join
+    # the resolved rows so the item page, the Merchants view and the cache
+    # seller list all read the same recorded offers.
+    have = {(r.get("source"), (r.get("loc") or "").lower()) for r in rows}
+    for scan_row in _scanned_offer_rows(item_id):
+        key = (scan_row.get("source"), scan_row["loc"].lower())
+        if key not in have:
+            rows.append(scan_row)
+            have.add(key)
     rows.sort(key=lambda r: (not r["rift"], r["loc"].lower(), -r["prob"]))
     return rows
 
@@ -3119,11 +3249,9 @@ def _dungeon_label(d: dict) -> str:
 
 
 # Heroic-mode Infusion Patterns: one guaranteed drop per heroic boss, on
-# its own `*_LT2` loot table (the 2026 patch's Infusion System — "you can
-# loot Infusion recipes at the end of Heroic Instances"). Each boss's LT2
-# table holds exactly one InfusionPattern entry (proba 1.0) plus a 1%
-# mount/glider, so the boss -> pattern map is derived straight from the
-# tables, no faction bookkeeping needed.
+# its own `*_LT2` loot table. Each boss's LT2 table holds exactly one
+# InfusionPattern entry (proba 1.0) plus a 1% mount/glider, so the boss ->
+# pattern map is derived straight from the tables, no bookkeeping needed.
 #
 # Two wrinkles the wiring has to absorb. The Nightling rifts name their
 # table after the DUNGEON, not the boss unit (`Maat_LT2` / `Shaarlize_LT2`

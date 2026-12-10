@@ -264,28 +264,14 @@ class DungeonOverlay(DungeonRenderMixin, DungeonLootMixin, TrackerHostMixin,
     def _refresh_dg_orbs(self, xyz, profile):
         """SECRET ORBS gather: InstanceOrb elements; collected ones are done.
 
-        2026-09-19 ("dungeon Hide Collected does nothing"): the game's own
-        element state is the authoritative signal — `Enabled` = up for
-        collection, `Disabled` = collected (docs/CHEST_ORB_LOGIC.md, verified
-        live). It is read every tick and needs no history, so collected orbs
-        are marked the moment you enter the instance. The `currentFx` glow
-        stays as the second signal for orbs whose state can't be read (world
-        orbs, fresh loads): glowing = up, and dark only counts as collected if
-        that orb glowed earlier in the session.
-
-        2026-09-18 hardening (the 'red collected orbs keep coming back' fix):
-        the fx pointer is read ONLY when the read can be trusted — the
-        reflected `currentFx` offset (model.orb_fx_present), and the value
-        itself a plausible pointer. An untrusted read is "no opinion": it
-        can neither un-done a marked orb nor newly mark one. Before this, a
-        garbage read at the drifted hardcoded slot read True for EVERY orb
-        and un-did the persisted done list one tick at a time, so collected
-        orbs re-appeared red and Hide Collected looked dead. A marked orb
-        LIVE on two consecutive trusted reads is the only honest un-done
-        (debounced like geo/orb_sync.FxSync: a single lying tick must never
-        wipe a persisted mark); a vanish near the orb's last position is the
-        fallback for orbs whose reads never turn. The disk delta re-reads the
-        file first (the disk-authoritative pattern the world-orb sync uses).
+        The game's own element state is authoritative — `Enabled` = up,
+        `Disabled` = collected — read every tick with no history. The
+        `currentFx` glow is the second signal for orbs whose state cannot be
+        read: glowing = up, and dark only counts as collected after a glow
+        seen this session. The fx pointer is trusted only when the reflected
+        offset and plausible pointer check pass; an untrusted read is no
+        opinion. A marked orb live on two consecutive trusted reads may be
+        undone. Detail: docs/GAME_NOTES.md. See docs/CHEST_ORB_LOGIC.md.
         """
         model = self.model
         if game_state.in_rift(model):
@@ -388,7 +374,7 @@ class DungeonOverlay(DungeonRenderMixin, DungeonLootMixin, TrackerHostMixin,
                 if getattr(ts, "track_kind", "") or getattr(ts, "track_id", ""):
                     self._dg_clearing = True
                     try:
-                        self._tracker.clear()
+                        self._tracker.clear(reason="dungeon-hud")
                         self._dg_auto_uid = None
                         self._dg_auto_prev = None
                     finally:
@@ -463,7 +449,8 @@ class DungeonOverlay(DungeonRenderMixin, DungeonLootMixin, TrackerHostMixin,
         pa = self.model.player_addr
         if pa:
             me = next((e for e in self.model.units()
-                       if e.is_hero and e.addr == pa), None)
+                       if e.is_hero and e.addr == pa
+                       and not udata.is_codex_unit(e.unit_id)), None)
             if me is not None:
                 # distance 0 -> my class always sorts first
                 players.insert(0, (me, 0.0))
@@ -536,7 +523,7 @@ class DungeonOverlay(DungeonRenderMixin, DungeonLootMixin, TrackerHostMixin,
                 if la:
                     ent = next((e for e in self.model.units() if e.addr == la), None)
                     if ent is not None and (getattr(ent, "hp", 0.0) or 0.0) <= 0:
-                        self._tracker.clear()
+                        self._tracker.clear(reason="dungeon-hud")
 
         # --- AUTO-TRACK REAL CLONE (needle locks the live TrueClone, never
         # the decoy; clears when it despawns) ---------------------------------
@@ -572,12 +559,12 @@ class DungeonOverlay(DungeonRenderMixin, DungeonLootMixin, TrackerHostMixin,
                         try:
                             self._tracker.track(pk, pid)
                         except Exception:
-                            self._tracker.clear()
+                            self._tracker.clear(reason="dungeon-hud")
                     else:
-                        self._tracker.clear()
+                        self._tracker.clear(reason="dungeon-hud")
                     self._dg_auto_prev = None
                 else:
-                    self._tracker.clear()
+                    self._tracker.clear(reason="dungeon-hud")
                 self._dg_auto_uid = None
 
         self._render_dg_sections(profile)

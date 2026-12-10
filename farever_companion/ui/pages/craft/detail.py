@@ -453,15 +453,19 @@ class CraftDetailMixin(CraftQueueMixin):
         lay.addWidget(body)
         return True
 
-    def _craft_recipe_footer(self, lay, r: dict, jump=None) -> None:
+    def _craft_recipe_footer(self, lay, r: dict, jump=None,
+                             scroll_label: str | None = None) -> None:
         """The slim footer line under the card: the unlock recipe scroll.
         Clicking the line expands/collapses an inline drawer directly beneath
-        it showing all drop sources for the recipe scroll."""
+        it showing all drop sources for the recipe scroll. `scroll_label`
+        overrides the name (the Items page names it after the piece, since
+        these sheets carry no readable name for the scroll itself)."""
         unlock_id = r.get("unlock")
         if not unlock_id:
             return
 
-        scroll_name = r.get("unlock_name") or idata.item_name(unlock_id) or unlock_id
+        scroll_name = (scroll_label or r.get("unlock_name")
+                       or idata.item_name(unlock_id) or unlock_id)
         job_name = (r.get("job_name") or "").upper()
         lvl = r.get("level", 1)
 
@@ -484,7 +488,10 @@ class CraftDetailMixin(CraftQueueMixin):
             f"{html.escape(scroll_name)}</a>")
         link.setTextInteractionFlags(QtCore.Qt.TextBrowserInteraction)
         link.setStyleSheet("background:transparent;")
-        btn_row.addWidget(link)
+        # the name wraps instead of running under the job · LV label: an idle
+        # card in the narrow Items pane clipped its last word instead
+        link.setWordWrap(True)
+        btn_row.addWidget(link, 1)
 
         meta = QtWidgets.QLabel(f"·  {job_name}  ·  LV {lvl}")
         meta.setObjectName("Mono")
@@ -523,6 +530,12 @@ class CraftDetailMixin(CraftQueueMixin):
             drawer.setVisible(is_vis)
             chevron.setText("▾" if is_vis else "▸")
             self._craft_refresh_scroll()
+            # the same line is drawn inside the Items page's card too, and
+            # THAT pane has its own refit — without it the opened drawer kept
+            # the old card height and was clipped by the pane's bottom edge
+            ir = getattr(self, "_items_refresh_scroll", None)
+            if ir is not None:
+                ir()
 
         link.linkActivated.connect(_toggle)
         lay.addWidget(box)

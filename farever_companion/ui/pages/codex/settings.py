@@ -173,11 +173,16 @@ class CodexSettingsMixin:
             return
         self._update_last_hidden_widget()
         self._update_bulk_buttons_state()
-        if not hasattr(self, "_codex_cards") or not self._codex_cards:
-            return
         profile = self.model.player_profile() if hasattr(self, "model") and self.model else None
         hidden_units = set(self.s.get_entity_hidden_units(profile))
         hidden_comps = set(self.s.get_companion_hidden_units(profile)) if hasattr(self.s, "get_companion_hidden_units") else set()
+        # the specs carry every card of the view: an off-screen lazy row reads
+        # its active state from its spec when it is built later
+        for info in getattr(self, "_codex_card_specs", None) or []:
+            info.active = info.uid not in (
+                hidden_comps if info.is_pet else hidden_units)
+        if not hasattr(self, "_codex_cards") or not self._codex_cards:
+            return
 
         for card in self._codex_cards:
             uid = getattr(card, "uid", getattr(card, "unit_id", None))

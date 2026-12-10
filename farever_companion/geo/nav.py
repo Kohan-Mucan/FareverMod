@@ -29,16 +29,68 @@ def view_phi(cam_yaw: float | None, heading: float | None) -> float:
 # needle/ring project through it directly and none of the yaw/pitch heuristics
 # below are needed.
 
+def clip_xy(M, x: float, y: float, z: float):
+    """Homogeneous clip -> (ndc_x, ndc_y, w), with NO camera-plane check.
+
+    The one place the raw matrix indexes are read for a perspective divide.
+    Callers that must still place a point past the plane (the compass track
+    line to a target behind you) use this directly: with w < 0 the divide
+    mirrors the point through the screen centre, so a behind point comes
+    back flipped unless the caller handles the sign (see
+    `clamped_target_xy`). None only when w is (near) zero - the point sits
+    on the plane itself.
+    """
+    w = x * M[3] + y * M[7] + z * M[11] + M[15]
+    if abs(w) <= 1e-6:
+        return None
+    cx = x * M[0] + y * M[4] + z * M[8] + M[12]
+    cy = x * M[1] + y * M[5] + z * M[9] + M[13]
+    return (cx / w, cy / w, w)
+
+
 def project(M, x: float, y: float, z: float):
     """World point -> (ndc_x, ndc_y, w) through a 4x4 view-proj matrix given
     as a flat row-major list of 16 (heaps: p' = [x y z 1] * M). NDC is [-1,1],
     y up. None when the point is at/behind the camera plane."""
-    w = x * M[3] + y * M[7] + z * M[11] + M[15]
-    if w <= 1e-6:
+    c = clip_xy(M, x, y, z)
+    if c is None or c[2] <= 1e-6:
         return None
-    px = (x * M[0] + y * M[4] + z * M[8] + M[12]) / w
-    py = (x * M[1] + y * M[5] + z * M[9] + M[13]) / w
-    return (px, py, w)
+    return c
+
+
+def screen_xy(ndc_x: float, ndc_y: float, width: float, height: float):
+    """NDC ([-1,1], y up) -> window pixels. The one NDC-to-screen
+    conversion, so callers do not re-spell the flip formulas."""
+    return ((ndc_x + 1) / 2 * width, (1 - ndc_y) / 2 * height)
+
+
+def needle_xy(M, x: float, y: float, z: float, width: float, height: float):
+    """Front-of-camera world point -> window pixels, or None past the
+    plane. The compass needle/ring drawing point (see `project`)."""
+    p = project(M, x, y, z)
+    if p is None:
+        return None
+    return screen_xy(p[0], p[1], width, height)
+
+
+def clamped_target_xy(M, x: float, y: float, z: float, width: float,
+                      height: float, margin: float = 24.0):
+    """World point -> window pixels clamped to the window edge, for a
+    target that may sit BEHIND the camera. Front points land where they
+    project; behind points (w < 0, mirrored by the divide) are flipped
+    back first, so the result points the way the target lies: down-screen
+    for a target behind you, left or right as it sits. None only on the
+    camera plane itself (`clip_xy`). No screen-size work beyond the
+    clamp - the margin is the caller's inset from each edge."""
+    c = clip_xy(M, x, y, z)
+    if c is None:
+        return None
+    nx, ny, w = c
+    if w < 0:
+        nx, ny = -nx, -ny
+    sx, sy = screen_xy(nx, ny, width, height)
+    return (min(max(sx, margin), max(margin, width - margin)),
+            min(max(sy, margin), max(margin, height - margin)))
 
 
 def ground_view_phi(M, px: float, py: float, pz: float) -> float | None:

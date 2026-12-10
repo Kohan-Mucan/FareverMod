@@ -161,12 +161,20 @@ class DungeonRenderMixin:
                     or getattr(t[0], "hp", 0) or 0))[0]
             else:
                 e = variants[0][0]
+            # A tracked row names the locked instance the needle points at.
+            locked_v = None
+            fn = getattr(self, "_is_tracked_instance", None)
+            if fn is not None:
+                locked_v = next((v for v in variants if fn(
+                    "unit", v[0].unit_id, getattr(v[0], "addr", None))), None)
+            if locked_v is not None:
+                e, d = locked_v[0], locked_v[1]
 
             uid = e.unit_id or ""
             # Resolve human name (groups are keyed by raw unit id).
             name = self._dg_display_name(uid)
             key = ("enemy", uid)
-            tracked = self._is_tracked("unit", uid)
+            tracked = locked_v is not None or self._is_tracked("unit", uid)
 
             if is_avoid:
                 # decoy: silver tile, red AVOID warning

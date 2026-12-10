@@ -12,10 +12,10 @@ class SettingsShellMixin:
     """Settings page shell: page lifecycle, lazy tab plumbing and the
 cross-tab re-sync (_refresh_settings_page)."""
 
-    _TAB_ORDER = ["Layers", "HUD's", "DPS", "Rift", "Pages", "Dev"]
+    _TAB_ORDER = ["Layers", "HUD's", "DPS", "Rift", "Pages", "Data", "Dev"]
 
     _TAB_BUILDERS = ("_tab_layers", "_tab_overlays", "_tab_dps",
-                     "_tab_rift", "_tab_pages", "_tab_dev")
+                     "_tab_rift", "_tab_pages", "_tab_data", "_tab_dev")
 
     def _page_settings(self):
         page, v = self._page_container()
@@ -26,11 +26,13 @@ cross-tab re-sync (_refresh_settings_page)."""
         v.addWidget(self._settings_tabs)
         # Dev is a developer-run tab (run-log.bat): its content is the env-var
         # switches that session already uses, so a normal run hides the button.
-        # The tab stays in _TAB_ORDER and in the stack, which is what keeps
-        # every index stable for the lazy builders.
+        # Data is the same: a raw view of the profile database, for dev runs
+        # only. Both tabs stay in _TAB_ORDER and in the stack, which is what
+        # keeps every index stable for the lazy builders.
         from ....core.bridge_log import dev_mode
         if not dev_mode():
             self._settings_tabs.set_tab_visible("Dev", False)
+            self._settings_tabs.set_tab_visible("Data", False)
 
         self._settings_stack = QtWidgets.QStackedWidget()
         v.addWidget(self._settings_stack, 1)
@@ -110,11 +112,19 @@ cross-tab re-sync (_refresh_settings_page)."""
         alive = getattr(self, "_widget_alive", None)
         if alive is not None and not alive(getattr(self, "_settings_stack", None)):
             return
+        # The Data tab reads the whole profile database and every
+        # row's zone on its first build (a multi-second stall on the
+        # UI thread - the startup hangs in run.log). It is dev-only:
+        # build it on first open, never in the startup pre-warm.
         for key in self._TAB_ORDER:
+            if key == "Data":
+                continue
             if key not in self._settings_tab_pages:
                 self._ensure_settings_tab(key)
                 break
         for key in self._TAB_ORDER:
+            if key == "Data":
+                continue
             if key not in self._settings_tab_pages:
                 self._settings_prebuild_timer.start(50)
                 break
@@ -131,6 +141,8 @@ cross-tab re-sync (_refresh_settings_page)."""
             target = "Rift"
         elif text.lower() in ("page", "pages"):
             target = "Pages"
+        elif text.lower() in ("data", "database", "profile data"):
+            target = "Data"
         elif text.lower() in ("dev", "developer", "diag", "diagnostics"):
             target = "Dev"
         else:
@@ -164,6 +176,10 @@ cross-tab re-sync (_refresh_settings_page)."""
 
     def _refresh_settings_page(self) -> None:
         """Re-sync every matrix + section toggle and link state from Settings."""
+        try:
+            self._data_sync_to_current()
+        except Exception:
+            pass
         for attr, t in getattr(self, "_settings_toggles", []):
             try:
                 if t is not None and _is_valid(t):

@@ -100,7 +100,7 @@ _MARKER = {
     "checkpoint": "goldorb", "orb": "orb", "activity": "activity",
     "dungeon": "dungeon", "respawn": "respawnpoint", "recipe": "recipe",
     "chest_orb": "goldorb", "rift": "rift", "spark_enemy": "swords",
-    "petshop": "shop", "mountshop": "shop", "vendor": "shop",
+    "petshop": "npc", "mountshop": "npc", "vendor": "npc",
     "soulstone": "soulstone",
     # A plain tracked position (an NPC or a codex-card mob) has no POI sprite of
     # its own; the `npc` atlas marker is the neutral waypoint art. (It used to
@@ -237,10 +237,11 @@ def poi_pixmap(cv, kind, label, size, done=False, tracked=False, poi_id=None):
     if name:
         m_name = done_marker(name) if (done and name in DONE_MARKER) else name
         # Apply thin gold border to all uncollected chests as requested; the
-        # shop vendors (pet/mount) render the `shop` marker from the minimap
-        # atlas with their ring taken from the KIND table. Soulstone summon
-        # points always carry their magenta outline so they read as
-        # click-to-summon markers even when untracked.
+        # shop vendors (pet/mount) render the `npc` person marker with their
+        # ring taken from the KIND table. The `shop` ($) marker is kept for
+        # cash-shop badges and filters. Soulstone summon points always carry
+        # their magenta outline so they read as click-to-summon markers even
+        # when untracked.
         if kind == "soulstone":
             eff_accent = theme.KIND_COLOR.get("soulstone", theme.ACCENT)
         elif kind == "rift":
@@ -417,6 +418,11 @@ def draw_track_line(cv, p, px: float, py: float, sx: float, sy: float,
     The dashes are laid over a dark halo, so the line reads over a bright zone
     map as well as the dark one it was tuned on.
 
+    A second line runs back: the same pair of points, drawn from the target
+    to the player with its arrowhead at the player end. On the map it reads
+    as the bearing back to yourself, and both heads stay visible - the two
+    lines share the same dashes, so the forward head is drawn last, on top.
+
     Only the tracked marker gets this; every other marker keeps its own art.
     False when the target sits on top of the player (nothing to draw).
     """
@@ -440,21 +446,26 @@ def draw_track_line(cv, p, px: float, py: float, sx: float, sy: float,
     halo.setDashPattern(TRACK_DASH)
     p.setPen(halo)
     p.drawLine(start, tip)
+    p.drawLine(tip, start)
     pen = QtGui.QPen(accent, width)
     pen.setCapStyle(QtCore.Qt.RoundCap)
     pen.setDashPattern(TRACK_DASH)
     p.setPen(pen)
     p.drawLine(start, tip)
-    # arrowhead: the line still ends in a clean pointer, whatever the angle
-    backx, backy = tip.x() - ux * hw * 2.0, tip.y() - uy * hw * 2.0
-    head = QtGui.QPainterPath()
-    head.moveTo(tip.x(), tip.y())
-    head.lineTo(backx - uy * hw, backy + ux * hw)
-    head.lineTo(backx + uy * hw, backy - ux * hw)
-    head.closeSubpath()
-    p.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 160), 1.4))
-    p.setBrush(accent)
-    p.drawPath(head)
+    p.drawLine(tip, start)
+    # arrowheads at BOTH ends: at the target (forward) and back at the
+    # player (reverse). The forward head lands last, on top.
+    for hx, hy, hx_u, hy_u in ((tip.x(), tip.y(), ux, uy),
+                               (start.x(), start.y(), -ux, -uy)):
+        backx, backy = hx - hx_u * hw * 2.0, hy - hy_u * hw * 2.0
+        head = QtGui.QPainterPath()
+        head.moveTo(hx, hy)
+        head.lineTo(backx - hy_u * hw, backy + hx_u * hw)
+        head.lineTo(backx + hy_u * hw, backy - hx_u * hw)
+        head.closeSubpath()
+        p.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 160), 1.4))
+        p.setBrush(accent)
+        p.drawPath(head)
     p.restore()
     return True
 
@@ -529,14 +540,26 @@ def is_waypoint(cv, kind, label, poi_id, wx, wy, track_pos) -> bool:
         # Check if kind matches
         kind_match = (tk == "unit" and (kind in ("enemy", "companion", "spark_enemy"))) or \
                      (tk == "hero" and (kind == "hero" or kind.startswith("hero_")))
-
-        # Match either raw unit_id or display name, or specific addr ID
-        matched_name = (label == tid) or (names.unit_name(label) == names.unit_name(tid)) or \
-                       (poi_id == f"e{tid}") or (poi_id == f"comp{tid}") or (poi_id == f"hero{tid}")
-        if not kind_match or not matched_name:
+        if not kind_match or label != tid:
             return False
 
-        # If we have a tracker, highlight all matching unit_id mobs in the group
+        # Only the instance the needle locked is the waypoint; look-alikes of
+        # the same unit id stay plain markers (the line followed the farthest
+        # one, often the edge-clamped pin).
+        tr = getattr(cv, "_tracker", None)
+        locked = None
+        fn = getattr(tr, "tracked_instance_addr", None) if tr is not None else None
+        if fn is not None:
+            try:
+                locked = fn(tk, tid)
+            except Exception:
+                locked = None
+        if locked is not None:
+            want = ((f"e{locked}", f"comp{locked}") if tk == "unit"
+                    else (f"hero{locked}",))
+            return poi_id in want
+
+        # No live tracker / instance: fall back to the type's pins.
         return True
 
     # 2. Orb tracking (ID-based or position proximity)
@@ -578,17 +601,36 @@ def is_waypoint(cv, kind, label, poi_id, wx, wy, track_pos) -> bool:
     return False
 
 
-def gather_type_tracked(cv, kind: str, label: str) -> bool:
-    """True while tracking a gatherable TYPE (display name, no coords).
+def gather_type_tracked(cv, kind: str, label: str,
+                        wx: float | None = None, wy: float | None = None) -> bool:
+    """True when this marker is the ONE node of a tracked gatherable type.
 
-    Matched nodes get the green track halo, but unlike real waypoints they
-    must never clamp to the minimap edge (that flooded it with every node
-    of the tracked type)."""
+    A gatherable row click tracks a display name (and Gather Assist walks
+    every ticked type); the tracker resolves one live node for it each tick.
+    Only that node gets the green track halo, matching the compass needle -
+    never every node of the type. Unlike real waypoints it never clamps to
+    the minimap edge."""
     tk, tid = cv.s.track_kind, cv.s.track_id
     if tk != "gather" or not tid or "|" in str(tid):
         return False
-    return (kind in ("flower", "ore")
-            and geo_gatherables.get_display_name(label) == tid)
+    if kind not in ("flower", "ore"):
+        return False
+    from ..tracker import GATHER_NEXT
+    gather_loop = (str(tid) == GATHER_NEXT)
+    if not gather_loop and geo_gatherables.get_display_name(label) != tid:
+        return False
+    tr = getattr(cv, "_tracker", None)
+    fn = getattr(tr, "tracked_gather_node", None) if tr is not None else None
+    if fn is not None:
+        try:
+            node = fn(None if gather_loop else tid)
+        except Exception:
+            node = None
+        if node is None or wx is None or wy is None:
+            return False
+        return math.hypot(wx - node[0], wy - node[1]) < 1.0
+    # No tracker (bare test canvas): keep the type-level mark for a pin.
+    return not gather_loop
 
 
 _CLICK_PRIORITY = {
@@ -679,13 +721,13 @@ def mark_done(cv, e):
         tr = cv._tracker
         if tr and cv.s.is_done(done_id, profile):
             if tr.is_tracked("orb", done_id):
-                tr.clear()
+                tr.clear(reason="minimap-done")
             elif cv.s.track_kind in ("pos", "chest", "gather") and cv.s.track_id:
                 try:
                     tx, ty = (float(v) for v in cv.s.track_id.split("|", 1)[0].split(",")[:2])
                     p = next((p for p in cv._pois if p[5] == best), None)
                     if p and math.hypot(tx - p[0], ty - p[1]) < 1.0:
-                        tr.clear()
+                        tr.clear(reason="minimap-done")
                 except Exception:
                     pass
         cv.update()

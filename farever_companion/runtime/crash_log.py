@@ -90,6 +90,7 @@ _activity_len = 0
 
 #: One writer per log path. The app has exactly one; tests open several.
 _logs: dict[str, "_DevLog"] = {}
+_logs_lock = threading.Lock()
 
 
 def stamp_line(now: datetime | None = None) -> str:
@@ -142,6 +143,18 @@ def set_activity_tail(lines: list[str]) -> None:
     payload = activity_tail_block(lines).encode("utf-8")
     _activity_buffer = payload
     _activity_len = len(payload)
+
+
+def clock_stamp(now: datetime | None = None) -> str:
+    """One plain time stamp (`YYYY-MM-DD HH:MM:SS`) for a dev log line.
+
+    NOT ``stamp_line``: that text IS the fatal-exception header, so the
+    chest dev-log lines reused it as a clock and looked like crash headers
+    (2026-12-11 run.log: an OPEN line torn by its own "fatal exception"
+    text). A plain stamp can never be mistaken for one.
+    """
+    ts = (now or datetime.now()).strftime(_STAMP_FMT)
+    return ts
 
 
 def session_line(now: datetime | None = None) -> str:
@@ -243,9 +256,13 @@ class _DevLog:
     def append(self, text: str) -> bool:
         """Append one complete entry, locked against other Python writers.
 
-        Written in one ``os.write`` so two threads can never interleave halves
-        of an entry (the lock covers this process; ``O_APPEND`` makes the write
-        itself land at EOF for any other process writing the same file).
+        ONE ``os.write`` of the whole entry under the process lock, so two
+        Python writers can never interleave halves of an entry (``O_APPEND``
+        covers other processes writing the same file). A short write is
+        retried with the remainder, still under the lock, so the entry also
+        lands whole. The fault path (faulthandler / the VEH) writes un-locked
+        to the same descriptor: a crash dump can still cut in beside a Python
+        line, but a Python entry itself never tears and never vanishes.
         """
         data = text.encode("utf-8", errors="replace")
         with self._lock:
@@ -256,25 +273,42 @@ class _DevLog:
                     if not n:
                         return False
                     written += n
-                return True
+                return written == len(data)
             except OSError:
                 return False
 
+    def append_lines(self, lines) -> bool:
+        """Append several lines as ONE locked entry (one write).
+
+        A traceback or a dev-log burst is one logical entry; built here and
+        handed to ``append`` whole, it lands in one locked write, so a second
+        writer can never split it and put its header in the middle.
+        """
+        body = "".join(l if l.endswith("\n") else l + "\n" for l in lines)
+        return self.append(body)
+
 
 def _log_for(path: str) -> "_DevLog | None":
-    """The shared writer for `path`, or None when it cannot be opened."""
+    """The shared writer for `path`, or None when it cannot be opened.
+
+    The check-open-store runs under one lock, so two threads racing
+    the first open of a path get the SAME writer - never two
+    descriptors for one file (the old unlocked version could open
+    twice and keep the second, leaking the first fd and splitting
+    the lock against itself)."""
     try:
         key = os.path.abspath(path)
     except Exception:
         return None
-    log = _logs.get(key)
-    if log is None:
-        try:
-            log = _DevLog(key)
-        except OSError:
-            return None
-        _logs[key] = log
-    return log
+    with _logs_lock:
+        log = _logs.get(key)
+        if log is None:
+            try:
+                log = _DevLog(key)
+            except OSError:
+                return None
+            _logs[key] = log
+        return log
 
 
 def open_dev_log(path: str) -> "_DevLog":
@@ -290,6 +324,24 @@ def open_dev_log(path: str) -> "_DevLog":
     return log
 
 
+def dev_line(tag: str, line: str) -> bool:
+    """One dev-log line (run-log.bat only), gated on the env var.
+
+    ``[tag] YYYY-MM-DD HH:MM:SS line`` through the one shared writer,
+    so a fault path in any layer lands in the same file in time order.
+    Never raises: a log fault must not break the caller. Returns True
+    when the line was written.
+    """
+    path = (os.environ.get("FAREVER_DEV_CRASH_LOG") or "").strip()
+    if not path:
+        return False
+    try:
+        return bool(open_dev_log(path).append(
+            f"[{tag}] {clock_stamp()} {line}\n"))
+    except Exception:
+        return False
+
+
 def write_session_marker(path: str) -> bool:
     """Append the per-session marker. False when the file cannot be written."""
     log = _log_for(path)
@@ -298,14 +350,20 @@ def write_session_marker(path: str) -> bool:
 
 def write_python_exception(path: str, text: str,
                            label: str = "Python exception") -> bool:
-    """Append an uncaught traceback through the same writer as everything else."""
+    """Append an uncaught traceback through the same writer as everything else.
+
+    Header and traceback are joined into ONE entry and land in one locked
+    write (``append_lines``), so the trace can never be lost or torn after
+    its header: 2026-12-11 run.log showed a fatal header in the middle of
+    an OPEN line and no trace at all behind it.
+    """
     log = _log_for(path)
     if log is None:
         return False
     body = python_exception_line(label=label) + text
     if not body.endswith("\n"):
         body += "\n"
-    return log.append(body)
+    return log.append_lines([body])
 
 
 def install_fatal_stamp(path: str):

@@ -22,8 +22,9 @@ class DpsTrackerLifecycle:
     def watch_local_vanish(self, pa, hero_hp_now, in_instance_now, now_wall):
         return self._lifecycle_watch_local_vanish(pa, hero_hp_now, in_instance_now, now_wall)
 
-    def end_boss_fight(self, reason: str):
-        return self._lifecycle_end_boss_fight(reason)
+    def end_boss_fight(self, reason: str, killed=None, source: str = ""):
+        return self._lifecycle_end_boss_fight(reason, killed=killed,
+                                             source=source)
 
     def end_dummy_fight(self, reason: str):
         return self._lifecycle_end_dummy_fight(reason)
@@ -165,8 +166,19 @@ class DpsTrackerLifecycle:
                 name = ""
             self.on_local_death(name or "You")
 
-    def _lifecycle_end_boss_fight(self, reason: str):
+    def _lifecycle_end_boss_fight(self, reason: str, killed=None,
+                                  source: str = ""):
         self = self.tracker
+        # The result is set on the session BEFORE the archive copies it, so
+        # the file and the index carry the outcome the tracker decided - a won
+        # pull is never written in the failure shape.
+        won = bool(killed) if killed is not None else bool(
+            self.boss_session.boss_killed)
+        if won:
+            self.boss_session.boss_killed = True
+        self.boss_session.outcome = "win" if won else "loss"
+        if callable(getattr(self, "_log_boss_outcome", None)):
+            self._log_boss_outcome(won, source or "none", reason)
         self.boss_session.pause()
         # Suppress re-engaging THIS boss while the corpse despawns (live:
         # the corpse matched the engagement scan next tick, re-armed the
@@ -174,7 +186,13 @@ class DpsTrackerLifecycle:
         # any despawn animation; a genuinely new boss is a different addr.
         self._ended_boss_addr = self.boss_session.target_addr or None
         self._ended_boss_deadline = time.monotonic() + BOSS_CORPSE_SUPPRESS_S
-        self.archive_current_encounter(reason)
+        # The archived copies are kept for a short window: a death line that
+        # lands after the pull was filed can still correct the record it is
+        # about (see `_late_boss_kill`), instead of being dropped because the
+        # fight is no longer live.
+        archived = self.archive_current_encounter(reason, killed=won,
+                                                  source=source)
+        self._last_boss_archive = list(archived or [])
         self.in_boss_fight = False
         self._boss_kill_pending = 0.0
         self._boss_missing_at = 0.0

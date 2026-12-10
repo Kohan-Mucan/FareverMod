@@ -57,6 +57,38 @@ def is_listable(d: dict) -> bool:
     return bool(d.get("boss_name") or d.get("boss_id") or d.get("name"))
 
 
+def listable_groups() -> list[dict]:
+    """One row per BOSS for the Codex Dungeon List.
+
+    Two dungeons can share one boss: Yet'Ina guards both Crystalline
+    Galleries and Yetina's Den. The list used to show a row per dungeon, so
+    the same boss appeared twice, and the Yetina's Den row carried no
+    entrance POI and could not be tracked at all. A group keeps the
+    plottable door as its row (one with `dungeon_loc`, then the higher
+    level) and lists every door name in `doors`; a dungeon with no boss id
+    stands alone.
+    """
+    groups: dict[str, list[dict]] = {}
+    for d in load_dungeons():
+        if not is_listable(d):
+            continue
+        groups.setdefault(d.get("boss_id") or d.get("id") or "", []).append(d)
+    out: list[dict] = []
+    for rows in groups.values():
+        primary = max(rows, key=lambda d: (
+            1 if d.get("dungeon_loc") else 0, d.get("level") or 0))
+        row = dict(primary)
+        if len(rows) > 1:
+            row["doors"] = tuple(
+                str(r.get("name") or r.get("id") or "") for r in rows)
+        out.append(row)
+    return sorted(out, key=lambda d: (
+        d.get("entrance_zone") == "Rifts" or bool(d.get("is_rift")),
+        d.get("level", 99),
+        d.get("name", "").lower()
+    ))
+
+
 @lru_cache(maxsize=1)
 def dungeon_unit_ids() -> set[str]:
     """Returns a set of all unit IDs (bosses and mobs) that appear in dungeons."""
@@ -66,6 +98,122 @@ def dungeon_unit_ids() -> set[str]:
         if bid: ids.add(bid)
         for mid in d.get("mobs", []): ids.add(mid)
     return ids
+
+@lru_cache(maxsize=1)
+def dungeon_for_name() -> dict[str, dict]:
+    """{casefolded display name of a dungeon's boss or mob: its dungeon row}.
+
+    Built from the compiled data: each row's `boss_name`, and the display name
+    `names.unit_name` gives for each id in `mobs`. Boss names go in FIRST, so a
+    name that is one dungeon's boss and another's mob names the boss's dungeon
+    - that label is the stronger fact.
+
+    This answers "is this name a boss or a trash mob?" for an archived label,
+    which is what `core/dps_records.boss_of` needs to stop naming a dungeon run
+    after one of its mobs.
+    """
+    from .names import unit_name
+    rows = load_dungeons()
+    out: dict[str, dict] = {}
+    for d in rows:
+        key = str(d.get("boss_name") or "").strip().casefold()
+        if key:
+            out[key] = d
+    for d in rows:
+        for mid in d.get("mobs") or []:
+            key = str(unit_name(str(mid)) or "").strip().casefold()
+            if key:
+                out.setdefault(key, d)
+    return out
+
+
+def _row_for_label(label: str | None) -> dict | None:
+    """The dungeon row a boss or mob label belongs to, else None.
+
+    The one lookup every naming rule reads through: the board's 👑/🎯 emblem is
+    ignored, the name is casefolded, and the shipped `dungeon_for_name` map
+    answers. No caller strips an emblem or builds its own key.
+    """
+    key = (str(label or "").replace("\U0001f451", "").replace("\U0001f3af", "")
+           .strip().casefold())
+    return dungeon_for_name().get(key) if key else None
+
+
+def run_name_for_label(label: str | None, *, trash: bool = False) -> str:
+    """The name a run is filed under, from the label its fight reached.
+
+    Three cases, and this is the only place the rule is written:
+
+      * a BOSS label keeps the boss's name;
+      * a listed MOB label names its dungeon - a run that started on the pack
+        is not named after the pack;
+      * a TRASH label (`trash=True`) always names its dungeon, because a trash
+        run is called by the instance it ran in, not by the boss it reached.
+
+    A label no dungeon claims answers "", so each caller keeps the name it
+    already has rather than inventing one.
+    """
+    row = _row_for_label(label)
+    if not row:
+        return ""
+    written = (str(label or "").replace("\U0001f451", "")
+               .replace("\U0001f3af", "").strip())
+    boss = str(row.get("boss_name") or "").strip()
+    if not trash and boss and written.casefold() == boss.casefold():
+        return written
+    name = str(row.get("name") or row.get("ingame_name") or "").strip()
+    return name or ("" if trash else boss)
+
+
+def is_dungeon_mob(name_or_label: str | None) -> bool:
+    """True for a name the dungeon data lists as TRASH, not as its boss.
+
+    The sheets flag some dungeon mobs like bosses, so the dungeon the name
+    belongs to decides: `boss_name` is the boss, every other listed name is a
+    mob. A name that is one dungeon's boss and another's mob reads as the boss.
+    Unit IDs use the same boss-first rule (`is_dungeon_mob_id`).
+    """
+    row = _row_for_label(name_or_label)
+    if not row:
+        return False
+    key = str(name_or_label or "").strip().casefold()
+    return key != str(row.get("boss_name") or "").strip().casefold()
+
+
+def is_dungeon_boss_id(unit_id: str | None) -> bool:
+    """True for a unit id the dungeon data names as a NON-RIFT boss.
+
+    Rift rows are excluded: both rifts share one entrance and declare no
+    boss, so a rift boss id must never trigger the hold in the DPS scan.
+    Keyed on the canonical unit id, like `is_dungeon_mob_id`.
+    """
+    if not unit_id:
+        return False
+    row = unit_to_dungeon_map().get(unit_id)
+    if not row:
+        return False
+    if unit_id != row.get("boss_id"):
+        return False
+    if row.get("entrance_zone") == "Rifts" or row.get("is_rift"):
+        return False
+    return True
+
+
+def is_dungeon_mob_id(unit_id: str | None) -> bool:
+    """True for a unit id the dungeon data lists as TRASH, not as any boss.
+
+    The id twin of `is_dungeon_mob`: the row the id belongs to names its own
+    boss by `boss_id`, so an id that IS some row's boss is never a mob here,
+    and every other listed id is. Keyed on the canonical unit id, which does
+    not change with how a name was spelled on its way in.
+    """
+    if not unit_id:
+        return False
+    row = unit_to_dungeon_map().get(unit_id)
+    if not row:
+        return False
+    return unit_id != row.get("boss_id")
+
 
 @lru_cache(maxsize=1)
 def unit_to_dungeon_map() -> dict[str, dict]:
@@ -199,10 +347,6 @@ def declared_boss_id(zone: str | None) -> str | None:
     perfectly well by its own unit id (see `units._is_rift_boss`). A zone with
     no dungeon row, a row with no boss id, and the shared Rifts entrance all
     return None, which reads downstream as "this instance declares no boss".
-
-    Restored 2026-10-03 after a concurrent edit dropped the function while
-    `core/model.py` and `core/dps_tracker_tick.py` still called it (an
-    AttributeError on the zone read, not only in tests).
     """
     if not zone:
         return None

@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import config_dir, load_speedrun_history, write_speedrun_history
+from ..config import profdb
 from ..core.speedrun import row_key
 from ..runtime.persist import atomic_write_json
 
@@ -38,6 +39,62 @@ _SETTINGS_INTENT_KEYS = ("open_overlays", "geometry")  # noqa: F841 (documents t
 
 def master_backup_path() -> Path:
     return config_dir() / "master_backup.json"
+
+
+def _changed_profiles(profiles: dict, before: dict) -> set[str]:
+    """Names whose saved content differs from the previous snapshot.
+
+    `before` is the newest snapshot's "profiles" value ({} = no snapshot
+    yet, so every profile counts as changed). A profile present in one
+    state but not the other counts as changed too.
+    """
+    changed = set()
+    for pname in set(profiles) | set(before):
+        if profiles.get(pname) != before.get(pname):
+            changed.add(pname)
+    return changed
+
+
+def _copy_profile_db_files(profiles: dict,
+                           only: set[str] | None = None) -> None:
+    """Safe file copies of the profile databases that changed (SQLite
+    backup API, so a copy made during a write is still a valid database).
+    Only characters in `only` are copied (None = all of them). One copy
+    per profile per snapshot, timestamped with a name that cannot clash
+    with a copy made in the same second; old copies roll away with the
+    snapshots (oldest pinned, like the dict snapshots). Never raises."""
+    try:
+        copied = 0
+        for pname in profiles:
+            if only is not None and pname not in only:
+                continue
+            if profdb.profile_db_exists(pname):
+                # Unique name per copy (microsecond stamp): a copy made
+                # in the same second as another one never overwrites it.
+                dest = profdb.unique_profile_db_backup_path(pname)
+                if profdb.snapshot_profile_db(pname, dest):
+                    copied += 1
+        if not copied:
+            return
+        # Roll: keep the newest MAX_BACKUPS copies per profile, plus the
+        # single oldest copy of each (the pinned pre-loss snapshot).
+        by_profile: dict[str, list[Path]] = {}
+        for f in profdb.profile_db_backup_dir().glob("profile_*.db"):
+            stem = f.stem[len("profile_"):]
+            pname = stem.rsplit("-", 2)[0] if "-" in stem else stem
+            by_profile.setdefault(pname, []).append(f)
+        for pname, files in by_profile.items():
+            files.sort(key=lambda p: p.name)
+            if len(files) > MAX_BACKUPS:
+                keep = set(files[-MAX_BACKUPS:]) | {files[0]}
+                for f in files:
+                    if f not in keep:
+                        try:
+                            f.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+    except Exception:
+        pass
 
 
 def load_master_backup() -> dict:
@@ -104,28 +161,56 @@ def collect_moddata_state() -> tuple[dict[str, Any], dict[str, str]]:
             planner_path.stat().st_mtime
         ).isoformat(timespec="seconds")
 
-    # 4. Profiles (progress_*.json)
+    # 4. Profiles: the per-character profile DATABASE (profile_<name>.db)
+    #    is the primary store now; progress_<name>.json is the legacy
+    #    fallback (migrated on first touch, then archived under
+    #    db_backups/).
+    #    Read the database first, then the legacy JSON, so a snapshot
+    #    always holds the CURRENT full profile. Timestamps track the
+    #    stores that actually carry data: the db file, plus the json when
+    #    no db exists yet (a migration then changes the timestamp set,
+    #    which correctly forces a fresh snapshot).
     profiles_data: dict[str, dict] = {}
+    pnames: set[str] = set()
+    for p in sorted(cdir.glob("profile_*.db")):
+        if p.name == "profile_default.db":
+            continue
+        if p.stem.startswith("profile_"):
+            pnames.add(p.stem[len("profile_"):])
     for p in sorted(cdir.glob("progress_*.json")):
         if p.name == "progress_default.json":
             continue
-        pname = p.stem[len("progress_"):]
-        raw = _read_json_safe(p)
+        pnames.add(p.stem[len("progress_"):])
+    for pname in sorted(pnames):
+        raw = None
+        dbp = profdb.db_path(pname)
+        if dbp.exists():
+            raw = profdb.read_profile_dict_from_db(pname)
+        if raw is None:
+            jp = profdb.json_path(pname)
+            if jp.exists():
+                raw = _read_json_safe(jp)
         if raw is not None:
             prof_entry: dict[str, Any] = {}
             if "entity_hidden_units" in raw:
                 prof_entry["entity_hidden_units"] = sorted(set(raw.get("entity_hidden_units", [])))
             if "poi_done" in raw:
                 prof_entry["poi_done"] = sorted(set(raw.get("poi_done", [])))
+            if "poi_tracked" in raw:
+                prof_entry["poi_tracked"] = sorted(
+                    set(raw.get("poi_tracked", [])))
             if "dungeon_orb_done" in raw:
                 prof_entry["dungeon_orb_done"] = sorted(set(raw.get("dungeon_orb_done", [])))
-            for best_key in ("dps_best", "speedrun_best", "speedrun_boss_best"):
+            for best_key in ("dps_best", "dps_best_dummy", "dps_baseline",
+                             "speedrun_best", "speedrun_boss_best"):
                 if best_key in raw and raw[best_key]:
                     prof_entry[best_key] = raw[best_key]
             profiles_data[pname] = prof_entry
-            file_timestamps[p.name] = datetime.fromtimestamp(
-                p.stat().st_mtime
-            ).isoformat(timespec="seconds")
+        for store_path in (dbp, profdb.json_path(pname)):
+            if store_path.exists():
+                file_timestamps[store_path.name] = datetime.fromtimestamp(
+                    store_path.stat().st_mtime
+                ).isoformat(timespec="seconds")
 
     # 5. Shared speedrun history (moddata/speedrun_history.json — bare list;
     #    _read_json_safe only accepts dicts, so this is read on its own).
@@ -231,8 +316,10 @@ def create_snapshot_if_changed(max_backups: int = MAX_BACKUPS) -> bool:
         except Exception:
             pass  # the refusal must never break the snapshot path
 
+        prev_profiles: dict = {}
         if backups:
             latest = backups[0]
+            prev_profiles = latest.get("profiles") or {}
             latest_ts = latest.get("file_timestamps", {})
             # Deep equality of contents first: a file rewritten within the
             # same second (identical mtime) still counts as a change and must
@@ -285,9 +372,31 @@ def create_snapshot_if_changed(max_backups: int = MAX_BACKUPS) -> bool:
             "max_backups": max_backups,
             "backups": backups,
         }, compact_lists=True)
+        # File copies of the profile databases, rolled with the snapshots:
+        # a whole-database copy is the simplest possible restore source.
+        # Only characters whose saved content changed since the last
+        # snapshot get a new copy; an unchanged character keeps its
+        # previous copy (the content is identical, so the old copy IS
+        # that content). The first snapshot has no previous state, so
+        # every character is copied.
+        _copy_profile_db_files(state.get("profiles") or {},
+                               only=_changed_profiles(
+                                   state.get("profiles") or {},
+                                   prev_profiles))
         return True
     except Exception:
         return False
+
+
+def _dungeon_orb_count(prof: dict) -> int:
+    """Dungeon orbs only - the count check_for_data_loss compares
+    against the live ``dungeon_orb_done`` length. World red orbs ride
+    inside poi_done, so they belong to the poi max, never here."""
+    seen = {str(x or "").casefold()
+            for x in (prof.get("dungeon_orb_done") or [])}
+    seen.discard("")
+    return len(seen)
+
 
 
 def _profile_max_counts(backups: list[dict]) -> dict[str, dict[str, int]]:
@@ -301,7 +410,10 @@ def _profile_max_counts(backups: list[dict]) -> dict[str, dict[str, int]]:
         for pname, prof in (b.get("profiles") or {}).items():
             m = maxima.setdefault(pname, {"poi": 0, "orb": 0, "hidden": 0})
             m["poi"] = max(m["poi"], len(prof.get("poi_done", []) or []))
-            m["orb"] = max(m["orb"], len(prof.get("dungeon_orb_done", []) or []))
+            # World red orbs ride inside poi_done (counted in the poi
+            # max above); the orb max is dungeon orbs only, matching
+            # what check_for_data_loss compares it against.
+            m["orb"] = max(m["orb"], _dungeon_orb_count(prof))
             m["hidden"] = max(m["hidden"], len(prof.get("entity_hidden_units", []) or []))
     return maxima
 
@@ -497,6 +609,22 @@ def accept_current_moddata_state() -> None:
                         for f in _PROFILE_DONE_FIELDS:
                             if len(b_prof.get(f, []) or []) > cur_counts[f]:
                                 b_prof[f] = list(cur_profiles[pname].get(f, []) or [])
+                        # poi_done also carries the world red orbs:
+                        # an accepted poi_done capped by length alone
+                        # could still hold more RedOrb ids than the
+                        # live list, which is how a false orb-drop
+                        # warning outlived Keep Current. Cap the
+                        # RedOrb subset too, so the max can fall.
+                        cur_red = [x for x in (cur_profiles[pname].get("poi_done") or [])
+                                   if str(x or "").startswith("RedOrb_World")]
+                        held = b_prof.get("poi_done") or []
+                        if len([x for x in held
+                                if str(x or "").startswith("RedOrb_World")]) > len(cur_red):
+                            keep = {str(x).casefold() for x in cur_red}
+                            shrunk = [x for x in held
+                                      if not str(x or "").startswith("RedOrb_World")
+                                      or str(x).casefold() in keep]
+                            b_prof["poi_done"] = shrunk
 
         # A deliberate "Keep Current" also covers settings: cap the
         # snapshots' overlay intent down to the accepted state (the
@@ -564,9 +692,23 @@ def restore_from_snapshot(snapshot: dict, target_profile: str | None = None) -> 
             prof_data = snapshot.get("profiles", {}).get(target_profile)
             if prof_data is None:
                 return False
-            path = cdir / f"progress_{target_profile}.json"
-            atomic_write_json(path, _sanitized_profile(prof_data),
-                              compact_lists=True)
+            # Write the profile DATABASE (row-replace). The legacy JSON
+            # is not written any more: the migration renames it away on
+            # first touch, and a restore must land where the app reads.
+            safe = _sanitized_profile(prof_data)
+            profdb.migrate_profile_json(target_profile)
+            profdb.profile_dict_to_db(target_profile, safe)
+            written = profdb.read_profile_dict_from_db(target_profile)
+            if written is None:
+                return False
+            # Paranoia: a full-replace write that silently dropped the
+            # snapshot's tracked lists must read as a failed restore.
+            counts_ok = all(
+                len(written.get(k, []) or []) >= len(safe.get(k, []) or [])
+                for k in ("poi_done", "poi_tracked", "dungeon_orb_done",
+                          "entity_hidden_units"))
+            if not counts_ok:
+                return False
             return True
 
         # Full restore
@@ -580,8 +722,9 @@ def restore_from_snapshot(snapshot: dict, target_profile: str | None = None) -> 
             atomic_write_json(cdir / "planner.json", snapshot["planner"], compact_lists=True)
 
         for pname, pdata in snapshot.get("profiles", {}).items():
-            atomic_write_json(cdir / f"progress_{pname}.json",
-                              _sanitized_profile(pdata), compact_lists=True)
+            safe = _sanitized_profile(pdata)
+            profdb.migrate_profile_json(pname)
+            profdb.profile_dict_to_db(pname, safe)
 
         # Bare JSON list — only when the snapshot carries the key (an older
         # snapshot without it must not wipe the live shared history). FULL
@@ -597,7 +740,8 @@ def restore_from_snapshot(snapshot: dict, target_profile: str | None = None) -> 
         return False
 
 
-_PROFILE_MERGE_KEYS = ("poi_done", "dungeon_orb_done", "entity_hidden_units")
+_PROFILE_MERGE_KEYS = ("poi_done", "poi_tracked", "dungeon_orb_done",
+                       "entity_hidden_units")
 _COLLECTION_KEYS = ("pets", "mounts", "gliders")
 
 
@@ -609,11 +753,11 @@ def restore_missing_from_snapshot(snapshot: dict) -> list[str]:
     already hold:
       * collection.json - adds pets/mounts/gliders that exist in the snapshot
         but not in the current file (e.g. the "collection lost N items" case),
-      * profiles - recreates progress_<name>.json files that are missing
-        entirely, and for existing files unions only the tracked per-character
-        lists (poi_done / dungeon_orb_done / entity_hidden_units) into the
-        FULL current file, leaving waypoints, bests and every other field
-        untouched,
+      * profiles - recreates profile databases that are missing
+        entirely, and for existing profiles unions only the tracked
+        per-character lists (poi_done / dungeon_orb_done /
+        entity_hidden_units) into the FULL current data, leaving
+        waypoints, bests and every other field untouched,
       * planner.json - unions farm items missing from the current list.
 
     Settings are never touched (there is no additive meaning for them) - use
@@ -661,18 +805,30 @@ def restore_missing_from_snapshot(snapshot: dict) -> list[str]:
         atomic_write_json(plan_path, new_plan, compact_lists=True)
         notes.append(f"Planner farm: restored {len(missing_farm)} missing item(s)")
 
-    # 3. Profiles --------------------------------------------------------
+    # 3. Profiles (profile DATABASE first, legacy JSON fallback) --------
+    # The merge is row-additive in the database: only MISSING items are
+    # inserted, other kinds/keys stay exactly as they are. A profile with
+    # no store at all is recreated from the snapshot view.
     for pname, bprof in (snapshot.get("profiles") or {}).items():
-        path = cdir / f"progress_{pname}.json"
-        raw = _read_json_safe(path)
+        try:
+            profdb.migrate_profile_json(pname)
+        except Exception:
+            pass
+        raw = profdb.read_profile_dict_from_db(pname)
         if raw is None:
-            # File is missing entirely - recreate it from the snapshot view.
-            atomic_write_json(path, dict(bprof), compact_lists=True)
+            jp = profdb.json_path(pname)
+            if jp.exists():
+                raw = _read_json_safe(jp)
+        if raw is None:
+            # No store at all - recreate from the snapshot view (into the
+            # database, so the app reads it on the next load).
+            profdb.profile_dict_to_db(pname, dict(bprof))
             n = sum(len(bprof.get(k, []) or []) for k in _PROFILE_MERGE_KEYS)
             notes.append(f"Profile '{pname}' was missing - recreated "
                          f"({n} tracked item(s) from the backup)")
             continue
         merged = dict(raw)
+        add_all = 0
         for key in _PROFILE_MERGE_KEYS:
             bset = set(bprof.get(key, []) or [])
             if not bset:
@@ -681,11 +837,15 @@ def restore_missing_from_snapshot(snapshot: dict) -> list[str]:
             add = sorted(bset - cset)
             if add:
                 merged[key] = sorted(cset | bset)
+                add_all += len(add)
+        # A merged tracked id that is already done live must not come
+        # back as tracked: done wins, the read dedupe does the rest.
+        if merged.get("poi_tracked"):
+            done_now = set(raw.get("poi_done", []) or [])
+            merged["poi_tracked"] = sorted(
+                set(merged["poi_tracked"]) - done_now)
         if merged != raw:
-            atomic_write_json(path, merged, compact_lists=True)
-            add_all = sum(
-                len(set(bprof.get(k, []) or []) - set(raw.get(k, []) or []))
-                for k in _PROFILE_MERGE_KEYS)
+            profdb.profile_dict_to_db(pname, merged)
             notes.append(f"Profile '{pname}': merged {add_all} missing tracked "
                          f"item(s) (everything current preserved)")
 

@@ -39,11 +39,7 @@ REGION_NAMES = {
 # The static index covers the OVERWORLD RedOrb placements only — the ones the
 # "Collector of <region>" achievements count and the minimap orb layer plots.
 # Dungeon-instance orbs are found live from the scene (`model.live_orbs`) and
-# deliberately stay out of here. The 2026-09-11 data regen added ~40 instance
-# placements to `orb_positions.json` (`Z1_POI_Beehive_RedOrb_*`,
-# `R1_POI_KoboldsMines_RedOrb*`, `Flamethrower_Kobolds_redOrb_*`, bare
-# `RedOrb` spawners), taking the index from 284 to 324, so only the
-# `RedOrb_World_*` prefab placements are kept.
+# stay out of here. Only `RedOrb_World_*` prefab placements are kept.
 _WORLD_ORB_PREFIX = "RedOrb_World"
 
 
@@ -88,10 +84,9 @@ def resolve(live_id: str | None, x: float, y: float,
     the fallback for an element whose id isn't in the index.
 
     Id first matters for collection marking: resolving by position alone
-    credited an fx-less (already collected) orb to whichever static placement
-    happened to be closest, so a collected orb standing near a NEW placement
-    marked that new id done - `hide collected` then hid an orb that was live
-    and enabled (RedOrb_World_299, 2026-11 additions).
+    credited an fx-less collected orb to whichever static placement was
+    closest, so a collected orb near a new placement marked that new id done.
+    See docs/GAME_NOTES.md.
     """
     o = by_id().get(live_id) if live_id else None
     if o is not None:

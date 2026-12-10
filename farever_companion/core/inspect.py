@@ -42,17 +42,15 @@ _PROXY_SCAN_BYTES = 0x80
 _WALK_SCAN_BYTES = 0x400
 _MAX_STATUSES = 64
 _MAX_GEAR = 32
-# The game's equipment content array is 30 slots, and the index MEANS something:
-# itemType.json ends with the game's own `Slot_*` list (Weapon1, Weapon2,
-# OffhandWeapon, Head, Neck, Shoulders, Chest, Back, Hands, Waist, Legs, Feet,
-# FingerLeft, Trinket, FingerRight, JobTool, Pickaxe, Sickle, Consumable1-4,
-# Bag1-6, Glider, Mount = 30, then a Slot_None sentinel). A live read 2026-09-15
-# put every filled row of a real character on its game slot (index 2 = offhand
-# = where a shield goes), so a caller can name the slots the game reports EMPTY
-# instead of showing nothing at all. The table itself lives in the data layer
+# The game's equipment content array is 31 slots (itemType's `Slot_*` rows), and
+# the index MEANS something: a live read 2026-09-15 put every filled row of a
+# real character on its game slot, so a caller can name the slots the game
+# reports EMPTY instead of showing nothing at all. That read found 30 slots
+# (index 2 = offhand); a patch since then put `Slot_WeaponTemporary` at 2, so
+# the offhand is 3 and Mount is 30. The table itself lives in the data layer
 # (data.items.labels.equip_slot_label) — core must not import that module, which
 # reaches ui.theme.
-_GEAR_SLOTS = 30
+_GEAR_SLOTS = 31
 
 # A content array's elements are not the items themselves. Live-verified
 # 2026-09-15 against the running game: each slot is a 0x38-byte per-slot record
@@ -626,10 +624,10 @@ def hero_gear(proc: Proc, hl: Hl, hero_addr: int,
     state}].
 
     `state` is "filled"; with `include_empty=True` every other slot of the
-    game's 30-slot array comes back too, as {slot, state} rows that are either
+    game's 31-slot array comes back too, as {slot, state} rows that are either
     "empty" (the game holds null there) or "unreadable" (a live entry whose item
     this reader cannot unwrap) — see _empty_slot for why the difference matters.
-    The index is the game's OWN order (see _GEAR_SLOTS): 2 is the offhand, so a
+    The index is the game's OWN order (see _GEAR_SLOTS): 3 is the offhand, so a
     caller can name a slot the game reports as empty rather than omitting it.
 
     Walk hero -> loadout -> equipment -> content array. Every hop resolves by

@@ -331,6 +331,7 @@ class CodexUnitCard(QtWidgets.QFrame):
 
         item_sources = codex.item_sources(self.data)
         is_achievement_item = "ach" in item_sources
+        is_vendor_item = "npc" in item_sources
         if is_achievement_item:
             b = self._badge("_achievement_ico", 21)
             b.set_achievement(theme.BLUE if active else theme.DIM)
@@ -343,7 +344,8 @@ class CodexUnitCard(QtWidgets.QFrame):
         is_shop_item = "shop" in item_sources
         if is_shop_item and not is_achievement_item:
             b = self._badge("_shop_ico", 21)
-            b.set_marker("shop", theme.GOLD if active else theme.DIM, outlined=True)
+            shop_col = theme.GOOD if active else theme.DIM
+            b.set_tinted_marker("shop", shop_col, accent=shop_col, ring=False)
             b.setStyleSheet("background: black; border-radius: 4px;")
             b.move(x_off, icon_top + 4)
             b.setVisible(True)
@@ -378,7 +380,6 @@ class CodexUnitCard(QtWidgets.QFrame):
             self._hide_badge("_chest_ico")
 
         # Vendor badge
-        is_vendor_item = "npc" in item_sources
         if is_vendor_item and not is_chest_item and "dungeon" not in item_sources and not is_achievement_item and not is_shop_item:
             b = self._badge("_vendor_ico", 21)
             b.set_marker("npc", theme.GOLD if active else theme.DIM, outlined=True)

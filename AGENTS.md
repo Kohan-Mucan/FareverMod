@@ -103,6 +103,12 @@ hand fact is a red test until it has a contract test or a line in
 sizes, `_SLOT_ORDER`) visible instead of silently trusted. Add the marker when you
 record one.
 
+Long provenance, patch history, cache/vendor explanations and hand-recorded
+game details live in `docs/GAME_NOTES.md`, not in source comments or
+docstrings. Keep source comments short and about why the code works this way.
+When a fact changes, update `docs/GAME_NOTES.md`; do not leave dated history in
+multiple files. `docs/GAME_NOTES.md` is the one tracked file under `docs/`.
+
 `test_ui_file_under_line_budget` enforces an **1200-line budget on every file under**
 **`farever_companion/ui/`**. `DEV_ONLY_FILES` is empty on purpose — the one tool that
 ever needed an exemption now lives in `build_tools/dev/`, outside the package, so a

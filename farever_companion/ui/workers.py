@@ -50,6 +50,88 @@ def retire(worker: "QtCore.QThread | None") -> None:
     _prune_retired()
 
 
+def retire_by_finished(worker: "QtCore.QThread | None") -> None:
+    """Keep a worker referenced until Qt reports it finished.
+
+    A `_LocateWorker` can replace itself from inside its own `done` handler.
+    At that moment `isRunning()` becomes false before Qt has removed the
+    thread's internal object. If the last reference is dropped then, the
+    next `_LocateWorker` allocation can access fault. This was the
+    2026-12-11 menu-to-world relog crash in `_relocate()`.
+    """
+    if worker is None:
+        return
+    if worker not in _RETIRING:
+        _RETIRING.append(worker)
+    ref = weakref.ref(worker)
+
+    def _release() -> None:
+        w = ref()
+        if w is not None:
+            release_retired(w)
+
+    is_finished = getattr(worker, "isFinished", None)
+    try:
+        already = bool(is_finished()) if callable(is_finished) else False
+    except RuntimeError:
+        release_retired(worker)
+        return
+    except Exception:
+        already = False
+    if already:
+        # The finished signal already fired. Release on a later event-loop
+        # turn, not in this call stack, so no local reference drop can
+        # delete the QThread while Qt is still finishing its teardown.
+        # singleShot(0) still runs in the same nested event-loop pass when
+        # _prune_retired()/processEvents runs right after it, so it is not
+        # safe yet. Hold the reference until a deferred event that is
+        # queued behind _relocate's guard arrives, and only release there
+        # when the worker still reports finished AND has been joined by
+        # wait(0). If it has not finished by then, keep it referenced:
+        # the next retire() call's prune joins it first.
+        try:
+            def _release_later() -> None:
+                w = ref()
+                if w is None:
+                    return
+                try:
+                    if not bool(getattr(w, "isFinished", lambda: True)()):
+                        return
+                    w.wait(0)
+                except Exception:
+                    return
+                _release()
+            QtCore.QTimer.singleShot(100, _release_later)
+        except Exception:
+            pass  # keep the strong ref; a later retire() prune joins it
+        return
+    try:
+        def _release_on_finished() -> None:
+            w = ref()
+            if w is None:
+                return
+            try:
+                w.wait(0)
+            except Exception:
+                pass
+            _release()
+        worker.finished.connect(_release_on_finished)
+    except RuntimeError:
+        # The C++ object is already gone; no reference can keep it alive
+        # and no allocation will fault on a dead wrapper. Drop the entry.
+        release_retired(worker)
+    except Exception:
+        pass  # keep the strong ref; a later retire() prune joins it
+
+
+def release_retired(worker: "QtCore.QThread | None") -> None:
+    """Drop the strong reference without making a new worker allocation."""
+    try:
+        _RETIRING.remove(worker)
+    except ValueError:
+        pass
+
+
 def _prune_retired() -> None:
     """Release retired workers whose thread has ended.
 
@@ -61,7 +143,7 @@ def _prune_retired() -> None:
     still: "list[QtCore.QThread]" = []
     for w in _RETIRING:
         try:
-            if w.isRunning():
+            if w.isRunning() or not w.isFinished():
                 still.append(w)
                 continue
             w.wait(0)          # finished: join so the C++ teardown is done

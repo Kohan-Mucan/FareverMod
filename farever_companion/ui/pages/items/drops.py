@@ -1,6 +1,6 @@
 """Drops From rendering (item + craft detail panes): the full-width
-boss/vendor rows, the 2-column source grid, and the long-list preview
-with the '+N more sources' expander grouped by drop kind.
+drop-source rows and the long-list preview with the '+N more sources'
+expander grouped by drop kind.
 """
 from __future__ import annotations
 
@@ -19,13 +19,23 @@ from . import support
 from .support import GLYPH_DOWN, GLYPH_UP, GLYPH_RIFT
 
 
+def _drop_row_frame() -> QtWidgets.QFrame:
+    """The dark bordered row frame shared by every full-width source row."""
+    row = QtWidgets.QFrame()
+    row.setObjectName("DropRow")
+    row.setStyleSheet(
+        f"QFrame#DropRow {{ background:{theme.SURFACE};"
+        f"border:1px solid {theme.with_alpha(theme.BORDER, 90)}; }}")
+    return row
+
+
 def _boss_cell(d: dict, on_codex_click) -> QtWidgets.QWidget:
     """One boss source on its own full-width line: gold-outlined unit icon,
     GOLD name + dungeon sub-line; with on_codex_click the icon and name
     become Codex-jump buttons."""
-    cell = QtWidgets.QWidget()
+    cell = _drop_row_frame()
     lay = QtWidgets.QHBoxLayout(cell)
-    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setContentsMargins(10, 7, 10, 7)
     lay.setSpacing(10)
     pm = icons.outlined("Units", d.get("source_id"), _ROW_ICON, theme.GOLD,
                         border=2, trim=True)  # trim fills small sprites
@@ -99,7 +109,8 @@ _NPC_SPRITES = (("WanderingMerchant", "TODO_WanderingMerchant"),
                 ("DemonHuntZoey", "DemonHunterZoey"),
                 ("DemonHuntRumi", "DemonHunterRumi"),
                 ("MedalogGloryTrader", "MedalogGloryTrader"),
-                ("MountTamer", "TODO_StableMaster"))
+                ("MountTamer", "TODO_StableMaster"),
+                ("MountIdle", "Snowman_Event"))
 
 
 def _codex_unit_sprite(unit_id: str) -> str:
@@ -129,24 +140,27 @@ def _plain_icon(d: dict):
 
 def _plain_cell(d: dict, on_codex_click=None,
                 item_id: str | None = None) -> QtWidgets.QWidget:
-    """One non-boss drop source as a 2-column-grid cell: the kind's leading
-    icon, source + kind tag, locations beneath. Gathering-node ids render
-    their merged node type; with on_codex_click the source name becomes a
-    Codex jump when a card exists for it (see _codex_target)."""
-    cell = QtWidgets.QWidget()
+    """One non-boss drop source as a full-width row: the kind's leading
+    icon, source + extra tags, locations beneath and the kind badge at the
+    right edge. Gathering-node ids render their merged node type; with
+    on_codex_click the source name becomes a Codex jump when a card exists
+    for it (see _codex_target)."""
+    cell = _drop_row_frame()
     lay = QtWidgets.QHBoxLayout(cell)
-    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setContentsMargins(10, 7, 10, 7)
     lay.setSpacing(10)
     tile = QtWidgets.QLabel()
     tile.setPixmap(_plain_icon(d))
     tile.setFixedSize(_ROW_ICON, _ROW_ICON)
-    lay.addWidget(tile, 0, QtCore.Qt.AlignVCenter)
+    # top-align the icon and kind badge so tall wrapped source rows don't
+    # float them in the middle of the text block
+    lay.addWidget(tile, 0, QtCore.Qt.AlignTop)
     txt = QtWidgets.QVBoxLayout()
-    txt.setSpacing(1)
+    txt.setSpacing(2)
     txt.setContentsMargins(0, 0, 0, 0)
     line = QtWidgets.QHBoxLayout()
     line.setSpacing(6)
-    label = (f"{GLYPH_RIFT}  " if d["rift"] else "") + _row_label(d)
+    label = (f"{GLYPH_RIFT}  " if d["rift"] else "") + _display_label(d)
     target = _codex_target(d, item_id)
     if on_codex_click and target:
         src = QtWidgets.QPushButton(label)
@@ -177,12 +191,6 @@ def _plain_cell(d: dict, on_codex_click=None,
         if extra:
             src.setText(src.text() + extra)
     line.addWidget(src, 1)
-    kind = QtWidgets.QLabel(_KIND_LABEL.get(d["kind"],
-                                            d["kind"].upper()))
-    kind.setStyleSheet(
-        f"color:{theme.DIM};font-size:11px;letter-spacing:1px;"
-        "background:transparent;")
-    line.addWidget(kind, 0, QtCore.Qt.AlignVCenter)
     if d.get("shop_price") is not None:
         # a recorded MerchantUI sale: what that vendor charged, and nothing
         # more — the scan names no currency for it, so the chip reads SHOP n
@@ -228,10 +236,16 @@ def _plain_cell(d: dict, on_codex_click=None,
             "font-size:12px;background:transparent;")
         txt.addWidget(loc)
     lay.addLayout(txt, 1)
+    kind = QtWidgets.QLabel(_KIND_LABEL.get(d["kind"],
+                                            d["kind"].upper()))
+    kind.setStyleSheet(
+        f"color:{theme.DIM};font-size:10px;font-weight:700;"
+        "letter-spacing:1px;background:transparent;padding-top:2px;")
+    lay.addWidget(kind, 0, QtCore.Qt.AlignTop)
     return cell
 
 
-# Drops From grid rows shown before the '+N more sources' expander — a
+# Drops From rows shown before the '+N more sources' expander — a
 # common mat drops from 27 sources, and 14 full rows of that is a wall. The
 # preview keeps the detail a card; the expander reveals every remaining row
 _PREVIEW_DROPS = 8
@@ -289,6 +303,18 @@ def _row_label(d: dict) -> str:
         return (f"{d.get('source', '')} — UNRELEASED"
                 if d.get("unreleased") else _friendly_source_name(d))
     return _friendly_source_name(d)
+
+
+_MOB_LEVEL_RE = re.compile(r"(\w+) mobs (\(L\d+-\d+\))")
+
+
+def _display_label(d: dict) -> str:
+    """Row label for widgets. Keep each 'X mobs (Lx-y)' group together with
+    non-breaking spaces so a narrow row never splits the mobs from their
+    level range ("Kobold mobs" / "(L6-20)")."""
+    label = _row_label(d)
+    return _MOB_LEVEL_RE.sub(
+        lambda m: f"{m.group(1)}\u00a0mobs\u00a0{m.group(2)}", label)
 
 
 def _kind_group_rows(rows: list[dict],
@@ -412,24 +438,15 @@ def _vendor_codex_unit(d: dict) -> str:
     return ""
 
 
-# the mount/glider vendors' sprite prefix (codex cards name the vendor but
-# carry no unit id — the scan's ids did, so the icon lookup needs the same
-# prefix to draw the Stable Master / Demon Huntress sprites; Shiro James's
-# recorded shop rows carry no unit id either, and his scanner key
-# `Glory_Merchant` matches no unit, so his display name is the only handle
-# on his sprite)
-#
-# "Guild Merchant" is here for a different reason: the counter is scanned, so
-# the Merchants view has a vendor to draw, and the game's own name for them
-# ("Guild Merchant", from unit.json `WanderingMerchant`) shares no substring
-# with the unit id the sprite map is keyed on. Without this entry they got the
-# shop marker while every other vendor wore a face.
+# Display-name -> sprite id for vendors whose rows carry no usable unit id.
+# Includes Shiro James (`Glory_Merchant` matches no unit) and Guild Merchant.
 _VENDOR_SPRITE_PREFIX = {"Perina Wann": "MountTamer_NPC",
                          "Zoey, Demon Huntress": "DemonHuntZoey_NPC",
                          "Mira, Demon Huntress": "DemonHuntMira_NPC",
                          "Rumi, Demon Huntress": "DemonHuntRumi_NPC",
                          "Shiro James, the Medal of Glory vendor": "MedalogGloryTrader_NPC",
-                         "Guild Merchant": "WanderingMerchant_NPC_Azuram"}
+                         "Guild Merchant": "WanderingMerchant_NPC_Azuram",
+                         "Major Frostbite": "MountIdle"}
 
 
 def vendor_sprite(vendor: str, display: str = "") -> str:
@@ -556,19 +573,28 @@ def codex_drop_rows(item_id: str) -> list[dict]:
 
 def _codex_target(d: dict, item_id: str | None = None) -> str | None:
     """The codex target a drop row can jump to — a card exists for it in
-    some region — or None when the row has no codex entry. Vendors resolve
-    through their NPC sprite, non-boss mobs through their source id, single
-    chests to their row in the Codex Chests list. When the row's item has
-    its own codex card (mounts/gliders sold by vendors), `item_id` prefers
-    THAT card, which pins the item's exact sale spot(s)."""
+    some region, or a vendor row names a placed world NPC — or None when
+    the row has no codex entry. Vendors prefer their own placed NPC id
+    (pins that exact vendor spot on the map); sprite-less vendors fall
+    back to their codex unit card, non-boss mobs resolve through their
+    source id, single chests to their row in the Codex Chests list. When
+    the row's item has its own codex card (mounts/gliders sold by
+    vendors), `item_id` prefers THAT card, which pins the item's exact
+    sale spot(s)."""
     if d.get("boss"):
         return None      # boss rows use their own gold link path
     if d["kind"] == "npc":
-        # an item with its own card pins the item's exact sale spot(s);
-        # sprite-less vendors without an item card never link
+        # an item with its own card pins the item's exact sale spot(s)
         from ....data import codex
         if item_id and codex.find_unit_region(item_id):
             return item_id
+        # a placed vendor (Guild Merchant / Mira / Zoey / Perina Wann) is
+        # pinned at its own map spot through the Codex NPC list
+        sid = d.get("source_id") or ""
+        if sid:
+            from ..codex.npc_list import placed_npc_row
+            if placed_npc_row(sid) is not None:
+                return sid
         uid = _vendor_codex_unit(d)
     elif d["kind"] == "unit":
         uid = d.get("source_id") or ""
@@ -620,46 +646,39 @@ def build_drops_body(drops: list[dict],
                      on_expand=None,
                      item_id: str | None = None) -> QtWidgets.QVBoxLayout:
     """The Drops From body: VENDOR and boss rows stay full-width on their
-    own line; the rest flow through one 2-column grid, previewed to
-    _PREVIEW_DROPS rows with a '+N more sources' expander grouped by kind.
-    With on_codex_click, sources with a codex card render as jump links.
-    Returns the pane layout."""
+    own line; every other source is one full-width row in a single list,
+    previewed to _PREVIEW_DROPS rows with a '+N more sources' expander
+    grouped by kind. With on_codex_click, sources with a codex card render
+    as jump links. Returns the pane layout."""
     body = QtWidgets.QVBoxLayout()
     body.setSpacing(0)
     drops = _deduped_drops(drops)
-    grid = None      # open 2-column grid — every source becomes a cell
-    grid_idx = 0
+    preview = None   # preview list layout — rows stay full-width
     preview_left = _PREVIEW_DROPS
     extra: list[dict] = []
     for d in drops:
         if d["kind"] == "npc" or d.get("boss"):
             # vendors and bosses stay full-width — the price/levels and
             # dungeon sub-lines need the room
-            if grid is not None:
-                body.addLayout(grid)
-                grid = None
-                grid_idx = 0
+            if preview is not None:
+                body.addLayout(preview)
+                preview = None
             body.addWidget(_boss_cell(d, on_codex_click) if d.get("boss")
                            else _plain_cell(d, on_codex_click,
                                             item_id=item_id))
             continue
         if preview_left:
-            if grid is None:
-                grid = QtWidgets.QGridLayout()
-                grid.setContentsMargins(0, 0, 0, 0)
-                grid.setHorizontalSpacing(16)
-                grid.setVerticalSpacing(6)
-                grid.setColumnStretch(0, 1)
-                grid.setColumnStretch(1, 1)
-            grid.addWidget(_plain_cell(d, on_codex_click, item_id=item_id),
-                           grid_idx // 2, grid_idx % 2,
-                           QtCore.Qt.AlignTop)
-            grid_idx += 1
+            if preview is None:
+                preview = QtWidgets.QVBoxLayout()
+                preview.setContentsMargins(0, 0, 0, 0)
+                preview.setSpacing(6)
+            preview.addWidget(_plain_cell(d, on_codex_click,
+                                          item_id=item_id))
             preview_left -= 1
         else:
             extra.append(d)
-    if grid is not None:
-        body.addLayout(grid)
+    if preview is not None:
+        body.addLayout(preview)
     if extra:
         more = QtWidgets.QWidget()
         ml = QtWidgets.QVBoxLayout(more)

@@ -46,6 +46,38 @@ class _WrapLabel(QtWidgets.QLabel):
         self.setWordWrap(True)
 
 
+def _plain_btn_style() -> str:
+    return (
+        "QPushButton { background: transparent; border: 0; "
+        f"color: {theme.MUTED}; font-size: 11px; font-weight: bold; "
+        "padding: 2px 6px; }"
+        f"QPushButton:hover {{ color: {theme.TEXT}; }}"
+        f"QPushButton:checked {{ color: {theme.ACCENT}; }}")
+
+
+def _tracked_only_button(ui, checked: bool) -> QtWidgets.QPushButton:
+    """The 'Tracked only' filter toggle for the list views (kept here;
+    chest_orb_list imports it)."""
+    btn = QtWidgets.QPushButton("Tracked only")
+    btn.setCheckable(True)
+    btn.setChecked(bool(checked))
+    btn.setCursor(QtCore.Qt.PointingHandCursor)
+    btn.setToolTip("Show only saved tracked-but-not-done items")
+    btn.setStyleSheet(_plain_btn_style())
+    btn.toggled.connect(lambda on: ui._set_codex_tracked_only(bool(on)))
+    return btn
+
+
+def _make_track_button(emit) -> QtWidgets.QPushButton:
+    """The Track/Untrack toggle: flips the SAVED mark on one row.
+    `emit` is called on click and emits the row's save_track signal."""
+    btn = QtWidgets.QPushButton("Track")
+    btn.setCursor(QtCore.Qt.PointingHandCursor)
+    btn.setStyleSheet(_plain_btn_style())
+    btn.clicked.connect(emit)
+    return btn
+
+
 class DungeonListCell(QtWidgets.QFrame):
     """One 2-column cell: gold-outlined boss icon + boss/dungeon names.
 
@@ -95,7 +127,8 @@ class DungeonListCell(QtWidgets.QFrame):
         self._name_lbl.setMinimumWidth(0)
         txt.addWidget(self._name_lbl)
 
-        dname = dungeon.get("name") or ""
+        doors = dungeon.get("doors") or ()
+        dname = " · ".join(doors) if doors else (dungeon.get("name") or "")
         if dungeon.get("entrance_zone") == "Rifts" and dname and not dname.lower().startswith("rift"):
             dname = f"Rift {dname}"
         lvl = dungeon.get("level")
@@ -129,16 +162,26 @@ class DungeonListCell(QtWidgets.QFrame):
         self.refresh_tracked()
 
     def refresh_tracked(self) -> None:
-        """Tracked rows: accent boss name + a '◈ TRACKING' row that expands
-        the cell vertically (columns never move)."""
-        on = self.ui._is_dungeon_tracked(self.dungeon)
+        """SAVED tracked row: accent boss name + a '◈ TRACKING · <type>'
+        row. Left-click tracks/untracks the row; only one dungeon is
+        tracked at a time. The mark key is the dungeon id (the entrance
+        POI id is a secret-orb row). A row with no entrance location
+        never shows the label."""
         accent = self.ui.s.hud_accent or theme.ACCENT
         self._track_lbl.setStyleSheet(f"color:{accent}; font-size:11px; font-weight:bold;")
         if not self.key:
             # Not clickable / no entrance location: never show the label.
             self._track_lbl.setVisible(False)
             return
-        self._track_lbl.setVisible(on)
+        on = self.ui._is_dungeon_saved_tracked(self.dungeon)
+        if on:
+            ptype = self.ui._dungeon_poi_type(self.dungeon)
+            self._track_lbl.setText(
+                f"◈ TRACKING · {ptype}" if ptype and ptype != "unknown"
+                else "◈ TRACKING")
+            self._track_lbl.setVisible(True)
+        else:
+            self._track_lbl.setVisible(False)
         self._name_lbl.setStyleSheet(
             f"color:{accent}; font-size:14px; font-weight:bold;" if on
             else f"color:{theme.TEXT}; font-size:14px; font-weight:bold;")
@@ -174,9 +217,18 @@ class DungeonListView(QtWidgets.QFrame):
         # that used to show the boss-less `Z1_POI_Dungeon_ManfishGeyser` as a
         # bare `?  Lv 10`.
         zone = getattr(ui, "_dungeon_zone", "All") or "All"
-        dungeons_to_show = [d for d in dungeons.load_dungeons()
-                            if dungeons.is_listable(d)
-                            and (zone == "All" or dungeons.zone_tag(d) == zone)]
+        tracked_only = bool(getattr(ui, "_codex_tracked_only", False))
+        dungeons_to_show = [d for d in dungeons.listable_groups()
+                            if (zone == "All" or dungeons.zone_tag(d) == zone)]
+        if tracked_only:
+            dungeons_to_show = [d for d in dungeons_to_show
+                                if ui._is_dungeon_saved_tracked(d)]
+
+        # Tracked-only toggle: state lives on the page (ui), so it
+        # survives the rebuild this click triggers.
+        self._tracked_only_btn = _tracked_only_button(ui, tracked_only)
+        grid.addWidget(self._tracked_only_btn, 0, 0, 1, 2)
+
         for i, d in enumerate(dungeons_to_show):
             key = ui._dungeon_track_key(d)
             cell = DungeonListCell(ui, d, key)
@@ -184,7 +236,7 @@ class DungeonListView(QtWidgets.QFrame):
             # AlignTop: when a tracked cell expands with its '◈ TRACKING' row,
             # only that cell grows downward — the sibling in the row stays at
             # its natural height instead of stretching with the taller row.
-            grid.addWidget(cell, i // 2, i % 2, QtCore.Qt.AlignTop)
+            grid.addWidget(cell, 1 + i // 2, i % 2, QtCore.Qt.AlignTop)
             self._cells.append(cell)
         self.row_count = len(self._cells)
 

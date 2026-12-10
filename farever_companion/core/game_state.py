@@ -106,6 +106,15 @@ def read_instance(m) -> tuple[bool, bool, bool]:
 
 
 def _rift_of(m):
+    # The cold GameApp search (appsingleton `_iter_gameapp_type_objs`) can
+    # take seconds on a cold process. It must never run on the UI tick:
+    # `rift_status()` -> announcements -> `locator.locate()` is a cold
+    # search path. The background locate worker runs that search off the
+    # UI thread; until it lands a player, the rift schedule is simply
+    # not known this tick - skip the call entirely when no player is
+    # located yet (a located tick reads it live as before).
+    if not _located(m):
+        return None
     return _safe(lambda: m.rift_status())
 
 

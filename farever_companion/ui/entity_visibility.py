@@ -22,7 +22,7 @@ class EntityVisibilityMixin:
             if tr and self.s.track_kind == "unit":
                 tid = self.s.track_id
                 if any(u == tid for u in uids):
-                    tr.clear()
+                    tr.clear(reason="hide-entity")
 
         if hidden and len(uids) == 1:
             self._last_hidden_unit = (uids[0], names.unit_name(uids[0]) or uids[0])
@@ -51,7 +51,7 @@ class EntityVisibilityMixin:
         if hidden:
             tr = getattr(self, "tracker", None) or getattr(self, "_tracker", None)
             if tr and self.s.track_kind == "unit":
-                tr.clear()
+                tr.clear(reason="hide-entity")
 
         if hasattr(self, "_unit_chips") and self._unit_chips:
             all_uids = []
@@ -85,7 +85,7 @@ class EntityVisibilityMixin:
             if tr and self.s.track_kind == "unit":
                 tid = self.s.track_id
                 if uid == tid:
-                    tr.clear()
+                    tr.clear(reason="hide-entity")
 
             nm = names.unit_name(uid)
             if not nm or nm == uid:

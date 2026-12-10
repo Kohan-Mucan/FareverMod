@@ -89,6 +89,7 @@ tmp_*
 docs/*
 !docs/setup.md
 !docs/_config.yml
+!docs/GAME_NOTES.md
 # Session handoffs are deliberately NOT re-allowed: docs/ is machine-local
 # working context, not a repo artifact (dropped from the index 2026-10-06).
 Run_Scripts.bat

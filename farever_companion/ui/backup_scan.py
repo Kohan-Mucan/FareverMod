@@ -183,6 +183,7 @@ class BackupScanDialog(QtWidgets.QDialog):
         )
         self._populate_list()
         self.list.currentRowChanged.connect(self._on_selection)
+        self.list.itemDoubleClicked.connect(self._on_item_double_click)
         v.addWidget(self.list)
 
         self.empty_lbl = QtWidgets.QLabel("All files handled — nothing left to restore.")
@@ -280,6 +281,22 @@ class BackupScanDialog(QtWidgets.QDialog):
             item = QtWidgets.QListWidgetItem(_row_text_bak(bak))
             item.setData(QtCore.Qt.UserRole, bak)
             self.list.addItem(item)
+
+    def _on_item_double_click(self, item) -> None:
+        """Open the clicked backup entry itself, not whichever row is
+        current: a double click first moves the current row, and a
+        click that lands before that move finished used to open the
+        first entry. The clicked row's own data is what opens."""
+        data = item.data(QtCore.Qt.UserRole) if item is not None else None
+        if data is None:
+            return
+        if isinstance(data, Path):
+            dlg = InspectDialog(data, self)
+            dlg.backup_deleted.connect(self._on_backup_deleted)
+            dlg.backup_restored.connect(self._on_backup_restored)
+            dlg.exec()
+        elif isinstance(data, dict):
+            InspectSnapshotDialog(data, self).exec()
 
     def _selected_data(self) -> Path | dict | None:
         item = self.list.currentItem()

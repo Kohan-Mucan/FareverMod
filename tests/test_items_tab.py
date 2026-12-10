@@ -12,7 +12,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6 import QtWidgets  # noqa: E402
+from PySide6 import QtCore, QtWidgets  # noqa: E402
 
 from farever_companion import paths  # noqa: E402
 from farever_companion.data import items as idata  # noqa: E402
@@ -201,7 +201,8 @@ def test_items_tab_exists_and_swaps_the_list():
     p._items_set_mode("Gear")
     assert p._items_mode == "gear"
     assert not p._items_all_view.isVisible()
-    assert p._items_list.isVisible()
+    assert p._items_weapons_table.isVisible()
+    assert not p._items_list.isVisible()
 
 
 def test_items_tab_reachable_from_the_other_tabs():
@@ -221,7 +222,7 @@ def test_items_tab_reachable_from_the_other_tabs():
     # and back out to Gear from Items still restores the gear list
     p._items_set_mode("Gear")
     assert p._items_body.currentIndex() == 0
-    assert p._items_list.isVisible() and not p._items_all_view.isVisible()
+    assert p._items_weapons_table.isVisible() and not p._items_all_view.isVisible()
 
 
 def test_items_pool_is_the_non_gear_complement():
@@ -290,12 +291,11 @@ def test_leaving_items_restores_the_gear_search_wiring():
     p = _page()
     p._items_set_mode("Items")
     p._items_set_mode("Gear")
-    assert p._items_list.isVisible()
+    assert p._items_weapons_table.isVisible()
     p._items_search.setText("axe")
-    shown = sum(1 for i in range(p._items_list.count())
-                if not p._items_list.item(i).isHidden()
-                and not p._items_list.item(i).data(support.TYPE_HEADER_ROLE))
-    assert shown, "search wired to the pool refilter after leaving Items"
+    assert p._items_weapons_table.row_count() > 0
+    assert all("axe" in r["name"].casefold() or "axe" in r["slot"].casefold()
+               for r in p._items_weapons_table._model._rows),         "search wired to the pool refilter after leaving Items"
     # straight Items -> Enchants: the gear view restores underneath
     # (isHidden, not isVisible: the browse page sits in an unshown stack
     # page here, so a correctly-restored widget still reads not visible)
@@ -304,7 +304,7 @@ def test_leaving_items_restores_the_gear_search_wiring():
     p._items_set_mode("Enchants")
     assert p._items_mode == "enchants"
     assert p._items_all_view.isHidden()
-    assert p._items_list.isHidden() is False
+    assert p._items_weapons_table.isHidden() is False
 
 
 def test_family_counts_items_mode_matches_the_pool():
@@ -428,6 +428,117 @@ def _pane_labels(host) -> set:
             if lbl.text()}
 
 
+def test_jewelry_table_shows_world_drops_at_their_max_drop_level():
+    """World-drop jewelry (Necklace of Zeal and the other Z1/Z2 rings and
+    necks) rolls from WorldLoot up to the world-drop cap (level 34), so the
+    Jewelry table shows L34 and the level-34 stats, not the authored base
+    level. Crafted pieces keep their fixed craft level."""
+    from farever_companion.ui.pages.items import jewelry_table as JT
+    p = _page()
+    try:
+        support.quick_pick(p, "Jewelry")
+        rows = {it["id"]: it for it in JT._rows(p)}
+        zeal = rows["Necklace_Z2_Fer"]
+        assert support.table_level(zeal) == 34
+        assert zeal["_stats"] == {"Fervor": 75}
+        assert support.table_level(rows["Necklace_Z1_Mp"]) == 34
+        assert support.table_level(rows["Finger_Z2_Fer"]) == 34
+        assert support.table_level(rows["Necklace_Z4RCraft"]) == 30
+        assert support.table_level(rows["Finger_Z3RCraft_Cri"]) == 25
+        model = p._items_jewelry_table._model
+        levels = [model.data(model.index(r, 1))
+                  for r in range(model.rowCount())
+                  if not model.is_section(r)]
+        assert levels.count("L34") >= 2, levels
+        assert "L30" in levels and "L25" in levels, levels
+    finally:
+        p.close()
+
+
+def test_trinket_passive_has_no_blank_skill_icon():
+    """A trinket's passive has no skill art in the game, so its Skills tile
+    shows the passive's name as text instead of a blank icon square. A
+    weapon skill with art keeps its icon tile."""
+    from farever_companion.ui.pages.items.skills_section import SkillBar
+    ws = idata.weapon_skills("Trinket_Bee")
+    assert ws and ws[0].get("type") == "Passive"
+    bar = SkillBar(ws, set())
+    _s, btn, _col, has_art = bar._rows[0]
+    assert has_art is False
+    assert btn.text() == ws[0]["name"]
+    assert btn.icon().isNull()
+    # a real weapon skill still draws its icon tile
+    wbar = SkillBar(idata.weapon_skills("Axe_Boomerang"), set())
+    assert wbar._rows and all(art for _s, _b, _c, art in wbar._rows)
+    assert not wbar._rows[0][1].icon().isNull()
+
+
+def test_jewelry_has_its_own_ring_neck_trinket_filter_chips():
+    """The Jewelry tab carries its own Ring / Neck / Trinket chip row above
+    the table: single-select with live counts, re-click clears. The shared
+    gear-type chip row stays hidden here so the two never double up."""
+    p = _page()
+    try:
+        support.quick_pick(p, "Jewelry")
+        tbl = p._items_jewelry_table
+        assert not p._items_type_chips_box.isVisible()
+        # the chips live in the filter panel, before the Clear all row
+        assert tbl._chips_row.parent() is p._items_quick_body
+        QtWidgets.QApplication.processEvents()
+        chips_y = tbl._chips_row.mapTo(p, QtCore.QPoint(0, 0)).y()
+        clear_y = p._items_chips_box.mapTo(p, QtCore.QPoint(0, 0)).y()
+        assert chips_y < clear_y
+        chips = tbl._slot_chips
+        base = tbl.row_count()
+        assert base > 0
+        for typ in ("GearFinger", "GearNeck", "GearTrinket"):
+            chip = chips[typ]
+            assert chip.isVisible()
+            assert chip.text().startswith(support.slot_label(typ) + " · ")
+            count = int(chip.text().split("·")[-1].strip())
+            chip.click()
+            assert tbl.row_count() == count
+            assert p._items_search_header._tag.text() == f"ITEMS {count}"
+            assert all(r["type"] == typ for r in tbl._rows)
+        # re-clicking the lit chip clears the pick
+        chips["GearTrinket"].click()
+        assert tbl.row_count() == base
+        # Clear all drops the pick too
+        chips["GearNeck"].click()
+        assert tbl.row_count() < base
+        p._items_clear_filters()
+        assert tbl.row_count() == base
+        assert not any(c.isChecked() for c in chips.values())
+    finally:
+        p.close()
+
+
+def test_z4_crafted_jewelry_shows_recipe_drop_sources_in_drops_from():
+    """The crafted Z4 rings/neck show their recipe scroll drop sources
+    directly in Drops From instead of "0 SOURCES"; the non-scroll pieces
+    read CRAFT ONLY rather than looking like they have no acquisition."""
+    p = _CraftPage()
+    page = p._page_gear()
+    QtWidgets.QVBoxLayout(p).addWidget(page)
+    p.show()
+    support.quick_pick(p, "Jewelry")
+    for iid in ("Finger_Z4R_Craft_Fer", "Finger_Z4R_Craft_FerCri",
+                "Finger_Z4R_Craft_FerAP", "Finger_Z4R_Craft_FerMP"):
+        p._items_show_id(iid)
+        labels = _pane_labels(p._items_detail)
+        assert "3 SOURCES" in labels, (iid, labels)
+        assert "0 SOURCES" not in labels, (iid, labels)
+        assert any(t.startswith("Recipe scroll drops") for t in labels),             (iid, labels)
+        assert any("World Crates" in t for t in labels), (iid, labels)
+    for iid in ("Finger_Z4RCraft_FerAP", "Finger_Z4RCraft_CriMP",
+                "Necklace_Z4RCraft"):
+        p._items_show_id(iid)
+        labels = _pane_labels(p._items_detail)
+        assert "CRAFT ONLY" in labels, (iid, labels)
+        assert "0 SOURCES" not in labels, (iid, labels)
+    p.close()
+
+
 def test_dungeon_pane_shows_the_boss_infusion_pattern():
     """The Infusion System on the Dungeons tab: each boss block carries an
     'Infusion Pattern · heroic mode' section with that boss's guaranteed
@@ -521,7 +632,7 @@ def test_heroic_cache_card_lists_the_box_it_opens():
     p._items_set_mode("Items")
     p._items_show_id("HM_Gear_Cache_25")
     detail = _pane_labels(p._items_detail)
-    assert any("Contains" in t for t in detail)
+    assert any("CONTAINS" in t for t in detail)
     assert any(f"{len(box)} {box[0]['rarity'].upper()} PIECES" in t
                for t in detail)
     # real piece names, not ids
@@ -580,11 +691,11 @@ def test_mog_card_shows_the_shiro_james_exchange(monkeypatch):
     p._items_show_id("BadgeOfGlory")
     detail = _pane_labels(p._items_detail)
     assert any("SHIRO JAMES SELLS" in t for t in detail)
-    # the two recorded boxes, at the price the shop listed
+    # the four recorded boxes (both tiers), at the price the shop listed
     for nm in ("Hero Gear Cache", "Hero Weapon Cache"):
         assert any(nm in t for t in detail), (nm, detail)
     assert any("100 Medal of Glory" in t for t in detail), detail
-    assert any("2 ITEMS" in t for t in detail), detail
+    assert any("4 ITEMS" in t for t in detail), detail
     # the recorded stock is the reason the placeholder is gone
     assert not any("not recorded by the scan yet" in t for t in detail)
     # a captured stock renders as priced rows
@@ -600,6 +711,7 @@ def test_mog_card_shows_the_shiro_james_exchange(monkeypatch):
                                   "kind": "npc", "name": "Shiro James"}])
     monkeypatch.setattr(sources, "_tables", lambda: ["Shop"])
     sources.mog_exchange.cache_clear()
+    p._items_clear_card_cache()    # the pane caches built cards
     try:
         p._items_show_id("Gold")   # park on another item so the next
         p._items_show_id("BadgeOfGlory")   # open isn't skipped as no-op
@@ -613,6 +725,7 @@ def test_mog_card_shows_the_shiro_james_exchange(monkeypatch):
         assert any("Hero Weapon Cache" in t for t in detail), detail
     finally:
         sources.mog_exchange.cache_clear()
+        p._items_clear_card_cache()
 
 
 def test_mog_card_needs_priced_stock(monkeypatch):

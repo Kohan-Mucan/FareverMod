@@ -9,6 +9,7 @@ from ... import theme
 from ....data import codex
 from ....data import units as udata
 from .card import CodexUnitCard
+from .lazy_rows import CodexCardInfo, make_codex_card
 
 
 class CodexGridMixin:
@@ -32,6 +33,9 @@ class CodexGridMixin:
         query, status_filter = self._codex_filter_state()
         is_global = self._codex_is_global(query, status_filter, tab_label)
 
+        watch = getattr(self, "_codex_watch_viewport", None)
+        if callable(watch):
+            watch()
         # Performance: disable updates during bulk grid rebuild
         self._codex_grid.parentWidget().setUpdatesEnabled(False)
         try:
@@ -106,6 +110,8 @@ class CodexGridMixin:
                             self._mount_codex_block(block, grid_row)
                             self._codex_cards.extend(
                                 getattr(block, "_codex_cards", ()))
+                            self._codex_card_specs.extend(
+                                getattr(block, "_codex_card_infos", ()))
                             grid_row += rows
                             total_shown += count
                             continue
@@ -119,11 +125,14 @@ class CodexGridMixin:
                         bgrid.setContentsMargins(0, 0, 0, 0)
                         bgrid.setAlignment(QtCore.Qt.AlignTop)
                         first_card = len(self._codex_cards)
+                        first_info = len(self._codex_card_specs)
                         rows = self._render_codex_region(
                             rid, rname, matches, 0, is_global,
                             status_filter, current_rid, collection_tab,
-                            collection_search, target=bgrid)
+                            collection_search, target=bgrid, owner=block)
                         block._codex_cards = self._codex_cards[first_card:]
+                        block._codex_card_infos = \
+                            self._codex_card_specs[first_info:]
                         self._mount_codex_block(block, grid_row)
                         self._codex_block_cache[rid] = (block_key, block,
                                                         rows, len(matches))
@@ -161,6 +170,9 @@ class CodexGridMixin:
                     self._codex_grid.activate()
                     body.setMinimumHeight(self._codex_grid.sizeHint().height())
                     body.updateGeometry()
+                    update_rows = getattr(self, "_codex_update_visible_rows", None)
+                    if callable(update_rows):
+                        update_rows()   # build the rows that sit in the viewport
                 sb = self._codex_scroll.verticalScrollBar()
                 if reset_scroll:
                     sb.setValue(0)
@@ -253,6 +265,9 @@ class CodexGridMixin:
         block.show()
         for c in range(4):
             self._codex_grid.setColumnStretch(c, 1)
+        adopt = getattr(self, "_codex_adopt_block_rows", None)
+        if callable(adopt):
+            adopt(block)
 
     def _clear_codex_grid(self) -> None:
         """Drop every widget from the grid and reset row stretches."""
@@ -271,6 +286,8 @@ class CodexGridMixin:
                 else:
                     w.deleteLater()
         self._codex_cards.clear()
+        self._codex_pending_rows = []
+        self._codex_card_specs = []
         for r in range(self._codex_grid.rowCount()):
             self._codex_grid.setRowStretch(r, 0)
         for c in range(self._codex_grid.columnCount()):
@@ -564,7 +581,7 @@ class CodexGridMixin:
             # so OR-over-the-checked-keys is the right semantics — shared
             # predicate with the badges via codex.item_sources().
             src_filters = getattr(self, "_source_filters", set())
-            if src_filters and not (codex.item_sources(item) & src_filters):
+            if src_filters and codex.source_badge(item) not in src_filters:
                 continue
             # Collection species-group filter (the secondary Pets/Mounts/
             # Gliders sub-menu): when a family key is active, keep only that
@@ -626,7 +643,8 @@ class CodexGridMixin:
                              is_global: bool, status_filter: str, current_rid: str,
                              collection_tab: bool = False,
                              collection_all: bool = False,
-                             target: QtWidgets.QGridLayout | None = None) -> int:
+                             target: QtWidgets.QGridLayout | None = None,
+                             owner=None) -> int:
         """Render one region's cards into the grid; returns the next grid row.
 
         `target` renders into a block of its own instead of the page grid
@@ -656,8 +674,23 @@ class CodexGridMixin:
             grid.addWidget(header, grid_row, 0, 1, cols)
             grid_row += 1
 
+        lazy = self.__dict__.get("_codex_scroll") is not None
+        infos = self.__dict__.setdefault("_codex_card_specs", [])
+
+        def add_row(cards, row):
+            if lazy:
+                self._codex_lazy_add_row(grid, row, cards, owner)
+                return
+            # no page scroll (test doubles): build the cards straight away
+            for col, spec in enumerate(cards):
+                card = make_codex_card(self, spec)
+                grid.addWidget(card, row, col)
+                card.show()
+                self._codex_cards.append(card)
+
         curr_col = 0
         last_type = None
+        row_cards = []
         for uid, item, is_active, is_pet, dist in matches:
             # Species/category sub-headers (Pets, Dungeons, Others) on the
             # 'ALL' view. The Collection tab's Mounts/Gliders views key by the
@@ -666,6 +699,8 @@ class CodexGridMixin:
             group_key = self._codex_sub_group(item, rid, collection_tab and rid == "Z0")
             if rid in ("Pets", "Bosses", "Z0") and not is_global and status_filter == "ALL" and group_key != last_type:
                 if curr_col > 0:
+                    add_row(row_cards, grid_row)
+                    row_cards = []
                     grid_row += 1
                     curr_col = 0
                 last_type = group_key
@@ -690,36 +725,24 @@ class CodexGridMixin:
                     grid_row += 1
 
             is_coll = is_pet or is_collection_view
-            card = CodexUnitCard(uid, item, 0, 10, is_active,
-                                 compact=compact_pets if is_coll else compact_mobs,
-                                 hide_dungeon_badge=current_rid == "Bosses")
-            card.is_pet = is_pet  # so _refresh_codex_sync hides through the same namespace
-            if rid == "Bosses":
-                card.locked = True
-                card.set_active(True)
-
-            if dist > 0:
-                card.setToolTip(f"{card.toolTip()}\nDistance: {dist:.0f}m")
-
-            if is_pet:
-                card.toggled.connect(lambda on, u=uid: self._set_companion_hidden(u, not on))
-            else:
-                card.toggled.connect(lambda on, u=uid: self._set_unit_hidden(u, not on))
-            card.selected.connect(lambda uid_arg, it=item: self._on_codex_mob_selected(uid_arg, it))
-
-            grid.addWidget(card, grid_row, curr_col)
-            # A card added while the grid is being rebuilt counts as "empty"
-            # to the layout until it is shown, so the row it sits in measured
-            # 0px tall and every card landed on y=0 for a frame. Showing it as
-            # it is added keeps the first layout pass honest.
-            card.show()
-            self._codex_cards.append(card)
+            compact = compact_pets if is_coll else compact_mobs
+            # one spec per card: (uid, item, active, compact, hide badge,
+            # locked, is_pet, distance). A row in the viewport is built from
+            # its specs at once; an off-screen row waits behind a placeholder
+            # until it scrolls into view (see lazy_rows.py).
+            row_cards.append((uid, item, is_active, bool(compact),
+                              current_rid == "Bosses", rid == "Bosses",
+                              is_pet, dist))
+            infos.append(CodexCardInfo(uid, item, is_active, is_pet))
             curr_col += 1
             if curr_col >= cols:
+                add_row(row_cards, grid_row)
+                row_cards = []
                 curr_col = 0
                 grid_row += 1
 
-        if curr_col > 0:
+        if row_cards:
+            add_row(row_cards, grid_row)
             grid_row += 1
         return grid_row
 
@@ -825,10 +848,10 @@ class CodexGridMixin:
         if sub_tag == "shop":
             return codex.is_shop_item(item)
         if sub_tag == "unreleased":
-            # Shop items are buyable NOW even though the raw data flags them
-            # 'unreleased' — they belong in Shop, never in Unreleased.
+            # Shop and vendor items are obtainable NOW even though the raw
+            # data may still flag them 'unreleased'.
             return (item.get("kind") or "").lower() == "unreleased" \
-                and not codex.is_shop_item(item)
+                and codex.is_unreleased(item)
         if sub_tag in ("misc", "todo"):
             k = (item.get("kind") or "").lower()
             uid = (item.get("id") or "").lower()
@@ -857,10 +880,9 @@ class CodexGridMixin:
         itype = (item.get("type") or "").lower()
         is_m = "mount" in itype or uid.startswith("Mount_")
         is_g = "glider" in itype or uid.startswith("Glider_")
-        # Shop items are buyable now — the raw 'unreleased' flag doesn't apply
-        # to them, so they stay in the obtainable lists.
-        is_unreleased = (item.get("kind") or "").lower() in ("unreleased", "todo") \
-            and not codex.is_shop_item(item)
+        # Shop and vendor items are obtainable now — a leftover 'unreleased'
+        # flag does not apply to them, so they stay in the obtainable lists.
+        is_unreleased = codex.is_unreleased(item)
         if sub_tag == "mounts":
             return is_m and not is_unreleased
         if sub_tag == "gliders":
@@ -912,7 +934,9 @@ class CodexGridMixin:
                     continue
                 if rid == "Z0" and current_rid == "Z0" and not self._codex_others_sub_ok(item, self._codex_others_sub_tag()):
                     continue
-                present |= codex.item_sources(item)
+                badge = codex.source_badge(item)
+                if badge:
+                    present.add(badge)
 
         # Locked layout: the buttons keep the 2x3 slots they were built with
         # (no reflow between sub-views) — only the filter state prunes. A

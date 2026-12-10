@@ -19,6 +19,7 @@ import sys
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from . import theme
+from ..config import dev_launch
 
 SIDE = 500          # legacy-mode window size (px; fits needle + 2 text lines)
 PIVOT_DY = 180      # needle pivot sits this far below the player (screen px)
@@ -35,6 +36,11 @@ COL_NEEDLE_BELOW = "#ef4444"  # needle red for down
 COL_TEXT_ABOVE = "#ef4444"    # text red for up
 COL_TEXT_BELOW = "#3b82f6"    # text blue for down
 
+# The source-run track line (Settings.compass_track_line): the minimap's dashed
+# cue, from the player to the tracked target, in this window's pixels.
+TRACK_LINE_WIDTH = 3.0
+TRACK_DASH = [2.6, 1.8]
+
 
 class NeedleOverlay(QtWidgets.QWidget):
     def __init__(self, settings, parent=None):
@@ -46,6 +52,7 @@ class NeedleOverlay(QtWidgets.QWidget):
         self._label = ""
         self._squash = DEFAULT_SQUASH        # smoothed ground tilt (camera pitch)
         self._scene = None                   # projected mode (see set_scene)
+        self._track_line = None              # (player, target) window px
         self.setWindowFlags(
             QtCore.Qt.FramelessWindowHint
             | QtCore.Qt.WindowStaysOnTopHint
@@ -98,17 +105,19 @@ class NeedleOverlay(QtWidgets.QWidget):
             d = (angle - self._angle + math.pi) % (2 * math.pi) - math.pi
             angle = self._angle + (d if abs(d) > 1.0 else d * self.ALPHA_ANGLE)
         self._angle, self._dist, self._dz, self._label = angle, dist, dz, label
+        self._track_line = None
         if squash is not None:
             self._squash += (squash - self._squash) * self.ALPHA_SQUASH
         self.update()
 
     def set_scene(self, head, tail, ring, text_xy, dist: float, dz: float,
-                  label: str) -> None:
+                  label: str, track_line=None) -> None:
         """Projected mode: `head`/`tail` are needle polygons and `ring` the
         feet circle, all as window-coordinate point lists already projected
         through the live camera matrix (head/tail may be None when on the
         target or searching). Drawn exactly where the game's ground is."""
         self._scene = (head, tail, ring, text_xy)
+        self._track_line = track_line
         self._dist, self._dz, self._label = dist, dz, label
         self.update()
 
@@ -117,6 +126,7 @@ class NeedleOverlay(QtWidgets.QWidget):
         if self._scene is not None:
             self._scene = None
             self._legacy_geometry(rect)
+        self._track_line = None
         self._angle, self._dist, self._dz, self._label = None, -1.0, 0.0, label
         self.update()
 
@@ -217,6 +227,8 @@ class NeedleOverlay(QtWidgets.QWidget):
         """Projected mode: polygons already in window coordinates, lying on
         the game's actual ground plane (drawn via the engine camera matrix)."""
         head, tail, ring, text_xy = self._scene
+        if self._track_line and self._track_line_on():
+            self._paint_track_line(p, *self._track_line)
         searching = self._dist < 0
         here = not searching and self._dist <= ARRIVE
         color = QtGui.QColor(theme.GOOD) if here else self._state_color()
@@ -248,6 +260,63 @@ class NeedleOverlay(QtWidgets.QWidget):
         tx, ty = text_xy
         self._paint_label(p, ty, QtCore.QRectF(tx - 200, ty, 400, 20),
                           QtCore.QRectF(tx - 200, ty + 20, 400, 16))
+
+    def _track_line_on(self) -> bool:
+        """Whether the track line may draw: the setting is on AND this is a
+        source launch (Run.bat / run-log.bat). A packaged build never draws
+        it, even when a copied settings.json says it is on."""
+        return bool(getattr(self.s, "compass_track_line", False)) and dev_launch()
+
+    def _paint_track_line(self, p, start, target) -> None:
+        """The minimap's tracked-target cue, drawn on the needle's surface: a
+        thick dashed line over a dark halo, ending in an arrowhead at the
+        target.
+
+        Both points are window pixels already projected through the game
+        camera (see `TrackController._tick_projected`), so the line lies on
+        the same ground the needle does. The halo keeps it readable over a
+        bright zone, exactly as the minimap's does.
+
+        A second line runs back over the same points, arrowhead at the
+        player end, so the walk direction reads from the item's side too.
+        """
+        a = QtCore.QPointF(*start)
+        b = QtCore.QPointF(*target)
+        dx, dy = b.x() - a.x(), b.y() - a.y()
+        length = math.hypot(dx, dy)
+        if length < 8.0:            # target on top of the player: no cue
+            return
+        ux, uy = dx / length, dy / length
+        hw = 6.0                    # arrowhead size, as on the minimap
+        tip = QtCore.QPointF(b.x() - ux * hw, b.y() - uy * hw)
+        accent = QtGui.QColor(self.s.hud_accent or theme.ACCENT)
+        p.save()
+        p.setBrush(QtCore.Qt.NoBrush)
+        halo = QtGui.QPen(QtGui.QColor(0, 0, 0, 160), TRACK_LINE_WIDTH + 2.2)
+        halo.setCapStyle(QtCore.Qt.RoundCap)
+        halo.setDashPattern(TRACK_DASH)
+        p.setPen(halo)
+        p.drawLine(a, tip)
+        p.drawLine(tip, a)
+        pen = QtGui.QPen(accent, TRACK_LINE_WIDTH)
+        pen.setCapStyle(QtCore.Qt.RoundCap)
+        pen.setDashPattern(TRACK_DASH)
+        p.setPen(pen)
+        p.drawLine(a, tip)
+        p.drawLine(tip, a)
+        # arrowheads at BOTH ends (target, then player - forward last)
+        for hx, hy, hx_u, hy_u in ((a.x(), a.y(), -ux, -uy),
+                                   (tip.x(), tip.y(), ux, uy)):
+            backx, backy = hx - hx_u * hw * 2.0, hy - hy_u * hw * 2.0
+            head = QtGui.QPainterPath()
+            head.moveTo(hx, hy)
+            head.lineTo(backx - hy_u * hw, backy + hx_u * hw)
+            head.lineTo(backx + hy_u * hw, backy - hx_u * hw)
+            head.closeSubpath()
+            p.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 160), 1.4))
+            p.setBrush(accent)
+            p.drawPath(head)
+        p.restore()
 
     @staticmethod
     def _needle_polys():

@@ -180,13 +180,9 @@ class PartyStatsMixin:
             round(totals[lbl]["raw"], 3)
             if totals[lbl]["has_raw"] else None), "")
             for lbl in order]
-        # Critical Chance, straight under the Critical rating it comes from
-        # (2026-09-26). The sheet shows this number and we showed only the
-        # flat rating, so the block read as if it were the character's crit
-        # when it is the equipment's half of it. The conversion is measured
-        # (see stats.crit_chance_pct) and returns None for any level without
-        # a measured base, in which case the row is simply absent — the one
-        # thing worse than not showing it would be showing a borrowed one.
+        # Critical Chance, straight under the Critical rating it comes from.
+        # The conversion is measured (see stats.crit_chance_pct) and absent
+        # when the level has no measured base. See docs/GAME_NOTES.md.
         crit = totals.get("Critical")
         if crit is not None:
             rating = crit["raw"] if crit["has_raw"] else crit["value"]

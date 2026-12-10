@@ -31,11 +31,15 @@ from PySide6 import QtCore, QtWidgets
 from .. import theme
 from ..dps_source_text import difficulty_label
 from ...data import icons, units as udata
-from ...core.dps_records import fight_failed, is_rift_boss, was_killed
+from ...core.dps_records import fight_failed, is_rift_boss, run_name, was_killed
+from .combat_fight_owner import (char_chip, current_char, fight_owner,
+                                 no_fights_message, same_char, scope_rows)
 from ...config import dps_dir
 from .combat_fights_parts import (
     CombatFightsToolbarMixin,
     _FIGHTS_RECENT_DAYS,
+    _day_heading,
+    _day_of,
     log_matches_query,
 )
 from ..combat import (
@@ -58,8 +62,6 @@ _FIGHTS_FILTER_LABELS = {
     "failed": "Failed",
 }
 
-_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-
 # The difficulty chip on a log row, matching the badge colours the live
 # surfaces use (dim / orange / gold), keyed on the stored token.
 _MODE_STYLE = {"normal": theme.DIM, "hard": theme.ORANGE,
@@ -69,31 +71,6 @@ _MODE_STYLE = {"normal": theme.DIM, "hard": theme.ORANGE,
 # mixin (imported above); `_FIGHTS_RECENT_DAYS` is re-exported here so call
 # sites and tests can keep reading it from this module. The window is a user
 # setting — see `CombatFightsToolbarMixin._fights_recent_days`.
-
-
-def _day_of(row: dict) -> str:
-    """The date a log belongs to, for its day header.
-
-    The archive folder IS the date (`<YYYY-MM>/<DD>/`), so the folder wins; a
-    legacy flat file has no folder and falls back to its mtime, which is the
-    only date it has.
-    """
-    day = row.get("day")
-    if day:
-        return str(day)
-    mtime = row.get("mtime") or 0.0
-    return (time.strftime("%Y-%m-%d", time.localtime(mtime))
-            if mtime else "Unknown date")
-
-
-def _day_heading(day: str) -> str:
-    """A day header that says the weekday too — "which evening was that?" is
-    the question a list of fights is actually asked."""
-    try:
-        t = time.strptime(day, "%Y-%m-%d")
-    except ValueError:
-        return day
-    return f"{day}  ·  {_WEEKDAYS[t.tm_wday]}"
 
 
 #: The verdict a collapsed log row carries about the ACTIVE kind filter:
@@ -250,6 +227,9 @@ class CombatFightsListMixin(CombatFightsToolbarMixin):
         window = (None if (show_all or recent <= 0)
                   else set(all_days[:recent]))
         rows = scan_history_dir(dps_dir(), days=window)
+        # ONE CHARACTER'S LIST: the row's `chars` says which fights a log holds.
+        me = current_char(self)
+        rows = scope_rows(rows, self)
         # The search box is visible whenever the FOLDER has logs, not whenever
         # the query matched some — a query matching nothing must not hide the
         # very field needed to clear it.
@@ -264,7 +244,7 @@ class CombatFightsListMixin(CombatFightsToolbarMixin):
         if query:
             rows = [r for r in rows if log_matches_query(r, query)]
 
-        past_fp = (filter_kind, show_all, query,
+        past_fp = (filter_kind, show_all, query, me,
                    tuple(sorted((str(r["path"]), r.get("mtime", 0.0),
                                  r.get("size", 0)) for r in rows)))
         if not force and getattr(self, "_last_past_fights_fp", None) == past_fp:
@@ -280,9 +260,7 @@ class CombatFightsListMixin(CombatFightsToolbarMixin):
                        f"with no sidecar has no failure state to match.")
                 self.cp_empty_lbl.setVisible(False)
             else:
-                msg = ("No archived fights found in moddata yet. Finish a "
-                       "fight and it is saved here automatically (per "
-                       "character).")
+                msg = no_fights_message(me)
                 self.cp_empty_lbl.setVisible(True)
             content.addWidget(QtWidgets.QLabel(msg))
             self._pin_rows_to_top()
@@ -786,9 +764,14 @@ class CombatFightsListMixin(CombatFightsToolbarMixin):
         newest_first = sorted(range(len(sessions)),
                               key=lambda i: sessions[i].start_time or 0.0,
                               reverse=True)
+        # Only this character's fights; a session with no owner is kept.
+        me = current_char(self)
         shown = 0
         for i in newest_first:
             sess = sessions[i]
+            owner = fight_owner(sess)
+            if me and owner and not same_char(me, owner):
+                continue
             if not self._fight_matches_filter(sess, filter_kind):
                 continue
             shown += 1
@@ -867,7 +850,11 @@ class CombatFightsListMixin(CombatFightsToolbarMixin):
             # readable has not done its job.
             k_col, k_txt = theme.DANGER, "FAILED"
 
-        raw_boss = ((sess.target_name or "")
+        # The settled run name (`core/dps_records.run_name`): a boss keeps its
+        # name, and a mob-named run or a trash run names its dungeon. The crown
+        # test below still reads the TARGET, because it says how the engine saw
+        # the unit, not what the run is called.
+        raw_boss = ((run_name(sess) or sess.target_name or "")
                     .replace("👑 ", "").replace("🎯 ", "").strip())
         if not raw_boss or raw_boss == "None":
             boss_txt, boss_col, boss_pre = "no boss recorded", theme.DIM, "🎯 "
@@ -905,7 +892,9 @@ class CombatFightsListMixin(CombatFightsToolbarMixin):
                             QtWidgets.QSizePolicy.Fixed)
         row_w.setCursor(QtCore.Qt.PointingHandCursor)
 
-        state_item = {"path": row["path"], "char": row.get("char", ""),
+        # The fight's OWN character, not the file's.
+        own_char = fight_owner(sess) or row.get("char", "")
+        state_item = {"path": row["path"], "char": own_char,
                       "sess": sess, "selected": False, "widget": row_w}
 
         def apply_style(st=state_item) -> None:
@@ -973,6 +962,11 @@ class CombatFightsListMixin(CombatFightsToolbarMixin):
             f"font-size: 12px; font-weight: 800; color: {theme.TEXT}; "
             f"background: transparent;")
         h.addWidget(name_lbl)
+
+        # Whose fight this was, on the fight itself (a log can hold two).
+        who_lbl = char_chip(own_char)
+        if who_lbl is not None:
+            h.addWidget(who_lbl)
 
         # No " DMG" suffix: the reader knows what the number in the gold column
         # is, and the suffix is one more thing between the name and the outcome.
@@ -1045,7 +1039,7 @@ class CombatFightsListMixin(CombatFightsToolbarMixin):
             f"background: transparent;")
         h.addWidget(meta_lbl)
 
-        def _row_menu(pos, ch=row.get("char", ""), s=sess, p=row["path"],
+        def _row_menu(pos, ch=own_char, s=sess, p=row["path"],
                       widget=row_w) -> None:
             """Load and Delete, off the row's face but still on the row.
 
@@ -1074,7 +1068,7 @@ class CombatFightsListMixin(CombatFightsToolbarMixin):
                     bar["update"]()
                 ev.accept()
 
-        def on_double(ev, ch=row.get("char", ""), s=sess) -> None:
+        def on_double(ev, ch=own_char, s=sess) -> None:
             if ev.button() == QtCore.Qt.LeftButton:
                 self._load_past_fight(ch, s)
                 ev.accept()
@@ -1094,7 +1088,8 @@ class CombatFightsListMixin(CombatFightsToolbarMixin):
                      for e in roster if str(e.get("name") or "").strip()]
             party_line = "\nParty present: " + " · ".join(names)
         row_w.setToolTip(
-            f"{when} · {nm} · {k_txt} · {boss_pre}{boss_txt} · "
+            (f"[{own_char}] · " if own_char else "")
+            + f"{when} · {nm} · {k_txt} · {boss_pre}{boss_txt} · "
             f"{outcome + ' · ' if outcome else ''}{meta} · "
             f"{sess.group_damage:,.0f} DMG"
             + (f"\n{build}" if build else "")

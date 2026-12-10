@@ -1135,6 +1135,9 @@ _SMALL_SINGLE_CONSUMER_OK = {
     "farever_companion/ui/pages/items/enchants_conv_gifts.py":
         "the Trades card's gift list - a column of its own beside the "
         "twelve-pair matrix, split from enchants_rows.py at the budget",
+    "farever_companion/ui/pages/combat_paint.py":
+        "the dev-only open-summary paint counter for the DPS Analysis "
+        "page, split from combat_page.py at the budget",
 }
 
 
@@ -2147,13 +2150,24 @@ def test_the_tracked_target_gets_a_thick_line_and_no_tick(_qapp):
     assert any(min(bright.pixelColor(x, y).getRgb()[:3]) < 120
                for x in range(40, 70) for y in range(40, 81))
 
+    # the REVERSE head: accent paint fans out above/below the axis right
+    # at the player end (the line starts at x=35; its own 3px stroke stays
+    # within rows 59..61 there), where the forward head (at x=84) can
+    # never reach
+    head_zone = [(x, y) for x in range(30, 48) for y in range(40, 81)
+                 if up.pixelColor(x, y).alpha() > 150
+                 and near(up.pixelColor(x, y), accent)]
+    assert head_zone
+    assert any(not (59 <= y <= 61) for _x, y in head_zone)
+
     # NO TICK on the end: neither the danger red nor the cold blue appears
     for want in (QtGui.QColor(theme.DANGER), QtGui.QColor(theme.BLUE)):
         assert not any(up.pixelColor(x, y).alpha() > 200
                        and near(up.pixelColor(x, y), want, 30)
                        for x in range(120) for y in range(120))
     # the level dot is the accent colour here, so its SPOT is what tells it
-    # apart: nothing accent-coloured below the line's own axis
+    # apart: nothing accent-coloured below the line's own axis, beyond the
+    # symmetric arrowheads at both ends (their paint ends at row 64)
     level = painted()
     assert not any(level.pixelColor(x, y).alpha() > 150
                    and near(level.pixelColor(x, y), accent)
@@ -2210,6 +2224,116 @@ def test_only_the_tracked_target_gets_the_compass_line(moddata):
         assert tracked > plain + 40
     finally:
         canvas.deleteLater()
+
+
+def test_minimap_marks_only_the_locked_unit_instance():
+    """One tracked unit id can have several live mobs: the map's waypoint is
+    the instance the needle locked, never a far look-alike clamped at the map
+    edge."""
+    import types
+
+    from farever_companion.core.scene import Entity
+    from farever_companion.ui.overlays import minimap_render as render
+    from farever_companion.ui.tracker import TrackController
+
+    class _M:
+        player_addr = 0x1000
+
+        def player_xyz(self):
+            return (0.0, 0.0, 0.0)
+
+        def player_profile(self):
+            return None
+
+        def units(self):
+            return units
+
+    class _S:
+        show_compass = False
+        track_kind = "unit"
+        track_id = "Wolf_Z1"
+        show_spark_mobs = False
+
+        def save(self):
+            pass
+
+        def get_entity_hidden_units(self, profile=None):
+            return []
+
+        def get_companion_hidden_units(self, profile=None):
+            return []
+
+    near = Entity(addr=0x2001, cls="ent.Foe", unit_id="Wolf_Z1",
+                  x=10.0, y=0.0, z=0.0)
+    far = Entity(addr=0x2002, cls="ent.Foe", unit_id="Wolf_Z1",
+                 x=90.0, y=0.0, z=0.0)
+    units = [near, far]
+    s = _S()
+    tr = TrackController(s)
+    tr.set_model(_M())
+    cv = types.SimpleNamespace(s=s, _tracker=tr)
+    try:
+        # The needle timer is off (show_compass false): the lock still resolves
+        # to the nearest instance, so hiding the compass cannot desync the map.
+        assert render.is_waypoint(cv, "enemy", "Wolf_Z1", f"e{near.addr}",
+                                  10.0, 0.0, None) is True
+        assert render.is_waypoint(cv, "enemy", "Wolf_Z1", f"e{far.addr}",
+                                  90.0, 0.0, None) is False
+        tr.track("unit", "Wolf_Z1", addr=far.addr)
+        assert render.is_waypoint(cv, "enemy", "Wolf_Z1", f"e{far.addr}",
+                                  90.0, 0.0, None) is True
+        assert render.is_waypoint(cv, "enemy", "Wolf_Z1", f"e{near.addr}",
+                                  10.0, 0.0, None) is False
+    finally:
+        tr.shutdown()
+
+
+def test_minimap_halos_only_the_tracked_gather_node():
+    """A tracked gatherable type marks ONE node on the map: the one the
+    needle follows, never every node of that type."""
+    import types
+
+    from farever_companion.ui.overlays import minimap_render as render
+    from farever_companion.ui.tracker import TrackController
+
+    class _Node:
+        def __init__(self, x, y):
+            self.x, self.y, self.z = x, y, 0.0
+            self.elem_id = "CopperOre_Large_Generic"
+            self.addr = 0x3000 + int(x)
+
+        def dist2d(self, x, y):
+            return ((self.x - x) ** 2 + (self.y - y) ** 2) ** 0.5
+
+    class _M:
+        def player_xyz(self):
+            return (0.0, 0.0, 0.0)
+
+        def gatherables(self, *a, **k):
+            return nodes
+
+    class _S:
+        show_compass = False
+        track_kind = "gather"
+        track_id = "CopperOre"
+        show_gatherable_types = ["copperore"]
+        gather_assist = False
+
+        def save(self):
+            pass
+
+    nodes = [_Node(5.0, 0.0), _Node(30.0, 0.0)]
+    s = _S()
+    tr = TrackController(s)
+    tr.set_model(_M())
+    cv = types.SimpleNamespace(s=s, _tracker=tr)
+    try:
+        assert render.gather_type_tracked(
+            cv, "ore", "CopperOre_Large_Generic", 5.0, 0.0) is True
+        assert render.gather_type_tracked(
+            cv, "ore", "CopperOre_Large_Generic", 30.0, 0.0) is False
+    finally:
+        tr.shutdown()
 
 
 def test_the_height_column_reads_above_and_below_only(_qapp):
@@ -2545,6 +2669,34 @@ def test_a_markup_label_measures_as_text_not_as_its_tags(_qapp):
     assert row.name.minimumHeight() == pytest.approx(plain, abs=4)
     assert row.name.minimumHeight() < plain + fm.height()
     holder.deleteLater()
+
+
+def test_a_markup_row_measures_without_building_a_text_document(_qapp,
+                                                               monkeypatch):
+    """A markup row takes its height WITHOUT a new `QTextDocument`.
+
+    The row is re-measured on every HUD refresh (350 ms), and the
+    `QtGui.QTextDocument()` this used to build per label per refresh is the
+    allocation the 2026-12-12 17:33 run.log access violation faulted on.
+    The tag-stripped text measures the same height, so the crash site must
+    stay gone: a future edit that re-adds the document fails here.
+    """
+    from farever_companion.ui.overlays import entity_rows as er
+
+    def _no_document(*_a, **_k):
+        raise AssertionError(
+            "a markup row built a QTextDocument (the 2026-12-12 crash site)")
+
+    monkeypatch.setattr(er.QtGui, "QTextDocument", _no_document)
+
+    row = er._EntityRow(26)
+    row.resize(300, 40)
+    row.apply(er.RowSpec(None, None, "#C084FC",
+                         '<font color="#C084FC">Rift · Outer Ruins</font>',
+                         "#C084FC", sub="<font color=\"#888\">WRONG LOCATION</font>",
+                         value="14m 31s", marker="rift", outlined=True), 26)
+    assert row.name.minimumHeight() > 0
+    assert row.sub.minimumHeight() > 0
 
 
 def test_on_closed_lifecycle_close_never_persists_off(moddata):

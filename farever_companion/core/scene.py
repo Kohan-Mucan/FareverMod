@@ -28,9 +28,9 @@ from . import attributes
 from .hl import Hl, is_ptr
 from .inspect import _array_entries, _unwrap_proxy_array
 from .proc import Proc, ProcError
-from ..data.units import canonical_unit_id
+from ..data.units import canonical_unit_id, is_codex_unit
 from ..constants import (   # offsets live in one place; re-exported for callers
-    OFF_GAMELAYER, OFF_UNITS_ARR, OFF_ELEMS_ARR, OFF_POS,
+    OFF_GAMELAYER, OFF_UNITS_ARR, OFF_ELEMS_ARR, OFF_ENTITIES_ARR, OFF_POS,
     OFF_UNITID, OFF_ELEMID, OFF_ELEMSTATE, UNIT_BLOCK,
     OFF_BOX_VALUE, CONFIG_SCAN_BYTES,
     OFF_WORLDEVENTS_CURRENT, OFF_WORLDEVENTS_NAME_SLOTS,
@@ -81,6 +81,14 @@ ACTIVITY_ID_FIELDS = ("activityId", "id", "name", "activity_id", "type", "mapId"
 # start DPS sessions) in the open world. Add a token here only with evidence
 # from a live `Scene.instance_probe` dump.
 INSTANCE_ACTIVITY_WORDS = ("dungeon", "rift")
+# Activities that mark a special event zone WITHOUT living in mainActivity:
+# some maps put their activity object in GameLayer.entities instead. Live
+# evidence 2026-12-18: Z4_Event ("Snowflakes Realms", the winter PvP map in
+# World/W1_Siagarta; lobby room is a safe area, second room is the match) carries
+# one `st.activity.Snowball` entity, mainActivity is null and map_id is the
+# overworld world id. It is NOT a dungeon/rift instance: the overlays are just
+# disabled in that zone for now (Scene.event_zone -> model.in_event_zone).
+ENTITY_INSTANCE_WORDS = ("snowball",)
 
 # Map-id shape, used by the last-resort config scan. The real ids look like
 # "POI_Forest_Z1", "POI/Z2Levels/Z2_POI_Boss_Cleodora", "World/W1_Siagarta",
@@ -444,6 +452,11 @@ class Scene:
         self._act_off: int | None = None   # discovered GameLayer.mainActivity offset
         self._act_via: str | None = None   # how _act_off was resolved (diagnostic)
         self._act_scan_at = 0.0            # last activity-slot scan (throttle)
+        # activity entity in GameLayer.entities (see ENTITY_INSTANCE_WORDS)
+        self._entity_act_off: int | None = None   # resolved entities slot
+        self._entity_inst_key: int | None = None  # GameLayer the scan ran on
+        self._entity_inst_at = 0.0                # last entity scan (throttle)
+        self._entity_inst = False
         # shared element scan (see ELEMS_TTL below)
         self._elems: list[Element] = []
         self._elems_key: int | None = None
@@ -1081,6 +1094,76 @@ class Scene:
                 return kind
         return None
 
+    ENTITY_ACTIVITY_TTL = 0.5
+
+    def _entity_activity_kind(self, gl: int) -> str | None:
+        """'dungeon' when GameLayer.entities holds an event activity (see
+        ENTITY_INSTANCE_WORDS), else None.
+
+        Some instance zones do not use mainActivity: Z4_Event puts its
+        `st.activity.Snowball` object in the world entity array. The slot is
+        reflected as "entities" (fallback OFF_ENTITIES_ARR) and the walk is
+        cached per GameLayer for ENTITY_ACTIVITY_TTL so it does not run on
+        every gate tick.
+        """
+        now = time.monotonic()
+        if (getattr(self, "_entity_inst_key", None) == gl
+                and now - getattr(self, "_entity_inst_at", 0.0)
+                < self.ENTITY_ACTIVITY_TTL):
+            return "dungeon" if getattr(self, "_entity_inst", False) else None
+        found = False
+        try:
+            off = getattr(self, "_entity_act_off", None)
+            if off is None:
+                tp = self._safe_ptr(gl)
+                if tp:
+                    try:
+                        off = self.hl.field_offset(tp, "entities")
+                    except (ProcError, AttributeError):
+                        off = None
+                if not off:
+                    off = OFF_ENTITIES_ARR
+                self._entity_act_off = off
+            arr_fn = getattr(self.hl, "array", None)
+            if callable(arr_fn):
+                for obj in arr_fn(self._safe_ptr(gl + off)):
+                    if not is_ptr(obj):
+                        continue
+                    try:
+                        leaf = self.hl.class_of(obj) or ""
+                    except ProcError:
+                        continue
+                    # cheap leaf filter before the super-chain walk
+                    if "activity" not in _class_words(leaf):
+                        continue
+                    words = set(_class_words(leaf))
+                    for name in self._class_chain(obj):
+                        words |= _class_words(name)
+                    if words & set(ENTITY_INSTANCE_WORDS):
+                        found = True
+                        break
+        except Exception:
+            found = False
+        self._entity_inst_key = gl
+        self._entity_inst_at = now
+        self._entity_inst = found
+        return "dungeon" if found else None
+
+    def event_zone(self, pbase: int | None) -> bool:
+        """True in an event zone identified by an activity entity (see
+        ENTITY_INSTANCE_WORDS) - e.g. Z4_Event / Snowflakes Realms.
+
+        These zones have no mainActivity, so the instance gate stays closed.
+        The overlays are disabled in the zone for now via model.in_event_zone.
+        """
+        try:
+            gl = self.gamelayer(pbase)
+            if gl is None:
+                return False
+            return self._entity_activity_kind(gl) is not None
+        except ProcError:
+            return False
+
     def _rift_flag(self, gl: int) -> bool:
         """st.GameLayer's rift bool: reflected field first, then OFF_RIFT_BOOL."""
         try:
@@ -1216,12 +1299,17 @@ class Scene:
                       "activity_chain": [], "activity_kind": None,
                       "activity_off": None, "activity_via": None,
                       "activity_id": None, "map_id": None,
+                      "entity_activity": None,
                       "cfg_off": None, "cfg_type": None, "rift_byte": None,
                       "in_dungeon": False, "in_rift": False}
         gl = self.gamelayer(pbase)
         info["gamelayer"] = gl
         if gl is None:
             return info
+        try:
+            info["entity_activity"] = self._entity_activity_kind(gl)
+        except ProcError:
+            pass
         try:
             info["activity_off"] = self._activity_offset(gl)
         except ProcError:
@@ -1384,6 +1472,16 @@ class Scene:
                         final_owner_cls = cls_of[cand]
                         break
 
+            # A known mob is never a hero, even when its engine class descends
+            # from ent.Hero (live 2026-12-13: Golem_Z4W_Crystal reached the
+            # PLAYERS lists as a raw unit id). Guarding here, at the one place
+            # is_hero is set, covers every reader that trusts it: the Entity
+            # and Dungeon HUD self rows, the tracked/selected hero re-adds,
+            # party_health_state and the party page. Real heroes have no
+            # codex enemy id (Warrior/Mage/Priest/Rogue/BaseHero), so they
+            # stay heroes. A unit with no id is not a known mob, so it is
+            # never dropped by this check.
+            is_hero = "ent.Hero" in anc and not is_codex_unit(unit_id)
             out.append(Entity(
                 addr=ptr,
                 cls=self.hl.type_name(type_ptr),
@@ -1394,7 +1492,7 @@ class Scene:
                 level=lvl,
                 hp=hp,
                 is_foe="ent.Foe" in anc,
-                is_hero="ent.Hero" in anc,
+                is_hero=is_hero,
             ))
         return out
 

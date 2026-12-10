@@ -313,7 +313,12 @@ class RiftTracker:
         ann = None
         ann_zone = None
         is_attached = self.model is not None and getattr(self.model, "proc", None) is not None
-        if state_str != "SCHEDULED" and is_attached:
+        # Same guard as game_state._rift_of: never start the cold GameApp
+        # search from this tick. The announcement poll itself locates
+        # the player, which is the cold path - the background worker
+        # owns it until a player is located.
+        located = is_attached and getattr(self.model, "player_addr", None) is not None
+        if state_str != "SCHEDULED" and located:
             ann = self.model.announcements.update()
             ann_zone = ann.zone_id if ann else None
 

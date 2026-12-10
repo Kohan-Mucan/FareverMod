@@ -75,7 +75,14 @@ class AnnouncementReader:
         self._last_poll = now
 
         try:
-            me = self.locator.locate()
+            # Reuse the live, validated hero instead of starting the
+            # cold GameApp search from a poll. live_address() re-reads
+            # the anchor cheaply and returns None in menu/transition;
+            # a stale raw address is never trusted.
+            try:
+                me = self.locator.live_address()
+            except Exception:
+                me = None
             if not me:
                 # Back off polling when player cannot be located (in rift / loading screen)
                 self._active_interval = 60.0

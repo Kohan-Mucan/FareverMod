@@ -28,7 +28,7 @@ from pathlib import Path
 
 from ..runtime.persist import atomic_write_json, atomic_write_text
 from .dps_data import _session_to_dict, _session_from_dict
-from .dps_records import summarize, fight_failed, boss_of
+from .dps_records import summarize, fight_failed, boss_of, run_name
 
 ARCHIVE_SUFFIX = ".json.gz"
 LEGACY_SUFFIXES = (".json",)
@@ -45,7 +45,10 @@ INDEX_NAME = "index.json"
 #: that is described again.
 #: Bumped to 6 for the summary's `kinds` (the Fights list's Test Dummy filter),
 #: which likewise only reaches a row that is described again.
-PAYLOAD_VERSION = 6
+#: Bumped to 7 for the row's `chars` (every character the file holds a fight
+#: for), which scopes the Fights list to the current character - a row cached
+#: before that key existed names only one character and must be rebuilt.
+PAYLOAD_VERSION = 7
 _ME_SUFFIXES = (" (you)", " (You)")
 
 
@@ -91,21 +94,35 @@ def write_sessions(path: Path, sessions) -> None:
     os.replace(tmp, path)
 
 
+def session_char(session) -> str:
+    """The character that FOUGHT one session (its `is_me` player), or "".
+
+    A fight belongs to one character, and that fact is on the fight itself:
+    the `is_me` row the tracker stamped from the game. The old row-level
+    `char` was read off the FILE (its first session with a `me` row), so a
+    boss log shared by two characters labelled every fight inside it with
+    whichever character wrote first - the Fights list showed another
+    character's name on a fight it never fought.
+    """
+    players = getattr(session, "players", {}) or {}
+    vals = players.values() if hasattr(players, "values") else players
+    for p in vals:
+        if getattr(p, "is_me", False):
+            name = (getattr(p, "name", "") or getattr(p, "hero_class", ""))
+            if isinstance(name, str):
+                low = name.lower()
+                for suf in _ME_SUFFIXES:
+                    if low.endswith(suf.lower()):
+                        name = name[: -len(suf)]
+                        break
+                return name.strip()
+    return ""
+
+
 def _me_char(sessions) -> str:
-    for s in sessions:
-        players = getattr(s, "players", {}) or {}
-        vals = players.values() if hasattr(players, "values") else players
-        for p in vals:
-            if getattr(p, "is_me", False):
-                name = (getattr(p, "name", "") or getattr(p, "hero_class", ""))
-                if isinstance(name, str):
-                    low = name.lower()
-                    for suf in _ME_SUFFIXES:
-                        if low.endswith(suf.lower()):
-                            name = name[: -len(suf)]
-                            break
-                    return name or "Current Character"
-    return "Current Character"
+    """The character of the NEWEST session - the one the row's time is about."""
+    newest = max(sessions, key=lambda s: getattr(s, "start_time", 0.0) or 0.0)
+    return session_char(newest) or "Current Character"
 
 
 def describe_file(path: Path) -> dict | None:
@@ -129,10 +146,17 @@ def describe_file(path: Path) -> dict | None:
         kind = "overall"
     boss = getattr(newest, "boss_label", "") or getattr(newest, "target_name", "") or ""
     boss = boss.strip() or path.stem.replace(".json", "")
+    # The run-naming rule, in one place (`core/dps_records.run_name`): a boss
+    # run keeps its boss name, a mob-named run takes its dungeon's name, and a
+    # trash run is named by its dungeon, not by the mob it hit last. A label no
+    # dungeon claims keeps the file's own name / the plain pack name, and
+    # `boss` keeps the name the run reached so the boss is still searchable.
     if kind == "boss":
-        name = boss
+        name = run_name(newest) or boss
+    elif kind == "trash":
+        name = run_name(newest) or "Trash pulls"
     else:
-        name = {"dummy": "Test dummy", "trash": "Trash pulls",
+        name = {"dummy": "Test dummy",
                 "overall": "Overall"}.get(kind, kind.title())
     mode = ""
     for s in sessions:
@@ -155,7 +179,11 @@ def describe_file(path: Path) -> dict | None:
     elif (len(parent.name) == 10 and parent.name[4] == "-"
           and parent.name[7] == "-" and parent.name[:4].isdigit()):
         day = parent.name
-    return {"path": str(path), "char": _me_char(sessions), "kind": kind,
+    # Every character this file holds a fight for. The list scopes itself to
+    # the current character with this, without parsing a log to find out.
+    chars = sorted({c for c in (session_char(s) for s in sessions) if c})
+    return {"path": str(path), "char": _me_char(sessions), "chars": chars,
+            "kind": kind,
             "name": name, "boss": boss, "mtime": st.st_mtime, "size": st.st_size,
             "day": day, "mode": mode, "dungeon": "", "outcome": outcome,
             "summary": summary}

@@ -427,9 +427,18 @@ class ControlPanel(CombatPageMixin, PBPageMixin, PartyPageMixin,
         if key not in order:
             return
         idx = order.index(key)
+        was_built = self._pages_built.get(key, False)
+        if not sub and was_built and self.stack.currentIndex() == idx:
+            # Clicking the page you are already on changes nothing. Re-running
+            # the handler used to re-render a VISIBLE page - the flash a
+            # second click on DPS Analysis produced.
+            return
         cur_target = self._current_page()
         self._nav_history.record(cur_target, target)
-        if not self._pages_built.get(key, False):
+        if key == "combat" and hasattr(self, "_cp_begin_open"):
+            # one open starts now; its summary is written 3 s after it shows
+            self._cp_begin_open()
+        if not was_built:
             builder = self._PAGE_BUILDERS.get(key)
             page_fn = getattr(self, builder, None) if builder else None
             if page_fn:
@@ -443,17 +452,91 @@ class ControlPanel(CombatPageMixin, PBPageMixin, PartyPageMixin,
                 old_w.deleteLater()
                 self._pages_built[key] = True
 
+        # Combat & DPS Analysis fills itself BEFORE it becomes current: give
+        # the new page the stack's real size, lay it out, and draw the board,
+        # rail and stat strip. A revisit is re-rendered the same way while it
+        # is still hidden. Either way the switch paints a finished page.
+        if key == "combat":
+            if not was_built and hasattr(self, "_cp_prepare_show"):
+                page_w = self.stack.widget(idx)
+                page_w.resize(self.stack.size())
+                page_lay = page_w.layout()
+                if page_lay is not None:
+                    page_lay.activate()
+                self._cp_prepare_show()
+            elif was_built and hasattr(self, "_cp_open_view"):
+                self._cp_open_view()
+
+        # Gear: a freshly built page enters the stack at 640x480, then
+        # setCurrentIndex resizes it. That resize posts a second layout
+        # pass, so the real window paints the whole page twice at the
+        # final size (two frames, ~20 ms apart). Give the
+        # new page the stack's real size and activate its layout while
+        # hidden, like Combat above, so the switch paints once.
+        if key == "gear" and not was_built:
+            page_w = self.stack.widget(idx)
+            page_w.resize(self.stack.size())
+            page_lay = page_w.layout()
+            if page_lay is not None:
+                page_lay.activate()
+            # Settle the whole tree, not just the top layout. A HIDDEN
+            # widget's layout requests are queued, not dropped: Qt delivers
+            # them the moment the page is shown, so the real window painted
+            # the page once at build-time sizes and again ~30 ms later when
+            # those queued passes ran (run.log cause lines: LayoutRequest
+            # to the filter box, the chips rows, the type-chip box, the tab
+            # strip and the page itself, all just after frame 1). Activate
+            # each child layout now, deepest first, then deliver what is
+            # still queued, so the page is already settled when it shows.
+            for child in reversed(page_w.findChildren(QtWidgets.QWidget)):
+                child_lay = child.layout()
+                if child_lay is not None:
+                    child_lay.activate()
+            if page_lay is not None:
+                page_lay.activate()
+            QtCore.QCoreApplication.sendPostedEvents(
+                None, QtCore.QEvent.LayoutRequest)
+
         for k, item in self._nav_items.items():
             item.setSelected(k == key)
         self.stack.setCurrentIndex(idx)
+
+        if key == "gear" and not was_built:
+            # The show settle posts its updates (the Armor Table fit on
+            # Resize/Show, the detail scroll's fit) before the first
+            # paint, but Qt delivers them after it, so the real window
+            # paints the whole page a second time ~20 ms later
+            # (run.log: UpdateRequests to ArmorTable and CardScroll,
+            # then a LayoutRequest cascade, then a second full frame).
+            # Flush the pending layout requests now, the same trick
+            # quick_pick uses, so the loop paints once at the final
+            # sizes.
+            QtCore.QCoreApplication.sendPostedEvents(
+                None, QtCore.QEvent.LayoutRequest)
+            # Qt re-posts a layout request for every child that becomes
+            # visible, so the hidden page's settle passes arrive AFTER the
+            # first frame and paint the same 61 widgets again ~55 ms later
+            # (run.log; no Python call runs in between — the page's own
+            # LayoutRequest does the damage). Let those passes run while the
+            # page cannot paint, then paint it once.
+            page_w.setUpdatesEnabled(False)
+            for _ in range(3):
+                QtWidgets.QApplication.processEvents(
+                    QtCore.QEventLoop.ExcludeUserInputEvents, 30)
+                QtCore.QCoreApplication.sendPostedEvents(
+                    None, QtCore.QEvent.LayoutRequest)
+            page_w.setUpdatesEnabled(True)
+            page_w.update()
+
+        if key == "combat" and hasattr(self, "_cp_schedule_open_summary"):
+            # ONE summary line per open, written after the page has painted
+            # for three seconds (fills, paint counts, repaint reasons)
+            self._cp_schedule_open_summary()
 
         if key == "overlays" and hasattr(self, "_refresh_overlay_capture_notes"):
             # Capture is switched on the Settings page, so the Overlays page's
             # capture-off hints are repainted on every visit, not just on toggle.
             self._refresh_overlay_capture_notes()
-
-        if key == "combat" and hasattr(self, "_set_combat_metric"):
-            self._set_combat_metric("damage")
 
         self._page_last_used[key] = time.monotonic()
         self._evict_idle_pages(key)
@@ -492,11 +575,6 @@ class ControlPanel(CombatPageMixin, PBPageMixin, PartyPageMixin,
         if key == "settings" and hasattr(self, "_refresh_settings_page"):
             try:
                 self._refresh_settings_page()
-            except Exception:
-                pass
-        if key == "combat" and hasattr(self, "_select_live_combat"):
-            try:
-                self._select_live_combat()
             except Exception:
                 pass
         if key == "pb" and hasattr(self, "_pb_refresh"):

@@ -788,6 +788,17 @@ class CombatSession:
         self.target_addr: int = 0
         self.target_hp: float = 0.0
         self.target_max_hp: float = 0.0
+        # The LOWEST HP this pull ever read on its target, latched and never
+        # raised again (see `latch_target_hp`). A boss whose corpse despawns
+        # before the tick that would read hp <= 0 still proves the kill with
+        # what was already read - that is the fact the archive kept losing.
+        # None = never read, never "0".
+        self.target_hp_low: float | None = None
+        # How the pull ended, saved as a fact: "win" (the kill is known),
+        # "loss" (it ended without one), "" (not a boss pull, or an archive
+        # written before this key). It rides beside `boss_killed` so a saved
+        # result can be read AS a result instead of re-derived from a name.
+        self.outcome: str = ""
         # A dummy test's header target can be pinned BY HAND (a clicked split
         # row) — see `select_target`. While it is locked the automatic rules
         # (the damage leader, then the nearest dummy) stand down, which is the
@@ -1033,7 +1044,7 @@ class CombatSession:
                 return mark
         return ""
 
-    def _follows_pinned(self, target_addr: int) -> bool:
+    def _follows_pinned(self, target_addr: int, target_name: str = "") -> bool:
         """Whether a hit on `target_addr` may move this session's pinned target.
 
         Always yes for the group that follows what it hits: a trash session is
@@ -1057,6 +1068,21 @@ class CombatSession:
         if self.kind not in ("dummy", "boss"):
             return True
         if not target_addr or not self.target_addr:
+            # No address on either side to compare: the hit may still name a
+            # DIFFERENT unit, and an address-less bridge hit naming a mob
+            # used to re-pin a boss session onto that mob, so the mob's
+            # death ended the fight and the archive took the mob's name
+            # (live 2026-12-13, Gustwind Canyon). A hit that names the
+            # pinned unit, or names nothing identifiable, still follows.
+            if self.kind == "boss" and target_addr == 0 and self.target_addr:
+                named = (str(target_name or "").replace("👑", "")
+                         .strip().casefold())
+                pinned = (str(self.target_name or "").replace("👑", "")
+                          .strip().casefold())
+                if (named and pinned
+                        and named not in ("enemy", "none")
+                        and named != pinned):
+                    return False
             return True
         return int(target_addr) == int(self.target_addr)
 
@@ -1356,7 +1382,7 @@ class CombatSession:
 
         # Who this hit may move: the pinned target only (see _follows_pinned).
         # The per-target split below is where the other dummies' numbers go.
-        follows = self._follows_pinned(target_addr)
+        follows = self._follows_pinned(target_addr, target_name)
         if target_name and target_name != "None" and follows:
             self.target_name = label
         if target_addr and follows:
@@ -1599,6 +1625,24 @@ class CombatSession:
                 self.start_time += max(0.0, paused_len)
             self.end_time = None
 
+    def latch_target_hp(self, hp) -> None:
+        """Keep the LOWEST HP this pull has read on its target.
+
+        A live read of 0 is the kill; a later read of the corpse, a re-latched
+        clone at full HP or the next pull must not erase it, so the low is
+        kept and never raised. A negative answer (an unreadable field) is
+        ignored rather than treated as a kill - this keeps a fact that was
+        read, it does not invent one.
+        """
+        try:
+            hp = float(hp)
+        except (TypeError, ValueError):
+            return
+        if hp < 0.0:
+            return
+        if self.target_hp_low is None or hp < self.target_hp_low:
+            self.target_hp_low = hp
+
     def reset(self):
         self.state = "READY"
         self.start_time = None
@@ -1613,6 +1657,10 @@ class CombatSession:
         self.target_addr = 0
         self.target_hp = 0.0
         self.target_max_hp = 0.0
+        # Both describe THIS pull, so the next one starts without them: a low
+        # left over from the kill would mark the following pull a win.
+        self.target_hp_low = None
+        self.outcome = ""
         self.target_locked = False
         self.players.clear()
         self.boss_row = None
@@ -1785,6 +1833,11 @@ def _session_to_dict(s: CombatSession) -> dict:
         "target_addr": s.target_addr,
         "target_hp": round(s.target_hp, 1),
         "target_max_hp": round(s.target_max_hp, 1),
+        # The low only when one was read: a pull whose boss was never scannable
+        # stores no key rather than a zero that would read as a kill.
+        "target_hp_low": (round(s.target_hp_low, 1)
+                          if getattr(s, "target_hp_low", None) is not None
+                          else None),
         "players": active_players,
         "timeline": {str(k): round(v, 1) for k, v in s.timeline.items() if round(v, 1) > 0},
         "deaths": [[round(float(t), 1), str(n)] for t, n in s.deaths],
@@ -1815,6 +1868,11 @@ def _session_to_dict(s: CombatSession) -> dict:
         out["mode"] = s.mode
     if s.kind == "boss" and s.boss_killed:
         out["boss_killed"] = True
+    # `outcome` is NOT written: for a boss it is exactly `boss_killed` said in
+    # words, and writing both would leave two fields that can disagree. It is
+    # derived on load (`_session_from_dict`), so the word is still there for
+    # every reader, and the file keeps one truth instead of two.
+
     # The same zero-field trim as the skill and player rows: an empty timeline,
     # deaths list or players list is the reader's default, and a session with
     # nothing taken keeps none of the taken keys.
@@ -1845,9 +1903,19 @@ def _session_from_dict(d: dict) -> CombatSession:
     # right reading of those either way — an old run's fate is unknown, and
     # guessing it was a kill would put a wipe into a personal best.
     s.boss_killed = bool(d.get("boss_killed"))
+    # The saved result, when the writer stamped one. An archive written before
+    # this key still has to read as a result: its kill flag is the only
+    # evidence the old file carries, so it decides win/loss and nothing is
+    # guessed beyond it.
+    _outcome = str(d.get("outcome") or "").strip().lower()
+    s.outcome = (_outcome if _outcome in ("win", "loss") else "")
+    if not s.outcome and s.kind in ("boss", "boss_adds"):
+        s.outcome = "win" if s.boss_killed else "loss"
     s.target_addr = int(d.get("target_addr", 0))
     s.target_hp = float(d.get("target_hp", 0.0))
     s.target_max_hp = float(d.get("target_max_hp", 0.0))
+    s.target_hp_low = (float(d["target_hp_low"])
+                       if d.get("target_hp_low") is not None else None)
     for pd in d.get("players", []):
         p = _player_from_dict(pd)
         s.players[p.name] = p

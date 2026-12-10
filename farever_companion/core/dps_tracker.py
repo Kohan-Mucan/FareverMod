@@ -200,6 +200,10 @@ class DpsTracker(DpsTrackerDummy, DpsTrackerTick):
         self._drain_server_ids: dict[int, int] = {}
         self._src_cursor: int = 0
         self._boss_kill_pending: float = 0.0        # wall clock of a "killed" flag
+        # The archived copies of the last boss pull, kept for the short
+        # just-ended window so a death line that lands AFTER the archive can
+        # still correct the record it is about (see `_late_boss_kill`).
+        self._last_boss_archive: list = []
         self._boss_last_seen: float = 0.0
         self._boss_missing_at: float = 0.0   # wall clock the pinned boss went absent
         # Boss-corpse suppression: addr + deadline (monotonic) of the boss that
@@ -492,8 +496,10 @@ class DpsTracker(DpsTrackerDummy, DpsTrackerTick):
 
     # --- fight-history persistence (opt-in) -------------------------------#
     def archive_current_encounter(self, reason: str = "Encounter Finished",
-                                     boss_name: str = ""):
-        return self._history_component.archive_current_encounter(reason, boss_name)
+                                     boss_name: str = "", killed=None,
+                                     source: str = ""):
+        return self._history_component.archive_current_encounter(
+            reason, boss_name, killed=killed, source=source)
 
     def set_history_path(self, path: str | Path | None) -> None:
         return self._history_component.set_path(path)
@@ -549,8 +555,9 @@ class DpsTracker(DpsTrackerDummy, DpsTrackerTick):
     def _watch_local_vanish(self, pa, hero_hp_now, in_instance_now, now_wall):
         return self.lifecycle.watch_local_vanish(pa, hero_hp_now, in_instance_now, now_wall)
 
-    def _end_boss_fight(self, reason: str):
-        return self.lifecycle.end_boss_fight(reason)
+    def _end_boss_fight(self, reason: str, killed=None, source: str = ""):
+        return self.lifecycle.end_boss_fight(reason, killed=killed,
+                                             source=source)
 
     def _end_dummy_fight(self, reason: str):
         return self.lifecycle.end_dummy_fight(reason)

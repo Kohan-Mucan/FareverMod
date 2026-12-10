@@ -188,12 +188,9 @@ def is_size_enabled(settings, label: str | None) -> bool:
 
 # The static index is the OVERWORLD node map — it exists to plot fixed nodes
 # out in the world. Nodes inside an instanced dungeon are read live from the
-# scene (`model.gatherables`) when that instance is loaded, so they must not
-# enter this index. The 2026-09-11 data regen added 18 instance nodes
-# (Z1_POI_Dungeon_KoboldsMines, Z2_POI_Dungeon_ManfishAbyss) whose instance-
+# scene (`model.gatherables`) and must not enter this index: their instance-
 # local coordinates overlap the overworld minimap. Dungeon prefabs name their
-# world `..._POI_Dungeon_...`; overworld nodes carry the world prefab
-# (e.g. 'W1_Siagarta').
+# world `..._POI_Dungeon_...`; overworld nodes carry the world prefab.
 _INSTANCE_WORLD_MARKERS = ("_POI_", "Dungeon")
 
 

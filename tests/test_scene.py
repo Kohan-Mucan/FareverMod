@@ -776,6 +776,80 @@ def _model_with(units_list):
 
 
 @_units_need_game_data
+def test_group_members_never_include_a_known_enemy_unit():
+    """A known mob must not reach the PLAYERS list.
+
+    Live 2026-12-13: ``Golem_Z4W_Crystal`` showed in the player list as a
+    raw unit id. A real hero carries no codex enemy id, so the codex
+    check keeps real heroes (``Warrior`` above) and drops only mobs.
+    """
+    golem = Entity(addr=0x9001, cls="ent.Hero", unit_id="Golem_Z4W_Crystal",
+                   x=3.0, y=0.0, z=0.0, is_hero=True)
+    hero = Entity(addr=0x9002, cls="ent.hero.Warrior", unit_id="Warrior",
+                  x=5.0, y=0.0, z=0.0, is_hero=True)
+    m = _model_with([golem, hero])
+    got = [e for e, _ in m.nearest_group_members((0.0, 0.0, 0.0), 10)]
+    assert got == [hero]
+
+
+@_units_need_game_data
+def test_scene_never_marks_a_known_mob_as_hero():
+    """The scene walk is the one place `is_hero` is set.
+
+    A known mob whose class descends from `ent.Hero` must come out as not
+    a hero, so no reader that trusts `is_hero` (both HUD self rows, the
+    tracked/selected hero re-adds, `party_health_state`, the party page)
+    can put it in a player list. A real hero class keeps `is_hero`.
+    """
+    proc = FakeProc()
+    hb = HeapBuilder(proc)
+    hb.make_type("ent.Hero")
+    player = hb.make_instance("ent.Hero")
+    chunk = hb.make_instance("st.Player")
+
+    def unit(type_name, owner, uid, xyz):
+        u = hb.make_instance(type_name)
+        proc.put_u64(u + OFF_FOE_OWNER, owner)
+        proc.put_f64(u + OFF_POS, xyz[0])
+        proc.put_f64(u + OFF_POS + 8, xyz[1])
+        proc.put_f64(u + OFF_POS + 16, xyz[2])
+        proc.put_u64(u + OFF_UNITID, hb.make_string(uid))
+        return u
+
+    golem = unit("ent.Hero", chunk, "Golem_Z4W_Crystal", (3.0, 0.0, 0.0))
+    hero = unit("ent.Hero", player, "Warrior", (5.0, 0.0, 0.0))
+    gl = hb.alloc(0x200)
+    proc.put_u64(gl + OFF_UNITS_ARR, hb.make_array([golem, hero]))
+    proc.put_u64(player + OFF_GAMELAYER, gl)
+
+    scene = Scene(proc, Hl(proc))
+    by_addr = {u.addr: u for u in scene.units(player)}
+    assert not by_addr[golem].is_hero
+    assert by_addr[hero].is_hero
+
+
+@_units_need_game_data
+def test_party_health_state_never_counts_a_known_mob_as_a_hero(monkeypatch):
+    """A misread mob must not latch into the party wipe watch.
+
+    `party_health_state` builds its own hero set from `is_hero`, so it
+    applies the same known-mob check: with only a golem and no roster,
+    the solo fallback must not count the golem as a second hero.
+    """
+    golem = SimpleNamespace(addr=11, is_hero=True, unit_id="Golem_Z4W_Crystal")
+    hero = SimpleNamespace(addr=22, is_hero=True, unit_id="Warrior")
+    fake = SimpleNamespace(
+        units=lambda: [golem, hero],
+        cached_group_roster=lambda: None,
+        hl=object(),
+        player_addr=22,
+    )
+    monkeypatch.setattr(attributes, "health", lambda _hl, addr: 100.0)
+
+    assert LiveModel.party_health_state(fake) == (False, {22}, {22})
+
+
+@_units_need_game_data
 def test_companion_and_enemy_lists_split():
     wild = _ent("Rabbit_Yellow", x=1.0)
     owned = _ent("Lizard_Green", owner_cls="ent.Hero", x=2.0)  # someone's pet
@@ -1095,20 +1169,93 @@ def test_world_orb_first_sight_dark_is_no_opinion():
     from farever_companion.geo.orb_sync import FxSync
     sync = FxSync()
     for _ in range(3):
-        assert sync.update([("RedOrb_World_285", False)], set()) == ([], [])
+        assert sync.update([("RedOrb_World_285", False, "Enabled", 10.0)],
+                           set()) == ([], [])
+    # Far + dark + Enabled also cannot mark (the Z4 case at range).
+    for _ in range(3):
+        assert sync.update([("RedOrb_World_286", False, "Enabled", 90.0)],
+                           set()) == ([], [])
+
+
+def test_world_orb_disabled_marks_without_glow_history():
+    # An orb collected in an earlier session loads already dark; the game
+    # state itself (Disabled) is direct evidence, no glow history needed -
+    # and at ANY loaded range: a live scan 2026-12-10 found 14 collected
+    # orbs 52-157 m out (Disabled+dark) that a 30 m near-range gate missed.
+    from farever_companion.geo.orb_sync import FxSync
+    sync = FxSync()
+    assert sync.update([("RedOrb_World_287", False, "Disabled", 120.0)],
+                       set()) == ([], [])
+    assert sync.update([("RedOrb_World_287", False, "Disabled", 120.0)],
+                       set()) == (["RedOrb_World_287"], [])
 
 
 def test_world_orb_dark_twice_after_a_glow_marks_it():
     from farever_companion.geo.orb_sync import FxSync
     sync = FxSync()
-    assert sync.update([("RedOrb_World_1", True)], set()) == ([], [])
-    assert sync.update([("RedOrb_World_1", False)], set()) == ([], [])
-    assert sync.update([("RedOrb_World_1", False)], set()) == (["RedOrb_World_1"], [])
+    assert sync.update([("RedOrb_World_1", True, "Enabled", 10.0)], set()) == ([], [])
+    assert sync.update([("RedOrb_World_1", False, "Enabled", 10.0)], set()) == ([], [])
+    assert sync.update([("RedOrb_World_1", False, "Enabled", 10.0)],
+                       set()) == (["RedOrb_World_1"], [])
 
 
 def test_world_orb_glowing_twice_undoes_a_wrong_mark_but_one_glow_only_pends():
     from farever_companion.geo.orb_sync import FxSync
     sync = FxSync()
     done = {"RedOrb_World_1"}
-    assert sync.update([("RedOrb_World_1", True)], done) == ([], [])
-    assert sync.update([("RedOrb_World_1", True)], done) == ([], ["RedOrb_World_1"])
+    assert sync.update([("RedOrb_World_1", True, "Enabled", 10.0)], done) == ([], [])
+    assert sync.update([("RedOrb_World_1", True, "Enabled", 10.0)],
+                       done) == ([], ["RedOrb_World_1"])
+    # A glow read that arrives with the game still reporting Disabled is
+    # the chunk-load lag case: it must not undo the mark.
+    sync = FxSync()
+    assert sync.update([("RedOrb_World_2", True, "Disabled", 10.0)],
+                       {"RedOrb_World_2"}) == ([], [])
+    assert sync.update([("RedOrb_World_2", True, "Disabled", 10.0)],
+                       {"RedOrb_World_2"}) == ([], [])
+
+
+def _live_model_with_chest(chest_rows, elem):
+    """A LiveModel with a fake scene: no process, no heap reads."""
+    m = object.__new__(LiveModel)
+    m.scene = SimpleNamespace(elements=lambda owner: [elem])
+    m.locator = SimpleNamespace(read_xyz=lambda: (900.0, -1618.0, 407.0),
+                                live_address=lambda: 1)
+    m.chests_resolver = SimpleNamespace(chests=chest_rows)
+    return m
+
+
+def test_live_fightstone_chest_resolves_to_its_fight_spot_base():
+    """A live ``FightStone`` chest 45 m from its ``_FightStone_<n>`` base
+    resolves to the base, not to the bare chest point at its feet.
+
+    The bare point (… chest companion) sits on the live chest, so a plain
+    nearest-anchor lookup picks it — and marking it done hides nothing,
+    because the views show the base.  Only the base is a valid target,
+    within the existing 60 m window (user-approved edit 2026-12-11)."""
+    from farever_companion.core.scene import Element
+    from farever_companion.geo.chests import Chest
+
+    base = Chest("W1_Siagarta_FightStone_19", "BagonActivity", 945.0, -1618.0, 407.0)
+    bare = Chest("FightStone", "WorldCrate", 900.1, -1617.9, 407.2)
+    live = Element(addr=1, cls="ent.interactible.Chest", elem_id="FightStone",
+                   state="Opened", x=900.1, y=-1617.9, z=407.2)
+    m = _live_model_with_chest([base, bare], live)
+
+    out = m.live_chests(max_dist=0, use_2d=True)
+    assert [e.elem_id for e in out] == ["W1_Siagarta_FightStone_19"]
+
+
+def test_live_fightstone_far_from_every_base_stays_generic():
+    """No base within 60 m: the generic id stays, so the generic id never
+    lands in a profile as a done mark (the safety net refuses it too)."""
+    from farever_companion.core.scene import Element
+    from farever_companion.geo.chests import Chest
+
+    base = Chest("W1_Siagarta_FightStone_19", "BagonActivity", 1200.0, -1618.0, 407.0)
+    live = Element(addr=1, cls="ent.interactible.Chest", elem_id="FightStone",
+                   state="Opened", x=900.1, y=-1617.9, z=407.2)
+    m = _live_model_with_chest([base], live)
+
+    out = m.live_chests(max_dist=0, use_2d=True)
+    assert [e.elem_id for e in out] == ["FightStone"]

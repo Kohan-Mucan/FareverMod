@@ -251,6 +251,14 @@ class DungeonView(QtWidgets.QScrollArea):
         # "" is a real state (every boss), so only a pick for ANOTHER faction
         # is dropped
         bid = sel[1] if sel and sel[0] == fac else ""
+        # Already showing exactly this faction/boss: the card is built, so
+        # re-selecting it would delete and re-render the identical detail
+        # pane (the second paint at the tall dungeon height). Only a real
+        # change rebuilds.
+        if getattr(self, "_fac", "") == fac \
+                and getattr(self, "_sel", None) == (fac, bid) \
+                and getattr(self, "_detail", None) is not None:
+            return
         self.select(fac, bid)
 
     def _fill_list(self, faction: str) -> None:

@@ -80,11 +80,94 @@ def faction_rank(name: str) -> int:
 # accordion view instead of the item list. "@items" is the same kind of
 # sentinel: the Items tab shows every non-gear catalog row, so the quick
 # category carries no meaning there (the matcher switches on it).
-QUICK_TABS = (("Weapons", "Weapons"), ("Armor", "Armor"),
+# The Jewelry tab is the Accessory category's one view: a lookup table over
+# every ring/neck/trinket (items/jewelry_table.py), so that category has no
+# tile grid of its own. The page picks the view from the category value.
+# "@weapons_table" and "@armor_table" are the Weapons and Armor views
+# (items/weapons_table.py, items/armor_table.py), sortable tables replacing
+# the old tile tabs. Neither sentinel is a data category.
+QUICK_TABS = (("Weapons", "@weapons_table"), ("Armor", "@armor_table"),
               ("Jewelry", "Accessory"), ("Dungeons", "@dungeon"))
 # the Items tab's sentinel quick-category value — every NON-gear catalog row
 ITEMS_TAB = "@items"
 CAT_LABEL = {"Accessory": "Jewelry"}   # category display names
+
+#: The Quick categories that show a TABLE in place of the tile grid. Both
+#: tables take the page's own search box and class / type / rating chips, so
+#: the tab code has ONE path for a table tab (`is_table_tab`, `active_table`).
+TABLE_TABS = ("@weapons_table", "Accessory", "@armor_table")
+
+#: Each table tab's table widget attribute name on the items page.
+TABLE_VIEW_ATTRS = {"@weapons_table": "_items_weapons_table",
+                    "Accessory": "_items_jewelry_table",
+                    "@armor_table": "_items_armor_table"}
+#: Every Quick category that swaps in its own view (the tables + Dungeons).
+_VIEW_BY_CATEGORY = dict(TABLE_VIEW_ATTRS, **{"@dungeon": "_items_dungeon_view"})
+
+#: A table tab's real data category, for the gates that read `category()`.
+#: The Weapons and Armor tables filter on their own data category.
+_TABLE_CATEGORY = {"@weapons_table": "Weapons", "@armor_table": "Armor"}
+
+
+def is_table_tab(category: str) -> bool:
+    """True when this Quick category swaps the tile list for a table."""
+    return category in TABLE_TABS
+
+
+def filter_category(category: str) -> str:
+    """The data category a tab filters on ('@armor_table' -> 'Armor')."""
+    return _TABLE_CATEGORY.get(category, category)
+
+
+def built_view(page, name: str):
+    """A Gear swap-in view widget if it has been built, else None.
+
+    The Jewelry/Armor tables, the Dungeons view and the Items pool view are
+    built on first use (page._items_ensure_view), so a hide/show pass must
+    not read them through getattr(page, name): the page's __getattr__ would
+    build them just to hide them.
+    """
+    return getattr(page, "__dict__", {}).get(name)
+
+
+def active_table(page):
+    """The table widget the current Quick category shows, or None."""
+    name = TABLE_VIEW_ATTRS.get(getattr(page, "_items_category", ""), "")
+    return built_view(page, name) if name else None
+
+
+def sync_table_chips(page) -> None:
+    """Show the active table's own slot-chip row (Jewelry's Ring / Neck /
+    Trinket, Armor's slots) and hide the other's.
+
+    The row is hosted in the page's filter panel under the quick tabs, so
+    Clear all stays after every filter. Tables built without a page host
+    the row inside themselves and need no show/hide here.
+    """
+    cat = getattr(page, "_items_category", "")
+    for name, want_cat in (("_items_jewelry_table", "Accessory"),
+                           ("_items_armor_table", "@armor_table")):
+        tbl = built_view(page, name)
+        row = getattr(tbl, "_chips_row", None)
+        if row is None or not getattr(tbl, "_chips_row_hosted", False):
+            continue
+        row.setVisible(cat == want_cat)
+
+
+def sync_type_chips_box(page) -> None:
+    """Show the shared gear-type chip row only where it owns the filters.
+
+    Weapons and the tile tabs show it. The Armor and Jewelry tables carry
+    their own slot / Ring-Neck-Trinket chip rows above the table, so the
+    shared row hides on those two tabs and the chips never double up.
+    """
+    box = getattr(page, "_items_type_chips_box", None)
+    if box is None:
+        return
+    cat = getattr(page, "_items_category", "")
+    want = bool(cat) and cat not in ("Accessory", "@armor_table")
+    if box.isHidden() == want:
+        box.setVisible(want)
 
 # The Gear page's top-level tab strip. Loadout is gated, not deleted: the
 # scoring model behind it is being rebuilt against the character skill /
@@ -140,23 +223,9 @@ def slot_label(t: str) -> str:
 def pool_row_label(item: dict) -> str:
     """The text a tile row shows for an item.
 
-    `item.json` carries "Chaotic Gear Cache" for BOTH `Rift_Gear_Cache` (Rare,
-    the one vendors actually sell) and `HM_Demon_Cache_25` (Epic, the fixed-25
-    Hardmode set). Two boxes, identical words, different tier, contents and
-    reachability — so a list that shows the raw name renders them
-    indistinguishable, and the Unreleased chip ends up naming the very box a
-    vendor is standing behind.
-
-    `cache_display_name` exists to break exactly that tie, but it was only
-    reached from the cache helpers, never from the tile rows, which is why the
-    collision survived. It applies here for LISTS only; a box's own item page
-    still shows the game's real name, which is the sheet's own and the one
-    the player will read in their inventory.
-
-    ONLY boxes are renamed. `cache_display_name` falls back to the id for
-    anything it does not recognise, so calling it on every item turned every
-    tile into its raw id — which is how the dungeon sets' Rare/Epic twins
-    ("Royal Chamber Helmet") stopped matching each other.
+    Uses `cache_display_name` for boxes so colliding sheet names stay distinct
+    in lists. A box's own page still shows its sheet name. Other item types
+    keep their own name.
     """
     from ....data.items import sources
 
@@ -202,7 +271,7 @@ def class_type_map() -> dict[str, set[str]]:
 def family_counts(cls: str = "", only: bool = False, rarities=(),
                   rating: str = "", mode: str = "gear") -> dict[str, int]:
     """Family -> gear item count for the type chips, mirroring the gear-tab
-    matcher (class, Only, the rarity button set, rating). `mode` mirrors
+    matcher (class, Only, the rarity buttons, rating). `mode` mirrors
     _items_match's gear gate: "items" (the Items tab) inverts it — non-gear
     rows plus the Crafting-category cloth/leather mats the gear tab drops."""
     out: dict[str, int] = {}
@@ -271,11 +340,10 @@ def rarity_rank(rarity: str) -> int:
     return _RARITY_RANK.get(rarity or "", 0)
 
 
-# the Rarity buttons (the pinned row above the list): exactly ONE is lit,
-# and on every gear slot EXCEPT Weapons the lit tier is a plain filter —
-# Rare shows only the rare gear, Epic only the epic gear. No button is a
-# floor, so no tier drags the tiers above it in (see
-# ItemFiltersMixin._items_toggle_rarity).
+# the Rarity buttons (the pinned row above the list): multi-select EXACT
+# match - Rare means only Rare, Epic means only Epic. The default
+# (Rare + Epic) shows those two tiers and hides Common/Uncommon (see
+# rarity_passes and ItemFiltersMixin._items_toggle_rarity).
 # Every tier the gear data holds gets a button where the tab has it
 # (ascending): Common is the starter clothes plus one practice sword, so it
 # only appears on Weapons/Armor — Jewelry and the dungeon pools have none.
@@ -283,7 +351,9 @@ def rarity_rank(rarity: str) -> int:
 # the Weapons projection only: no gear in the catalog rolls it, so anywhere
 # else it could never filter anything.
 RARITY_BUTTONS = ("Common", "Uncommon", "Rare", "Epic", "Legendary")
-RARITY_DEFAULT = frozenset({"Rare"})
+# Rare + Epic is the default: every gear list opens showing those two
+# tiers, while Uncommon/Common stay hidden.
+RARITY_DEFAULT = frozenset({"Rare", "Epic"})
 
 @lru_cache(maxsize=1)
 def weapon_tier_rarities() -> tuple[str, ...]:
@@ -346,22 +416,10 @@ def projection_rungs(item_id: str, read_tier: str | None) -> tuple[str, ...]:
     low, high = ladder.index(own[0]), ladder.index(read_tier)
     return tuple(ladder[low:high + 1]) if high > low else ()
 
-
-def weapon_tier_projection(category: str) -> bool:
-    """True when a Quick tab's Rarity buttons also READ the rows at the lit
-    tier rather than only filtering them out — formerly the WEAPONS tab.
-
-    The Weapons tab no longer carries a Rarity row (every weapon shows at
-    once, read at its own tier), so nothing projects today; kept as the
-    single gate so the tile painters share one no-op."""
-    return False
-
-
 def rarity_passes(item_id: str, rarities=()) -> bool:
     """Tier gate shared by the browse matcher, the type-chip counts, the
-    rarity counts and the Dungeons tab. The Rarity buttons leave exactly one
-    tier in here, so it reads as a single-tier filter; an empty set means no
-    tier gate at all. Every category filters on its real tiers, jewelry
+    rarity counts and the Dungeons tab. EXACT multi-select — Rare passes
+    only Rare, Epic only Epic. An empty set means no tier gate at all. Every category filters on its real tiers, jewelry
     included — its Uncommon pieces have a button of their own.
 
     WEAPONS filter on what the game can HAND THEM OUT at rather than on the
@@ -373,7 +431,6 @@ def rarity_passes(item_id: str, rarities=()) -> bool:
     if idata.category((idata.item(item_id) or {}).get("type")) == "Weapons":
         return bool(set(idata.obtainable_tiers(item_id)) & set(rarities))
     return idata.item_display_rarity(item_id) in rarities
-
 
 @lru_cache(maxsize=None)
 def category_item_ids(category: str, mode: str = "gear") -> tuple[str, ...]:
@@ -387,6 +444,7 @@ def category_item_ids(category: str, mode: str = "gear") -> tuple[str, ...]:
     the gear tab drops — non-gear catalog rows keyed off their broad
     category, plus the two cloth/leather mats that are gear-typed but
     Crafting-category (the gear tab is equipment only)."""
+    category = _TABLE_CATEGORY.get(category, category)
     if mode == "items":
         ids: list[str] = []
         for it in idata.items():
@@ -428,21 +486,49 @@ def category_item_ids(category: str, mode: str = "gear") -> tuple[str, ...]:
 def category_rarities(category: str, mode: str = "gear") -> frozenset[str]:
     """The rarities the current tab's items actually roll — the Rarity
     buttons don't carry dead tiers (no gear in the catalog is Legendary, so
-    that button would filter nothing anywhere). The check is cosmetic only:
-    a tier absent here can't change any row. The Weapons tab carries no
-    Rarity row at all (every weapon shows at once), so its tiers never reach
-    the buttons."""
+    that button would filter nothing anywhere). A tier absent here cannot
+    match any row. This is also the snap source of truth for the filter."""
     return frozenset(idata.item_display_rarity(i)
                      for i in category_item_ids(category, mode))
 
 
+def rarity_tab_key(category: str) -> str:
+    """Saved-choice key for a Gear tab: its category value, with the empty
+    (all-gear) view keyed as '@all'."""
+    return category or "@all"
+
+
+def rarity_choice_for_tab(saved, category: str,
+                          mode: str = "gear") -> set[str]:
+    """The Rarity buttons' tier set to show on a tab from a saved choice.
+
+    No saved choice (None) gives the plain default, Rare + Epic, exactly as
+    before. A saved choice only keeps tiers the tab's items actually carry.
+    If that leaves no tier selected (an empty list, unknown names, or only
+    tiers this tab has none of), fall back to Rare + Epic restricted to the
+    tab's tiers; if those are absent too, the highest tier the tab carries.
+    A tab with no tiers at all gives the plain default.
+    """
+    if saved is None:
+        return set(RARITY_DEFAULT)
+    tiers = set(category_rarities(category, mode))
+    pick = {r for r in saved
+            if isinstance(r, str) and r in RARITY_BUTTONS and r in tiers}
+    if pick:
+        return pick
+    fallback = set(RARITY_DEFAULT) & tiers
+    if fallback:
+        return fallback
+    if tiers:
+        return {max(tiers, key=rarity_rank)}
+    return set(RARITY_DEFAULT)
+
+
 def rarity_counts(cls: str = "", only: bool = False, rating: str = "",
                   category: str = "", ids=None) -> dict[str, int]:
-    """Rarity -> row count for the Rarity buttons ('Rare · 135'): what each
-    tier HOLDS once the class / Only / rating chips are applied. The rarity
-    buttons themselves are not applied, so every tier keeps its own number
-    whatever is checked — the numbers always agree with the list once every
-    tier is checked.
+    """Rarity -> row count for the Rarity buttons ('Rare · 311'): how many
+    rows have that EXACT tier, once the class / Only / rating
+    chips are applied. Each button counts only its own tier.
     `ids` overrides the category's pool — the Dungeons tab counts the
     active faction's drops, not every faction's."""
     out: dict[str, int] = {}
@@ -457,14 +543,17 @@ def rarity_counts(cls: str = "", only: bool = False, rating: str = "",
         if rating and rating not in idata.gear_ratings(iid):
             continue
         if idata.category(it.get("type")) == "Weapons":
-            # a weapon is counted under every rung the game can hand it out at
-            # ('Epic · 4' = four weapons can come out Epic), not under its
-            # single row rarity — that is what the chips now filter on
-            for rar in idata.obtainable_tiers(iid):
-                out[rar] = out.get(rar, 0) + 1
+            # a weapon reads through every rung the game can hand it out at
+            # ('Epic · 4' = four weapons can come out Epic), not its single
+            # row rarity
+            tiers = idata.obtainable_tiers(iid)
         else:
-            rar = idata.item_display_rarity(iid)
-            out[rar] = out.get(rar, 0) + 1
+            tiers = (idata.item_display_rarity(iid),)
+        if not any(tiers):
+            continue                  # no tier in the data: no button counts it
+        for rar in dict.fromkeys(tiers):
+            if rar:
+                out[rar] = out.get(rar, 0) + 1      # exact tier only
     return out
 
 
@@ -472,6 +561,74 @@ def type_header_label(typ: str, count: int) -> str:
     """Type section text: 'SWORD · 12' (one section per gear type)."""
     base = slot_label(typ).upper()
     return f"{base} · {count}" if count else base
+
+
+# the item tables' stat-chip labels: a long name would wrap a narrow column
+STAT_SHORT = {"Armor Penetration": "ArPen", "Magic Penetration": "MaPen",
+              "Critical": "Crit", "Vitality": "Vita"}
+
+
+def table_level(it: dict) -> int:
+    """The level the gear tables read a piece at: its max drop level.
+
+    Crafted gear reads its fixed craft level; world-drop jewelry reads
+    the top WorldLoot level (the highest WorldLoot mob's level +2, capped);
+    other zone and vendor gear reads its authored drop level (the tier
+    the piece is actually found at); dungeon gear reads the game cap,
+    because a dungeon's Veteran and Heroic runs drop the piece at the
+    cap whatever its Normal level is; gear with no source at all (the
+    starter clothes) reads level 1.
+
+    The gear card's scale slider is NOT this rule: it still opens on the
+    game cap for every piece it shows.
+    """
+    fixed = idata.item_fixed_level(it)
+    if fixed:
+        return fixed
+    # Faction loot (the dungeon sets, the Z4 sets, the Demon set) comes
+    # out of the faction / rift pools, so it reads at the cap. A "Craft"
+    # faction is the craft pool, not a dungeon: it keeps its own level.
+    faction = it.get("faction") or ""
+    if faction != "Craft" and (faction or idata.item_is_dungeon_gear(
+            it.get("id") or "")):
+        return idata.GEAR_LEVEL
+    # World-drop jewelry rolls from WorldLoot, not at its authored tier.
+    if (idata.category(it.get("type") or "") == "Accessory"
+            and not idata.recipe(it.get("id") or "")
+            and it.get("drops")):
+        return idata.world_drop_max_level()
+    lvl = it.get("level")
+    if isinstance(lvl, int) and lvl >= 1:
+        return min(lvl, idata.GEAR_LEVEL)
+    if it.get("drops"):
+        return idata.GEAR_LEVEL      # player-scale caches roll at your level
+    return 1
+
+
+def stat_map(it: dict) -> dict[str, float]:
+    """A gear piece's stat lines at its own level, keyed by the short label.
+
+    Shared by the Jewelry and Armor tables so both read the same numbers
+    through the same loader (`gear_stats`).
+
+    The level is the piece's max drop level (`table_level`): a crafted
+    piece's fixed craft level, the cap for dungeon/faction gear and
+    world-drop jewelry (WorldLoot rolls up to the highest WorldLoot mob's
+    level +2, L34), else the authored drop level for other world gear,
+    else level 1
+    for gear with no source at all.
+
+    Repeated labels sum, never overwrite: `stat_rows` can hand back the same
+    stat twice, and a dict build would keep only the last one.
+    """
+    lvl = table_level(it)
+    gs = idata.gear_stats(it, lvl) or {}
+    rows = idata.stat_rows(gs.get("stats")) or idata.own_stats(it) or []
+    out: dict[str, float] = {}
+    for r in rows:
+        key = STAT_SHORT.get(r["label"], r["label"])
+        out[key] = out.get(key, 0) + r["value"]
+    return out
 
 
 def chip_style(color: str, size: int = 11) -> str:
@@ -621,8 +778,14 @@ def _paint_unreleased(painter, option) -> None:
     painter.restore()
 
 
+
+
 def quick_pick(page, text: str, record_history: bool = True) -> None:
     """Quick-tab click: set gear category filter and scroll list to top."""
+    _quick_pick_inner(page, text, record_history)
+
+
+def _quick_pick_inner(page, text: str, record_history: bool = True) -> None:
     cat = dict(QUICK_TABS)[text]
     old_cat = getattr(page, "_items_category", "")
     if record_history and old_cat != cat:
@@ -634,26 +797,115 @@ def quick_pick(page, text: str, record_history: bool = True) -> None:
                 hist.append(t)
                 break
     page._items_category = "" if page._items_category == cat else cat
-    page._items_type_filter.clear()
-    for chip in getattr(page, "_items_type_chips", {}).values():
-        chip.setChecked(False)
+    # the Rarity buttons restore the saved choice of the tab being entered
+    load_rarity = getattr(page, "_items_load_rarity_choice", None)
+    if callable(load_rarity):
+        load_rarity(page._items_category)
+    if page._items_category != old_cat:
+        # a type chip belongs to the category it was picked under
+        page._items_type_filter.clear()
+        for chip in getattr(page, "_items_type_chips", {}).values():
+            if chip.isChecked():
+                silent = getattr(chip, "set_checked_silent", None)
+                if callable(silent):
+                    silent(False)
+                else:
+                    try:
+                        chip.blockSignals(True)
+                        chip.setChecked(False)
+                    finally:
+                        chip.blockSignals(False)
+        # a table's own slot pick belongs to the tab it was made on
+        for tname in ("_items_jewelry_table", "_items_armor_table"):
+            tb = built_view(page, tname)
+            if tb is not None and hasattr(tb, "reset_filters"):
+                tb.reset_filters()
+        # switching Quick tabs: clear the card the old tab put on the
+        # right side (item card, dungeon faction card or boss card), so the
+        # new tab opens with a clean pane. Clearing _dg_pane_state makes
+        # Dungeons rebuild its card on entry instead of keeping an empty one.
+        show = getattr(page, "_items_show", None)
+        if callable(show):
+            show(None)
+        page._dg_pane_state = ""
+    # build the tab's own view the first time the tab is opened: the page
+    # creates only the Weapons table (the default tab) up front
+    view = _VIEW_BY_CATEGORY.get(page._items_category)
+    if view is not None:
+        page._items_ensure_view(view)
     sync_quick_tabs(page)
-    # the Dungeons tab swaps the faction accordion in place of the tile list
+    sync_type_chips_box(page)
+    sync_table_chips(page)
+    # the Dungeons tab swaps the faction accordion in place of the tile list;
+    # the Jewelry tab swaps its lookup table in the same slot. The accordion
+    # is filled while hidden and shown only once: showing it first and then
+    # letting ensure_card re-render the boss list and the detail pane
+    # painted the Dungeons tab twice on every switch.
     on = page._items_category == "@dungeon"
-    if hasattr(page, "_items_dungeon_view"):
-        page._items_dungeon_view.setVisible(on)
-        page._items_list.setVisible(not on)
-        if on:
-            # first show (or returning from another tab): make sure the
-            # right pane shows the active faction's gear card
-            page._items_dungeon_view.ensure_card()
+    table = is_table_tab(page._items_category)
+    # ONE path for a table tab: keep both tables hidden while the filter pass
+    # fills the active one, then show it. The table is complete in its first
+    # shown frame, and there is no second build once it is on screen. Both
+    # tables take the page's own search box and chips, so neither carries
+    # controls of its own.
+    #
+    # Order matters for the flash: _items_rebuild_filters (which calls
+    # _items_update_chips) must run BEFORE any view is shown. Showing the
+    # list first forces a layout pass at the OLD chip heights (the next
+    # paint draws that old-height frame), and the chip sync that follows
+    # then resizes everything again — the visible second frame on every
+    # switch. Running the chip sync while every content view is hidden
+    # lets the box measure the new heights in one pass; the views are
+    # shown only once, at the final sizes. (setVisible and the chip sync
+    # themselves queue no paint while the views stay hidden.)
+    for name in ("_items_jewelry_table", "_items_armor_table",
+                 "_items_weapons_table"):
+        w = built_view(page, name)
+        if w is not None:
+            w.setVisible(False)
+    page._items_list.setVisible(False)
+    dv = built_view(page, "_items_dungeon_view")
+    if dv is not None:
+        dv.setVisible(False)
+    # the type chips carry the new tab's counts (a table tab's are all-tier),
+    # and this is what shows or hides them for the tab
+    page._items_rebuild_filters()
     page._items_refilter()
+    # a Dungeon view's accordion is filled while hidden (fill-on-show in
+    # dungeon_view.py calls ensure_card; doing it here, before the show,
+    # keeps the boss list and the detail card in the first shown frame)
+    if on and dv is not None:
+        dv.ensure_card()
+        dv.setVisible(True)
+    elif table:
+        tbl = active_table(page)
+        if tbl is not None:
+            tbl.setVisible(True)
+    elif not on:
+        page._items_list.setVisible(True)
+    # dev-only Armor Table layout variants: hide/show the detail card on
+    # the two table tabs (and push the variant into the Armor Table)
+    from . import table_layout
+    table_layout.sync_detail(page)
     if hasattr(page, "_items_list"):
         page._items_list.scrollToTop()
+    # Force the pending layout pass NOW, before the click returns: the
+    # chip sync above only posts a LayoutRequest, and the paint queued
+    # by the click can run BEFORE that request lands, drawing the
+    # previous tab's heights once (the visible second frame on every
+    # switch). Measured: plain activate() on every layout still leaves
+    # the box at the old height, because the parent QVBoxLayout keeps
+    # its cached size until a visibility change inside it forces the
+    # recalculation — which is exactly what sync_detail's
+    # setVisible on the detail scroll does. Flushing the posted layout
+    # events (sendPostedEvents for LayoutRequest) after that visibility
+    # change settles the box to the new heights in this same handler,
+    # so the queued paint draws only the final sizes.
+    QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.LayoutRequest)
 
 
 def sync_quick_tabs(page) -> None:
-    """Check the quick tab matching the current category filter, else none."""
+    """Check the quick tab matching the current category and view, else none."""
     if not hasattr(page, "_items_quick"):
         return
     cat = getattr(page, "_items_category", "")
@@ -669,6 +921,13 @@ def rebuild_filter_chips(box: QtWidgets.QWidget, lay, active: list,
     """Rebuild the removable filter-chip row: one chip per active filter
     plus a Clear all link. `active` is [(control, label, value)]; the row
     hides itself when nothing is active unless `clear_all`."""
+    # No-op when the row already shows exactly this: deleting and
+    # recreating the chip buttons on every refilter queues a deferred
+    # layout pass that repaints the page a second time per switch.
+    sig = tuple((id(e[0]), e[1], e[2]) for e in active) + (("__all__",) if clear_all else ())
+    if getattr(box, "_chip_row_sig", None) == sig and lay.count():
+        return
+    box._chip_row_sig = sig
     clear_layout(lay)
     for entry in active:
         combo, label, val = entry[0], entry[1], entry[2]

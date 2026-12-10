@@ -186,7 +186,17 @@ class DpsTrackerHistory:
         self.tracker = tracker
 
     def archive_current_encounter(self, reason: str = "Encounter Finished",
-                                  boss_name: str = "") -> None:
+                                  boss_name: str = "", killed=None,
+                                  source: str = "") -> list:
+        """Write the finished pull(s) to the archive; returns what it wrote.
+
+        `killed` is the TRACKER's verdict on a boss pull (None = it did not
+        say, so the session's own flag decides). It is stamped on the archived
+        copy as `outcome` and `boss_killed`, so a won pull is saved as a win
+        every time - the archive used to decide the outcome only by the flag,
+        so a pull whose kill was read but whose flag had not been set was
+        written in the failure shape.
+        """
         t = self.tracker
         if reason == "Trash Mobs Cleared" and callable(t.log_line):
             who = (boss_name or "").strip() or (t.boss_session.target_name or "").strip() or "unknown unit"
@@ -202,6 +212,7 @@ class DpsTrackerHistory:
             sessions = [t.trash_session]
         else:
             sessions = []
+        written: list = []
         label = boss_file_label(boss_name) if boss_name else ""
         if not label and sessions:
             head = sessions[0]
@@ -218,6 +229,11 @@ class DpsTrackerHistory:
                 archived.name = f"{session.name} ({reason})"
             if label:
                 archived.boss_label = label
+            if archived.kind in ("boss", "boss_adds"):
+                won = bool(killed) if killed is not None else bool(
+                    archived.boss_killed)
+                archived.boss_killed = won
+                archived.outcome = "win" if won else "loss"
             archived.mode = game_state.instance_mode(t.model)
             # The client this fight was played on (see the field's note), read
             # from the install rather than from us: the build reading the file
@@ -228,9 +244,37 @@ class DpsTrackerHistory:
             if any(x.start_time == archived.start_time for x in t.history):
                 continue
             t.history.append(archived)
+            written.append(archived)
             if len(t.history) > 25:
                 t.history.pop(0)
             self.persist()
+        return written
+
+    def mark_boss_kill(self, session) -> bool:
+        """A late death line corrects the pull it belongs to.
+
+        Called from the event path when the kill notification arrives AFTER
+        the pull was archived (`_end_boss_if_over` ends a boss-less fight on
+        the idle arm, and the death line can land a tick later). The session
+        is the one already in `history`, so the correction reaches the file
+        and the index together - the archive never keeps saying the pull was
+        unfinished when the kill is known.
+        """
+        t = self.tracker
+        if session is None or getattr(session, "kind", "") not in (
+                "boss", "boss_adds"):
+            return False
+        if getattr(session, "boss_killed", False) and getattr(
+                session, "outcome", "") == "win":
+            return False
+        session.boss_killed = True
+        session.outcome = "win"
+        # The saved reason must not keep saying the pull was unfinished.
+        name = getattr(session, "name", "") or "Boss Fight"
+        if name.endswith("(Boss Fight)"):
+            session.name = name[: -len("Boss Fight)")] + "Boss Defeated)"
+        self.persist()
+        return True
 
     def set_path(self, path: str | Path | None) -> None:
         t = self.tracker
@@ -299,10 +343,16 @@ class DpsTrackerHistory:
             # The archive rounds start_time to 2 dp, so a live session and its
             # on-disk copy must dedupe on the SAME rounded value, or every
             # persist re-writes an already-saved session as a near-duplicate.
-            merged = {(round(getattr(s, "start_time", None) or 0.0, 2), s.name): s
-                      for s in old}
+            # Keyed by (start, KIND), not by name: a pull corrected after its
+            # archive changes its NAME ("(Boss Fight)" -> "(Boss Defeated)"),
+            # and a name-keyed merge would then save the corrected copy
+            # ALONGSIDE the old one - two rows for one fight, one of them the
+            # failure it no longer is.
+            merged = {(round(getattr(s, "start_time", None) or 0.0, 2),
+                       getattr(s, "kind", "")): s for s in old}
             for s in sessions:
-                merged[(round(s.start_time or 0.0, 2), s.name)] = s
+                merged[(round(s.start_time or 0.0, 2),
+                        getattr(s, "kind", ""))] = s
             ordered = sorted(merged.values(), key=lambda s: s.start_time or 0)
             try:
                 dps_archive.write_sessions(path, ordered)

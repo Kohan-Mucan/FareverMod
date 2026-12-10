@@ -75,7 +75,7 @@ class LoadoutTotalsMixin:
         slay.setSpacing(10)
 
         slay.addWidget(C.SectionHeader("Loadout Totals",
-                                       tag="L25 · INCL. 50% ARSENAL"))
+                                       tag=f"L{idata.GEAR_LEVEL} · INCL. 50% ARSENAL"))
 
         # Metadata above the sheet (which pieces are ranked), kept OUT of
         # `_totals_container`: that container is stat rows and nothing else,
@@ -963,7 +963,7 @@ class LoadoutMixin(LoadoutCollectionMixin, LoadoutWeaponsMixin,
             tag = f" +{rank}" if rank else ""
             return f"{it.get('name') or iid} [{rar}]{tag} ({iid}) — {stats}"
         cls = getattr(self, "_loadout_class_filter", "") or "—"
-        lines = [f"Loadout [class={cls}] (armor L25, Neck/Rings at source cap max L17)"]
+        lines = [f"Loadout [class={cls}] (armor L{idata.GEAR_LEVEL}, Neck/Rings at world-drop max L{idata.world_drop_max_level()})"]
         lines.append(f"W1: {_nm(getattr(self, '_loadout_w1', None), upg.get(getattr(self, '_loadout_w1', None) or '', 0))}")
         lines.append(f"W2: {_nm(getattr(self, '_loadout_w2', None), upg.get(getattr(self, '_loadout_w2', None) or '', 0))}")
         lines.append(f"Arsenal (50%): {_nm(getattr(self, '_loadout_ars', None), upg.get(getattr(self, '_loadout_ars', None) or '', 0))}")

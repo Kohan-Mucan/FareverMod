@@ -36,6 +36,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from ..data import dungeons
 from .dps_data import CombatSession
 
 #: Runs with no readable boss name collect here rather than under a real boss.
@@ -55,6 +56,10 @@ def was_killed(session: CombatSession) -> bool:
     made after the upgrade.
     """
     if bool(getattr(session, "boss_killed", False)):
+        return True
+    # The saved result word, for a pull that was corrected after its archive
+    # was written and for any reader that only trusts a stated outcome.
+    if str(getattr(session, "outcome", "") or "").lower() == "win":
         return True
     return "boss defeated" in (getattr(session, "name", "") or "").lower()
 
@@ -78,11 +83,43 @@ def boss_of(session: CombatSession) -> str:
     the fallback for archives written before per-boss routing existed. Both can
     carry the 👑 emblem, and an emoji in a record's name sorts nowhere and
     reads as a bug.
+
+    A MOB is not a boss. A run whose target was a trash mob - the log's first
+    target when the pull started on the pack, live: "Demanding Spa Guest" - used
+    to be filed under that mob's name. The rule lives in `data/dungeons.py`
+    (`run_name_for_label`): a boss keeps its name, a listed mob names its
+    dungeon, and a name no dungeon claims is left as written. So this needs no
+    new field on the archive and also repairs the runs already on disk.
     """
     label = getattr(session, "boss_label", "") or ""
     if not label:
         label = (getattr(session, "target_name", "") or "").replace("\U0001f451", "")
-    return label.strip() or UNKNOWN_BOSS
+    label = label.strip()
+    if not label:
+        return UNKNOWN_BOSS
+    return dungeons.run_name_for_label(label) or label
+
+
+def run_name(session: CombatSession) -> str:
+    """The one name a run is filed under, whatever kind of run it is.
+
+    A boss run keeps the boss name (`boss_of`). A trash run names the instance
+    it ran in, read through the SAME dungeon lookup with `trash=True`, so a
+    trash run is never named after the boss or the mob it reached.
+
+    "" means this kind of run has no boss-side name - a dummy test, an overall
+    log - and the caller keeps its own title. The archive and the Fights list
+    both name runs through here, so one run cannot read one way in one place
+    and another way in the other.
+    """
+    kind = (getattr(session, "kind", "") or "").lower()
+    if kind in ("boss", "boss_adds"):
+        return boss_of(session)
+    if kind == "trash":
+        label = (getattr(session, "boss_label", "")
+                 or getattr(session, "target_name", ""))
+        return dungeons.run_name_for_label(label, trash=True)
+    return ""
 
 
 #: The difficulties the game actually reports (see `_session_from_dict`).

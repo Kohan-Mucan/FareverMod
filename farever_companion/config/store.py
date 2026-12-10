@@ -37,6 +37,19 @@ def experimental_enabled() -> bool:
         "", "0", "false", "no", "off")
 
 
+def dev_launch() -> bool:
+    """True for a source-tree launch (Run.bat / run-log.bat), not a packaged exe.
+
+    Reads ``sys.frozen`` alone: both launchers start ``run.py`` from the source
+    tree, so they are development runs, while the PyInstaller exe is not. The
+    compass track line is a developer aid, so its toggle and its drawing both
+    ask this - a packaged build keeps the feature out even when a copied
+    settings.json says it is on.
+    """
+    import sys
+    return not getattr(sys, "frozen", False)
+
+
 # Overlay keys that persist an open-state flag in settings. tests/
 # test_ui_utils.py (test_every_hud_overlay_has_persistence_mapping) pins
 # this tuple against config._PROP_MAP so a new overlay key can't silently
@@ -120,6 +133,34 @@ def dps_dir() -> Path:
 
 def _settings_path() -> Path:
     return config_dir() / "settings.json"
+
+
+# --- per-character profile database (config/profdb.py) -----------------------
+# One `profile_<name>.db` per character is the new home of profile state;
+# the legacy `progress_<name>.json` migrates in once (then moves into the
+# db_backups/ folder, kept) and stays a fallback read until then. Thin
+# re-exports so callers never import the database module directly.
+
+def migrate_all_profile_jsons() -> list[str]:
+    """Migrate every legacy `progress_*.json` that has no database yet.
+
+    Returns the profile names migrated by this call. Each migration
+    archives the old JSON under `db_backups/` once the database copy is
+    verified and backed up (see profdb.migrate_profile_json).
+    """
+    from . import profdb
+    migrated: list[str] = []
+    try:
+        paths = sorted(config_dir().glob("progress_*.json"))
+    except OSError:
+        return migrated
+    for path in paths:
+        if path.name == "progress_default.json":
+            continue
+        profile = path.stem[len("progress_"):]
+        if profdb.migrate_profile_json(profile):
+            migrated.append(profile)
+    return migrated
 
 
 def _collection_path() -> Path:
@@ -311,19 +352,46 @@ def _purge_nonsense_pbs(inst) -> list[str]:
 
     notes: list[str] = []
 
+    # Profile stores: the per-character DATABASE is primary now (the
+    # legacy JSON is a migration source, renamed away on first touch).
+    # Scan both, write back through the same store that was read.
+    try:
+        from . import profdb as _profdb
+        db_paths = sorted(config_dir().glob("profile_*.db"))
+    except Exception:
+        _profdb = None
+        db_paths = []
     try:
         paths = sorted(config_dir().glob("progress_*.json"))
     except OSError:
         paths = []
+    candidates: list = []   # (profile, display name, loader_kind)
+    for path in db_paths:
+        if path.name == "profile_default.db":
+            continue
+        candidates.append((path.stem[len("profile_"):], path.name, "db"))
     for path in paths:
         if path.name == "progress_default.json":
             continue
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(data, dict):
-            continue
+        candidates.append((path.stem[len("progress_"):], path.name, "json"))
+    seen_done: set = set()
+    for profile, display, kind in candidates:
+        if kind == "db" and _profdb is not None:
+            try:
+                data = _profdb.read_profile_dict_from_db(profile)
+            except Exception:
+                data = None
+            if not isinstance(data, dict):
+                continue
+        else:
+            try:
+                data = json.loads(
+                    (config_dir() / f"progress_{profile}.json").read_text(
+                        encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict):
+                continue
         changed = False
         for key in ("speedrun_best", "speedrun_boss_best"):
             if key not in data:
@@ -331,16 +399,27 @@ def _purge_nonsense_pbs(inst) -> list[str]:
             cleaned, dropped = clean_best_dict(data[key])
             if not dropped:
                 continue
-            notes.append(f"{path.name}: dropped {key} {', '.join(dropped)}")
+            notes.append(f"{display}: dropped {key} {', '.join(dropped)}")
             if cleaned:
                 data[key] = cleaned
             else:
                 data.pop(key, None)
             changed = True
-        if changed:
+        if changed and profile not in seen_done:
+            seen_done.add(profile)
             try:
-                atomic_write_json(path, data, compact_lists=True)
-            except OSError:
+                if kind == "db" and _profdb is not None:
+                    for key in ("speedrun_best", "speedrun_boss_best"):
+                        if key in data:
+                            _profdb.apply_profile_write(
+                                profile, key, data[key])
+                        else:
+                            _profdb.apply_profile_write(profile, key, {})
+                else:
+                    atomic_write_json(
+                        config_dir() / f"progress_{profile}.json", data,
+                        compact_lists=True)
+            except Exception:
                 pass
 
     shared = _speedrun_history_path()

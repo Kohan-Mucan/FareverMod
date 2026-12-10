@@ -8,7 +8,7 @@ from PySide6 import QtCore, QtWidgets
 from ... import theme
 from ....config import config_dir
 from .net import (
-    REGIONS, _STATUS_COLORS, _default_hosts_for, _download_flag, _get_flag_pixmap,
+    REGIONS, _STATUS_COLORS, _default_hosts_for, _get_flag_pixmap,
     table_cell,
 )
 from .workers import _PingWorker
@@ -202,9 +202,10 @@ class PingPanelMixin:
         flag_container.setAlignment(QtCore.Qt.AlignCenter)
         flag_container.setMinimumHeight(24)
 
-        # Try loading PNG, fallback to emoji
+        # Try the resident minimap atlas first (every region flag is in it),
+        # then cached files, then emoji: _get_flag_pixmap does the lookup, so
+        # no network fetch runs while the page is being built.
         iso = region.get("iso", "")
-        _download_flag(iso)
         pm = _get_flag_pixmap(iso, 32)
         if pm:
             flag_container.setPixmap(pm)

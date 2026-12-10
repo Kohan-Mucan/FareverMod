@@ -534,6 +534,48 @@ def test_hitting_a_far_declared_boss_still_engages_it(monkeypatch):
     assert abs(tr.boss_session.group_damage - 300.0) < 1e-6
 
 
+def test_a_listed_dungeon_mob_never_opens_a_boss_fight(monkeypatch):
+    """Dying to trash must not file a boss fight per death.
+
+    Live 2026-12-12, Ismud's Hot Springs: "Demanding Spa Guest" is a listed
+    MOB of that dungeon (its boss is Yet'Iri Anri), but the sheets/engine flag
+    it like a boss. Every hit opened a boss fight and every death ended it, so
+    one trash run archived as 18 "Boss Fight (Died …)" rows instead of one
+    trash pack. The dungeon's own data settles it: a listed mob is trash.
+    """
+    from farever_companion.core.scene import Entity
+
+    # An undeclared instance is the case where the engine's word used to be
+    # enough: without the mob check this unit is promoted to "the boss".
+    _declare_boss(monkeypatch, None)
+    m = _Model()
+    m.is_dungeon = True
+    tr = DpsTracker(m)
+    mob = Entity(addr=FOE, cls="ent.Foe.Boss", unit_id="Demanding Spa Guest",
+                 x=5.0, y=5.0, z=5.0, hp=5850.0, is_foe=True)
+    # An ordinary mob AFTER it in the scan: the engine-claim flag is per scan,
+    # so without the listed-mob rule the spa guest would still be flagged boss
+    # by the time the hit is routed.
+    plain = Entity(addr=0xFE2, cls="ent.Foe", unit_id="Manfish_Z1D_Caster",
+                   x=8.0, y=0.0, z=0.0, hp=400.0, is_foe=True)
+    m._units = [_hero(PA), mob, plain]
+    tr.update()
+    assert tr.in_boss_fight is False
+
+    m.damage.push(DamageEvent(amount=500.0, skill="Sword_Base_Attack",
+                              source_addr=PA, target_addr=FOE, t=time.time()))
+    tr.update()
+    assert tr.in_boss_fight is False, "a listed dungeon mob opened a boss fight"
+    assert abs(tr.trash_session.group_damage - 500.0) < 1e-6
+    assert tr.boss_session.group_damage == 0.0
+
+    # A death stops the trash run for a moment. It does not end a boss fight,
+    # so nothing is archived per death and the next hit resumes the same run.
+    tr.on_local_death("Kartik")
+    assert tr.in_boss_fight is False
+    assert tr.boss_session.group_damage == 0.0
+
+
 def test_a_declared_boss_engages_when_it_is_the_nearest_living_foe(monkeypatch):
     """The ordinary case is untouched: reach the boss and it engages.
 
@@ -641,11 +683,11 @@ def test_a_rift_boss_is_not_held_by_the_declared_boss_gate(monkeypatch):
     tr = DpsTracker(m)
     trash = Entity(addr=FOE, cls="ent.Foe", unit_id="Manfish_Z1D_Caster",
                    x=5.0, y=5.0, z=5.0, hp=400.0, is_foe=True)
-    far_boss = Entity(addr=BOSS, cls="ent.Foe", unit_id="Nepsilon",
+    far_boss = Entity(addr=BOSS, cls="ent.Foe", unit_id="DemonSuperElite",
                       x=200.0, y=0.0, z=0.0, hp=8000.0, is_foe=True)
     m._units = [_hero(PA), trash, far_boss]
     tr.update()
-    # now the gate is scoped away: the rift boss engages as it always did
+    # a rift boss id is never held: the hold is for dungeon bosses only
     assert tr.in_boss_fight is True
 
 
@@ -852,9 +894,9 @@ def test_hero_death_counts_without_crediting_taken():
     assert tr.last_local_death_m > 0.0             # ...but the death was seen
 
 
-def test_boss_segment_routing_and_kill_ends_fight():
+def test_boss_segment_routing_and_kill_ends_fight(monkeypatch):
+    _declare_boss(monkeypatch, "Boss_Foo")
     m = _Model()
-    m.dungeon_boss = "Boss_Foo"
     tr = DpsTracker(m)
     m._units = [_hero(PA), _foe(BOSS, uid="Boss_Foo", hp=100000.0,
                                   is_boss=True), _foe(FOE)]
@@ -1501,6 +1543,15 @@ def test_walking_away_and_returning_re_arms_on_the_next_hit():
     tr.update()
     assert tr.in_dummy_fight is True
 
+    # The game ends combat when the player leaves the yard (the radius only
+    # ends a test the game already says is over -- see
+    # test_a_dummy_test_stays_open_while_the_game_reports_combat).
+    m.combat_state_value = {"in_combat": False, "combat_start": 1.0,
+                            "combat_end": 9.0, "combat_id": 7}
+    # The end rule reads the tracker's polled state (see _track_dummy_target);
+    # the poll has its own test, so set the state the poll would have stored.
+    tr.combat_state = dict(m.combat_state_value)
+    tr._combat_poll_at = time.time()    # hold the poll off for this tick
     m._units = [_hero(PA)]                  # the dummy leaves the scan
     tr.update()
     assert tr.in_dummy_fight is False
@@ -1736,6 +1787,15 @@ def test_walking_out_of_the_radius_clears_the_meter_to_ready():
     tr.update()
     assert tr.in_dummy_fight is True
 
+    # The game ends combat when the player leaves the yard (the radius only
+    # ends a test the game already says is over -- see
+    # test_a_dummy_test_stays_open_while_the_game_reports_combat).
+    m.combat_state_value = {"in_combat": False, "combat_start": 1.0,
+                            "combat_end": 9.0, "combat_id": 7}
+    # The end rule reads the tracker's polled state (see _track_dummy_target);
+    # the poll has its own test, so set the state the poll would have stored.
+    tr.combat_state = dict(m.combat_state_value)
+    tr._combat_poll_at = time.time()    # hold the poll off for this tick
     m._units = [_hero(PA)]                  # the dummy leaves the scan
     tr.update()
     assert tr.in_dummy_fight is False
@@ -2526,11 +2586,11 @@ def test_a_numeric_server_id_on_the_kill_line_confirms_the_boss_kill(monkeypatch
     assert tr._boss_kill_pending == 0.0
 
 
-def test_stray_kill_notification_does_not_end_boss_fight_early():
+def test_stray_kill_notification_does_not_end_boss_fight_early(monkeypatch):
     """A kill notification for a trash mob (different uid) never touches the
     active boss's kill grace."""
+    _declare_boss(monkeypatch, "Boss_Foo")
     m = _Model()
-    m.dungeon_boss = "Boss_Foo"
     tr = DpsTracker(m)
     m._units = [_hero(PA),
                 _foe(BOSS, uid="Boss_Foo", hp=100000.0, is_boss=True),
@@ -2649,10 +2709,10 @@ def test_a_raw_wire_id_for_another_unit_never_confirms_the_boss_kill(monkeypatch
         assert tr._boss_kill_pending == 0.0, wire
 
 
-def test_boss_adds_segment_is_selectable_and_archives_with_boss():
+def test_boss_adds_segment_is_selectable_and_archives_with_boss(monkeypatch):
     """The boss-adds segment is selectable and archives separately with the boss."""
+    _declare_boss(monkeypatch, "Boss_Foo")
     m = _Model()
-    m.dungeon_boss = "Boss_Foo"
     tr = DpsTracker(m)
     m._units = [_hero(PA), _foe(BOSS, uid="Boss_Foo", hp=100000.0,
                                   is_boss=True), _foe(FOE)]
@@ -3028,10 +3088,11 @@ def test_foe_with_no_hero_owner_is_never_mapped():
 # --- fight-history persistence ---------------------------------------------
 
 
-def test_archived_fight_round_trips_through_disk(tmp_path):
+def test_archived_fight_round_trips_through_disk(tmp_path, monkeypatch):
     """A finished fight archives to disk and reloads with identical totals."""
     import json
 
+    _declare_boss(monkeypatch, "Boss_Foo")
     m = _Model()
     tr = DpsTracker(m)
     path = tmp_path / "dps_history.json"
@@ -7015,3 +7076,144 @@ def test_an_index_row_is_described_with_the_party_and_the_build(tmp_path):
     bare = month / "trash.json.gz"
     dps_archive.write_sessions(bare, [_party_fight("", 3000.0, party=())])
     assert "party_size" not in dps_archive.describe_file(bare)["summary"]
+
+
+# --- a won pull is a win, whatever the scene does afterwards ---------------
+
+class _BossTick:
+    """The two fields `_track_boss_target` / `_end_boss_if_over` read."""
+
+    def __init__(self, foes=None):
+        self.current_foes = dict(foes or {})
+        self.pxyz = (0.0, 0.0, 0.0)
+
+
+def _live_boss_fight(damage: float = 500.0):
+    """A tracker mid-pull on a boss that has already taken `damage`."""
+    from farever_companion.core.dps_data import PlayerParse
+
+    m = _Model()
+    tr = DpsTracker(m)
+    bs = tr.boss_session
+    bs.target_addr = BOSS
+    bs.target_name = "👑 Boss Foo"
+    bs.start_time = time.time() - 30.0
+    bs.last_event_time = time.time() - 0.5
+    p = PlayerParse(name="Kartik", is_me=True)
+    p.total_damage = damage
+    bs.players["Kartik"] = p
+    tr.in_boss_fight = True
+    return tr, bs
+
+
+def test_a_boss_gone_before_its_hp_reads_zero_still_counts_as_a_kill():
+    """The low HP read is a fact that outlives the corpse.
+
+    Live report: a fight won in the game was never saved as completed - only
+    the losses were. The kill was decided from the boss ENTITY alone, so a
+    corpse that despawned before the tick that would read hp <= 0 left the
+    pull filed as an unfinished one. The lowest HP the pull read is latched on
+    the session, so that same read still decides the kill once the entity is
+    gone - no kill is invented, only a reading already taken is kept.
+    """
+    tr, bs = _live_boss_fight()
+    now = time.time()
+
+    # One scan still sees the boss at 0 HP (the corpse is on the floor). The
+    # read is latched here, and the fight stays open this tick because the boss
+    # is the foe being tracked and nothing has ended it yet.
+    tr._track_boss_target(_BossTick({BOSS: (0.0, "Boss_Foo", True, False,
+                                            0.0, 0.0, 0.0)}), now)
+    assert bs.target_hp_low == 0.0
+
+    # ...and now the corpse is gone: the scene holds no boss at all.
+    tr._end_boss_if_over(_BossTick({}), now + 0.2)
+
+    assert tr.in_boss_fight is False
+    boss_runs = [s for s in tr.history if s.kind == "boss"]
+    assert boss_runs, "the won pull was never archived"
+    last = boss_runs[-1]
+    assert last.boss_killed is True
+    assert last.outcome == "win"
+    assert "(Boss Defeated)" in last.name
+
+
+def test_a_won_pull_is_saved_as_a_win_with_its_own_reason(tmp_path):
+    """The saved result says win, and the pull that ended without it says loss.
+
+    The archive used to write the outcome only through `boss_killed`, so a pull
+    whose kill was read but whose flag had not been set was written in the
+    failure shape. `outcome` is now a saved word, and the reason names the win.
+    """
+    from farever_companion.core.dps_data import _session_from_dict, _session_to_dict
+    from farever_companion.core import dps_archive
+
+    tr, bs = _live_boss_fight()
+    tr._history_dir = tmp_path                      # persist() writes here
+    now = time.time()
+    tr._track_boss_target(_BossTick({BOSS: (0.0, "Boss_Foo", True, False,
+                                            0.0, 0.0, 0.0)}), now)
+    tr._end_boss_if_over(_BossTick({}), now + 0.2)
+
+    won = next(s for s in tr.history if s.kind == "boss")
+    payload = _session_to_dict(won)
+    assert payload["boss_killed"] is True
+    # One truth in the file (`boss_killed`), the word derived from it on load.
+    back = _session_from_dict(payload)
+    assert back.boss_killed is True and back.outcome == "win"
+
+    written = list(tmp_path.rglob("*.json.gz"))
+    assert written, "the won pull reached no file"
+    saved = dps_archive.read_sessions(written[0])
+    assert any(s.boss_killed and s.outcome == "win" for s in saved)
+
+    # The other half of the same rule: a pull that ends with no kill evidence
+    # is still saved as a loss, with the plain reason - nothing was relabelled.
+    tr2, _bs2 = _live_boss_fight()
+    tr2._end_boss_if_over(_BossTick({}), time.time() + 10.0)   # idle arm
+    lost = [s for s in tr2.history if s.kind == "boss"][-1]
+    assert lost.boss_killed is False
+    assert lost.outcome == "loss"
+    assert "(Boss Fight)" in lost.name
+
+
+def test_a_death_line_after_the_pull_is_filed_corrects_it_to_a_win(monkeypatch):
+    """The just-ended boss window: a late death line fixes the filed pull.
+
+    The end arm can fire before the bridge's `onDie` line lands, and the old
+    guard dropped the line because the fight was no longer live - so a won
+    pull stayed saved as a loss. The line that names the boss that just ended
+    now corrects that pull's record, reason included.
+    """
+    _declare_boss(monkeypatch, "Boss_Foo")
+    m = _Model()
+    m.dungeon_boss = "Boss_Foo"
+    tr = DpsTracker(m)
+    logs: list[str] = []
+    tr.log_line = logs.append
+    m._units = [_hero(PA), _foe(BOSS, uid="Boss_Foo", hp=1000.0, is_boss=True)]
+    tr.update()
+    m.damage.push(DamageEvent(amount=500.0, skill="Meteor",
+                              source_addr=PA, target_addr=BOSS,
+                              t=time.time()))
+    tr.update()
+    assert tr.in_boss_fight is True
+
+    # The boss leaves the scene and the pull is filed - as a loss, because
+    # nothing has said it died yet.
+    m._units = [_hero(PA)]
+    tr.boss_session.last_event_time = time.time() - 20.0
+    tr._boss_last_seen = time.time() - 20.0
+    tr.update()
+    assert tr.in_boss_fight is False
+    filed = [s for s in tr.history if s.kind == "boss"][-1]
+    assert filed.boss_killed is False and filed.outcome == "loss"
+
+    # The death line lands a tick later, inside the just-ended window.
+    m.damage.push(DamageEvent(amount=0.0, kill=True, target_name="Boss_Foo",
+                              t=time.time()))
+    tr.update()
+    assert filed.boss_killed is True
+    assert filed.outcome == "win"
+    assert "(Boss Defeated)" in filed.name
+    assert any("death-line-late" in line for line in logs), logs

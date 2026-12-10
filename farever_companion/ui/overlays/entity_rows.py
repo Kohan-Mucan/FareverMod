@@ -11,6 +11,7 @@ the value never repeats the height and the two cannot disagree.
 """
 from __future__ import annotations
 
+import html
 import math
 import re
 from dataclasses import dataclass
@@ -58,6 +59,21 @@ ARROW_WIDTH = 8
 ARROW_GAP = 4
 # The arrow tip's inset from the column's right edge.
 ARROW_INSET = 3
+
+
+# Markup a row's name/sub can carry (the rift card's `<font>` line): a tag
+# opens with `<` + a letter, so a name that merely holds `<` ("Yet'Iri <3")
+# stays text and is never swallowed as a tag.
+_MARKUP_TAG_RE = re.compile(r"</?[A-Za-z][^>]*>")
+_MARKUP_BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+
+
+def _markup_as_plain(markup: str) -> str:
+    """`markup` as the plain text it renders: tags gone, `<br>` a newline,
+    entities (`&nbsp;`) as the characters they stand for."""
+    text = _MARKUP_BR_RE.sub("\n", markup)
+    text = _MARKUP_TAG_RE.sub("", text)
+    return html.unescape(text)
 
 
 def height_font(px: int | None = None) -> QtGui.QFont:
@@ -513,23 +529,26 @@ class _EntityRow(QtWidgets.QFrame):
         """The height `lab`'s text needs when wrapped at its width.
 
         A label carrying markup (the rift card's coloured label) must be
-        measured as HTML: `fontMetrics.boundingRect` treats the tags as
-        words, so the rift row measured TWICE its real height and the card
-        spread the name over a huge empty box. `QTextDocument` is the
-        measurement the label itself will do.
+        measured as the WORDS it renders, never as its tags: raw
+        `fontMetrics.boundingRect` treats `<font color=…>` as words, so the
+        rift row measured TWICE its real height and the card spread the name
+        over a huge empty box.
+
+        It used to answer that with a new `QTextDocument` per label per
+        refresh (every 350 ms, ~50k documents in one 5-hour session). The
+        2026-12-12 17:33 run.log crash faulted on that very allocation
+        (`QtGui.QTextDocument()`), so the markup is reduced to its plain
+        text and measured with the label's own metrics. The height depends
+        on the words and the width only — the colours cost nothing — so the
+        row keeps the height it always had, without the document.
         """
         text = lab.text()
         if not text:
             return 0
-        if "<" in text:
-            doc = QtGui.QTextDocument()
-            # the document's default 4px margin is not part of the label's
-            # text height; without this the row grew by 8px of nothing
-            doc.setDocumentMargin(0)
-            doc.setDefaultFont(lab.font())
-            doc.setTextWidth(lab.width())
-            doc.setHtml(text)
-            return int(math.ceil(doc.size().height()))
+        if _MARKUP_TAG_RE.search(text):
+            text = _markup_as_plain(text)
+            if not text:
+                return 0
         fm = lab.fontMetrics()
         return fm.boundingRect(QtCore.QRect(0, 0, lab.width(), 10_000),
                                QtCore.Qt.TextWordWrap, text).height()

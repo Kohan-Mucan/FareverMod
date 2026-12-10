@@ -126,6 +126,16 @@ class TrackerHostMixin:
         return self._tracker is not None and key is not None \
             and self._tracker.is_tracked(kind, key)
 
+    def _is_tracked_instance(self, kind: str, key: str | None, addr=None) -> bool:
+        """True when this live instance is the one the needle follows."""
+        if self._tracker is None or key is None:
+            return False
+        fn = getattr(self._tracker, "is_tracked_instance", None)
+        if fn is not None:
+            return fn(kind, key, addr)
+        return self._is_tracked(kind, key)
+
+
 
 class OverlayWindow(QtWidgets.QWidget):
     """Subclass and fill `self.content` (a QVBoxLayout)."""

@@ -94,18 +94,14 @@ def gear_slots() -> list[str]:
     return out
 
 
-# The game's OWN equipment slots, in the order its content array holds them —
-# the itemType sheet's `Slot_*` rows, which is also the order the game's own
-# equipment UI uses. Verified against a live read (2026-09-15): every filled row
-# of a real character landed on its game slot (0/1 weapons, 2 offhand, 3 head,
-# 4 neck, 7 back, 12/14 fingers, 13 trinket, 21 consumable 4, 29 mount), which
-# is what lets a slot the game reports as EMPTY still be named — a shield goes
-# in index 2, and an unnamed index told the reader nothing.
-#
-# The sheet's trailing `Slot_None` is a sentinel AFTER the real slots, so the
-# array is 30 long and index 30 means "no slot".
+# The game's OWN equipment slots, in the order its content array holds them.
+# A later patch put `Slot_WeaponTemporary` at index 2, so offhand onward sits
+# one place later than the first live read. This is the ORDER of the game's
+# array, not a choice. The trailing `Slot_None` is a sentinel after the real
+# slots, so index 31 means "no slot". Detail: docs/GAME_NOTES.md.
 _EQUIP_SLOTS = (
-    "Slot_Weapon1", "Slot_Weapon2", "Slot_OffhandWeapon", "Slot_Head",
+    "Slot_Weapon1", "Slot_Weapon2", "Slot_WeaponTemporary",
+    "Slot_OffhandWeapon", "Slot_Head",
     "Slot_Neck", "Slot_Shoulders", "Slot_Chest", "Slot_Back", "Slot_Hands",
     "Slot_Waist", "Slot_Legs", "Slot_Feet", "Slot_FingerLeft",
     "Slot_Trinket", "Slot_FingerRight", "Slot_JobTool", "Slot_Pickaxe",
@@ -117,6 +113,7 @@ _EQUIP_SLOTS = (
 
 _EQUIP_SLOT_LABELS = {
     "Slot_Weapon1": "Weapon 1", "Slot_Weapon2": "Weapon 2",
+    "Slot_WeaponTemporary": "Temp Weapon",
     "Slot_OffhandWeapon": "Offhand", "Slot_Head": "Head",
     "Slot_Neck": "Neck", "Slot_Shoulders": "Shoulders",
     "Slot_Chest": "Chest", "Slot_Back": "Back", "Slot_Hands": "Hands",
@@ -138,7 +135,7 @@ def equip_slots() -> list[str]:
 
     Read from the bundled itemType sheet when it is reachable (so a patch that
     reorders or adds slots is picked up from the data), else the constant above
-    — the same 30 names either way."""
+    — the same 31 names either way."""
     try:
         from .. import cdb
         ids = [str(r.get("id") or "") for r in cdb.lines("itemType")]
@@ -165,6 +162,19 @@ def is_bag_slot(index: int | None) -> bool:
     return 0 <= i < len(slots) and slots[i].startswith("Slot_Bag")
 
 
+def is_temp_slot(index: int | None) -> bool:
+    """True for the sheet's `Slot_WeaponTemporary`, which has no doll tile.
+
+    The Weapons card draws the three worn weapon slots. This one stays in
+    `equip_slots()`, so a live row that reports it reads "Temp Weapon"."""
+    slots = equip_slots()
+    try:
+        i = int(index)                       # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return 0 <= i < len(slots) and slots[i] == "Slot_WeaponTemporary"
+
+
 _TWO_HANDED_TYPES = frozenset({
     "greatsword", "staff", "greataxe", "great_axe", "greathammer",
     "polearm", "bow", "crossbow", "spear", "scythe", "heavybow",
@@ -173,22 +183,13 @@ _TWO_HANDED_TYPES = frozenset({
 
 def is_two_handed(item_id: str | None) -> bool:
     """Best-effort: True when `item_id` looks like a weapon that takes BOTH
-    hands (2026-09-26).
+    hands.
 
-    Best-effort is the operative word, and it is why the Player Inspect doll
-    does NOT use this (it draws an empty off-hand dim instead, 2026-09-26).
-    Most weapon rows carry no `hands` flag at all, so this falls back to
-    reading the type name — and a type-name guess that is wrong dims or locks
-    a slot for a hero who is holding something perfectly one-handed. On this
-    page it only decides whether the loadout PLANNER will offer an off-hand,
-    where being wrong costs a click the planner refuses; on a page that merely
-    reports live state it costs trust in every other number on the page.
-
-    Lives here, in the data layer, rather than in the Items page's picker
-    dialog: it is a property of the sheet, and asking a page to import another
-    page's dialog to learn it would be a cycle waiting to happen.
-    `items.loadout_weapons.is_2h_weapon` re-exports this name, so the Items page's call
-    sites did not move.
+    Most weapon rows carry no `hands` flag, so this falls back to the type
+    name. That guess is only safe for the loadout PLANNER's off-hand offer,
+    not for Player Inspect; the doll draws an empty off-hand dim instead.
+    Lives in the data layer because it is a sheet property;
+    `items.loadout_weapons.is_2h_weapon` re-exports it.
     """
     if not item_id:
         return False
