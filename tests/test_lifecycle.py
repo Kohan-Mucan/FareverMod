@@ -490,7 +490,7 @@ def test_the_scan_only_sees_activity_objects():
 def test_the_gate_never_raises_on_a_detached_process():
     s = _gate_scene(_BoomHl(), _GateProc())
     assert s.instance_flags(0x1234) == (False, False)
-def test_a_pvp_event_activity_entity_is_detected_as_an_event_zone():
+def test_a_pve_flag_run_event_activity_entity_is_detected_as_an_event_zone():
     """Z4_Event (Snowflakes Realms) has no mainActivity: its activity is an
     `st.activity.Snowball` placed in GameLayer.entities (live 2026-12-18)."""
     snow = BASE + 0x3000

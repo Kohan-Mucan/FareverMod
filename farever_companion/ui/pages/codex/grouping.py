@@ -40,10 +40,10 @@ class CodexGroupingMixin:
         the dungeon for Bosses, and the raw type bucket for the Z0 Others
         rows. Cash-shop / early-access items group under one general 'Shop'
         family; group-less entries fall back to the raw type."""
-        if collection_z0 or rid == "Pets":
+        if rid in ("Mounts", "Gliders") or collection_z0 or rid == "Pets":
             if codex.is_shop_item(item):
                 return "Shop"
-            if collection_z0:
+            if rid in ("Mounts", "Gliders") or collection_z0:
                 return (item.get("group") or item.get("type") or "").strip()
             return item.get("type") or ""
         return item.get("type") or ""
@@ -85,7 +85,8 @@ class CodexGroupingMixin:
                 if _ok(it, g):
                     counts[g] += 1
         else:
-            for it in codex.units_by_region("Z0"):
+            rid = {"mounts": "Mounts", "gliders": "Gliders"}.get(sub_tag, "Z0")
+            for it in codex.units_by_region(rid):
                 if not self._codex_collection_ok(it, sub_tag):
                     continue
                 g = "Shop" if codex.is_shop_item(it) else (it.get("group") or "").strip()

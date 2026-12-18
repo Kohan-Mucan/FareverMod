@@ -425,19 +425,55 @@ def humanize(raw: str | None) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+@lru_cache(maxsize=1)
+def _activity_names() -> dict[str, str]:
+    """Activity base id (lower-case) -> readable activity name."""
+    out: dict[str, str] = {}
+    try:
+        from ..geo import activities as geo_activities
+        for a in geo_activities.load_activities():
+            if a.id:
+                out[a.id.casefold()] = a.name
+    except Exception:
+        pass
+    return out
+
+
+def _activity_name_for(raw: str | None) -> tuple[str | None, str]:
+    """(activity name, base id) for a chest/orb id, or (None, '')."""
+    if not raw:
+        return None, ""
+    try:
+        from ..core.chest_orb_groups import activity_base_id
+        base = activity_base_id(str(raw))
+    except Exception:
+        return None, ""
+    if not base:
+        return None, ""
+    return _activity_names().get(base.casefold()), base
+
+
 def goldorb_label(raw: str | None) -> str:
     """Name of a goldorb's event, with the underscores dropped:
     'W1_Siagarta_TimerCollectRun_14_Orb_3' -> 'TimerCollectRun 14 Orb 3', and
     a chain's start orb -> 'TimerCollectRun 14'.
 
-    These ids have no display name in the game data, so the id itself is the
-    name (a wording the user picked over a spaced-out rebuild). The event
-    token onward is kept; the zone/world prefix and the start marker are
-    dropped. A value that already reads as words is returned unchanged, so a
-    saved track keeps its label."""
+    When the base id matches a world activity, its readable name is used
+    instead: 'W1_Siagarta_TimerCollectRun_14_Orb_3' -> 'Ride the Spark Stick
+    Orb 3', and a chain's start orb -> 'Ride the Spark Stick'. Otherwise the
+    old id-based label is kept. A value that already reads as words is
+    returned unchanged, so a saved track keeps its label."""
     if not raw:
         return ""
     text = str(raw)
+    act_name, _base = _activity_name_for(text)
+    if act_name:
+        if re.search(r"(?i)_startorb(?:_\d+)?$|_start(?:_\d+)?$", text):
+            return act_name
+        m = re.search(r"(?i)_orb(?:_(\d+))?$", text)
+        if m:
+            return f"{act_name} Orb {m.group(1)}" if m.group(1) else f"{act_name} Orb"
+        return act_name
     parts = text.split("_")
     idx = next((i for i, p in enumerate(parts)
                 if re.fullmatch(r"(?i)timercollectrun|chestorb", p)), None)
@@ -541,6 +577,11 @@ def chest_label(chest_id: str | None, loot_table: str | None = None) -> str:
 
     if not raw:
         return "Chest"
+
+    # Activity-named chests use the readable world-activity name.
+    act_name, _base = _activity_name_for(chest_id)
+    if act_name:
+        return act_name
 
     # 1. Strip technical prefixes using regex to avoid 'len' unresolved reference
     # Pattern: Z1_World_Greenlands_... -> ...

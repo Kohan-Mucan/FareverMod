@@ -138,6 +138,9 @@ onto the DPS tab's bottom row)."""
              getattr(self.s, "minimap_last_death", False),
              lambda on: (self._set("minimap_last_death", on),
                          self._touch_minimap())),
+            ("minimap_activities", "Quests",
+             bool(getattr(self.s, "minimap_activities", False)),
+             lambda on: self._set_minimap_layer("minimap_activities", on)),
             ("minimap_hide_collected", "Hide Collected", self.s.minimap_hide_collected,
              self._set_minimap_hide_collected),
             ("minimap_limit_by_zone", "Limit Range (400m)", self.s.minimap_limit_by_zone,
@@ -529,8 +532,6 @@ onto the DPS tab's bottom row)."""
             ("entity_bare", "Borderless", self.s.entity_bare, self._set_entity_bare),
             ("entity_transparent", "Transparent", getattr(self.s, "entity_transparent", False), self._set_entity_transparent),
             ("show_compass", "Compass Needle", self.s.show_compass, self._set_show_compass),
-            ("gather_assist", "Gather Assist",
-             getattr(self.s, "gather_assist", False), self._set_gather_assist),
             ("auto_select_next_collectible", "Auto-Track Next", self.s.auto_select_next_collectible,
              lambda on: self._set("auto_select_next_collectible", on)),
             ("limit_by_zone", "Limit by Zone", self.s.limit_by_zone,
@@ -547,6 +548,9 @@ onto the DPS tab's bottom row)."""
              lambda on: self._set("entity_show_rift", on)),
             ("show_loot", "Loot", bool(getattr(self.s, "show_loot", True)),
              lambda on: self._set("show_loot", on)),
+            ("show_activities", "Quests",
+             bool(getattr(self.s, "show_activities", False)),
+             lambda on: self._set("show_activities", on)),
             # Last death as a HUD row: the corpse spot the minimap's red
             # skull marks, off by default on both surfaces.
             ("entity_last_death", "Last Death",
@@ -617,12 +621,13 @@ onto the DPS tab's bottom row)."""
         limits_grid.setVerticalSpacing(4)
 
         limits_steppers = [
-            ("enemy_count", "Enemies", 1, 30, 1),
-            ("chest_count", "Chests", 1, 30, 1),
-            ("gatherable_count", "Gatherables", 1, 30, 1),
-            ("companion_count", "Companions", 1, 30, 1),
-            ("group_count", "Players", 1, 30, 1),
-            ("orb_count", "Orbs", 1, 30, 1),
+            ("enemy_count", "Enemies", 1, 20, 1),
+            ("chest_count", "Chests", 1, 20, 1),
+            ("gatherable_count", "Gatherables", 1, 20, 1),
+            ("companion_count", "Companions", 1, 20, 1),
+            ("group_count", "Players", 1, 20, 1),
+            ("orb_count", "Orbs", 1, 20, 1),
+            ("activity_count", "Quests", 1, 20, 1),
         ]
         for i, (attr, label, lo, hi, step) in enumerate(limits_steppers):
             st = C.Stepper(int(getattr(self.s, attr)), lo, hi, step)
@@ -747,29 +752,6 @@ onto the DPS tab's bottom row)."""
                         and tracker.s.track_kind and tracker.s.track_id):
                     tracker._start()
             else:
-                tracker.clear(reason="settings")
-        except Exception:
-            pass
-
-    def _set_gather_assist(self, on: bool) -> None:
-        """Start/stop the gatherable harvest loop (Entity HUD → Gather Assist).
-
-        The loop IS a tracker target (`GATHER_NEXT`), not a passive flag, so
-        this starts it the way a HUD row click would; clearing the target
-        turns it off, and the switch follows (`TrackController.track`).
-        With no model attached (game closed) only the setting changes -
-        `TrackController.set_model` picks it up on attach.
-        """
-        self._set("gather_assist", on)
-        mgr = getattr(self, "overlay_mgr", None)
-        tracker = getattr(mgr, "tracker", None) if mgr is not None else None
-        if tracker is None:
-            return
-        from ....ui.tracker import GATHER_NEXT
-        try:
-            if on:
-                tracker.track("gather", GATHER_NEXT)
-            elif getattr(tracker.s, "track_id", "") == GATHER_NEXT:
                 tracker.clear(reason="settings")
         except Exception:
             pass

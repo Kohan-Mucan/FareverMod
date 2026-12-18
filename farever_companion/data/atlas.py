@@ -66,7 +66,11 @@ def data():
             target_cats.update(["enemies", "units", "unit", "enemy"])
         if cat.startswith("dungeon"):
             target_cats.update(["dungeons", "dungeon", "enemies", "units", "unit"])
-        if cat.startswith("collection"):
+        if cat.startswith("collection_pets") or cat.startswith("pets") or cat in ("pets", "pet"):
+            # Pets are a Collection sub-sheet (split like Enemies_z*) but stay
+            # reachable from the units/collection lookups for older callers.
+            target_cats.update(["pets", "pet", "collection", "units", "unit"])
+        elif cat.startswith("collection"):
             target_cats.update(["collection", "units", "unit"])
         if cat.startswith("item"):
             target_cats.update(["items", "item"])
@@ -105,7 +109,7 @@ def data():
                 
     # 3. Merge atlas JSON files found in the atlas directory (Highest priority - Dev overrides).
     if atlas_dir.exists():
-        _CATS = ("enemies", "items", "skills", "collection", "minimap", "dungeons", "units")
+        _CATS = ("enemies", "items", "skills", "collection", "pets", "minimap", "dungeons", "units")
         sheet_files = [
             p for p in atlas_dir.glob("atlas_*.json")
             if "index" not in p.name
@@ -141,6 +145,8 @@ SHEET_MAP = {
     "dungeons": "dungeons",
     "dungeon": "dungeons",
     "collection": "collection",
+    "pets": "pets",
+    "pet": "pets",
     "minimap": "minimap",
     "map": "minimap",
     "map_icons": "minimap",
@@ -186,9 +192,9 @@ def find_entry(category: str | None, entry_id: str):
         res = _lookup(all_data.get(cat))
         if res:
             return res
-        # Unit-family fallback (enemies / collection / dungeons)
-        if cat in ("units", "enemies", "collection", "dungeons", "unit", "enemy"):
-            for fallback in ("units", "enemies", "collection", "dungeons"):
+        # Unit-family fallback (enemies / collection / pets / dungeons)
+        if cat in ("units", "enemies", "collection", "pets", "dungeons", "unit", "enemy"):
+            for fallback in ("units", "enemies", "collection", "pets", "dungeons"):
                 res = _lookup(all_data.get(fallback))
                 if res:
                     return res

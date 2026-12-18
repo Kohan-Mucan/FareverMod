@@ -4128,7 +4128,9 @@ def test_scanned_shop_sales_record_seller_and_price_without_a_currency():
     rumi = sellers[1]
     assert not rumi.get("cost"), rumi
     assert rumi.get("shop_price") == 20, rumi
-    assert rumi.get("locs") == ["Saligos"], rumi
+    assert rumi.get("locs") == ["Navelin", "Tyrna", "Lower Ramburg",
+                                "Saligos"], rumi
+    assert rumi.get("n_locs") == 4, rumi
     assert rumi.get("source_id") == "Riftstalker_Intendant", rumi
     rows = {r["source"]: r for r in sources.merge_drops("HM_Demon_Cache_35")}
     assert rows["Rumi, Demon Huntress"]["shop_price"] == 20
@@ -4147,7 +4149,11 @@ def test_scanned_shop_sales_record_seller_and_price_without_a_currency():
         assert not stock[0].get("cost"), (iid, stock)
         assert sources.vendor_charge(stock[0]) == 10000, (iid, stock)
         assert stock[0]["locs"] == [
-            "Z4_Almaz_HUB (Saligos) | (1448.8,-1442.0)"], (iid, stock)
+            "Z1_Primevalley_Hub (Navelin) | (-332.8,1459.8)",
+            "Z2_Azuram_Hub (Tyrna) | (1305.8,117.9)",
+            "Z3_CrimsonIsland_South (Lower Ramburg) | (582.2,-84.9)",
+            "Z4_Almaz_HUB (Saligos) | (1448.8,-1442.0)",
+        ], (iid, stock)
 
     # Mira's sigil was unreleased with no seller before the live scans.
     assert sources.has_drops("DemonSigil_Rogue_Vampiric_Mark")
@@ -4189,12 +4195,15 @@ def test_scanned_shop_sales_record_seller_and_price_without_a_currency():
         assert r["source_id"] == "Pilgrim_Intendant", (iid, r)
         assert not r.get("cost"), (iid, r)
         assert r["shop_price"] == price, (iid, r)
-        assert r["locs"] == ["Lower Ramburg"], (iid, r)
+        assert r["locs"] == ["Navelin", "Tyrna", "Lower Ramburg",
+                             "Saligos"], (iid, r)
+        assert r["n_locs"] == 4, (iid, r)
         stock = [s for s in sources.vendor_stock_for(iid)
                  if s["vendor"] == "Nelly Xyr"]
         assert len(stock) == 1, (iid, stock)
         assert not stock[0].get("cost"), (iid, stock)
         assert stock[0]["price"] == price, (iid, stock)
+        assert len(stock[0]["locs"]) == 4, (iid, stock)
         assert sources.vendor_charge(stock[0]) == price, (iid, stock)
 
     # Major Frostbite (MountIdle scan, 2026-12-18): the Z4 event vendor.

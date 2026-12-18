@@ -584,13 +584,18 @@ class DungeonOverlay(DungeonRenderMixin, DungeonLootMixin, TrackerHostMixin,
             d = f.dist2d(xyz[0], xyz[1])
             disp_name, iid = catalog.resolve_food_info(f.name)
             dz = level_dz(f.z, xyz[2])
+            pos_key = f"{f.x:.1f},{f.y:.1f},{f.z:.1f}|{disp_name}"
+            _it = getattr(self, "_is_tracked", None)
+            tracked = bool(_it and _it("food", pos_key))
+            _tr = getattr(self, "_track", None)
             common = dict(
                 accent="#FB923C", name=disp_name, name_color="#FDBA74",
                 value=dist_text(
                     d,
                     side_bearing(hud_view_phi(self, xyz),
                                  xyz[0], xyz[1], f.x, f.y)),
-                level_dz=dz,
+                level_dz=dz, bold=tracked, highlight=tracked,
+                cb=(lambda k=pos_key: _tr("food", k)) if _tr else None,
                 key=("food", getattr(f, "addr", None)))
             specs.append(RowSpec("item", iid, **common))
         return specs or None

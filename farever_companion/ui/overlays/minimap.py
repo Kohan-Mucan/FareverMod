@@ -22,10 +22,11 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from .. import theme
 from ..overlay_base import OverlayWindow
 from ... import constants as C
+from ...config.store import dev_launch
 from ...core import chest_resolver, game_state
-from ...core.scene import is_discovered_beacon
+from ...core.scene import is_discovered_beacon, is_picked
 from ...data import icons, names, units as udata
-from ...geo import nav, orbs as geo_orbs, zones as geo_zones, gatherables as geo_gatherables, pois as geo_pois
+from ...geo import activities as geo_activities, nav, orbs as geo_orbs, zones as geo_zones, gatherables as geo_gatherables, pois as geo_pois
 from . import minimap_render as render
 from .last_death import LastDeathMixin
 from ..tracker import is_goldorb_track_key
@@ -38,10 +39,11 @@ PAN_RELEASE_DIST = 0.5
 
 
 class _Canvas(LastDeathMixin, QtWidgets.QWidget):
-    def __init__(self, model, settings):
+    def __init__(self, model, settings, zone_only: bool = False):
         super().__init__()
         self.model = model
         self.s = settings
+        self._zone_only = bool(zone_only)
         self.setMinimumSize(220, 220)
         self._pois: list[tuple] = []      # (x, y, z, kind, label, id)
         self._px = self._py = self._pz = 0.0
@@ -56,6 +58,10 @@ class _Canvas(LastDeathMixin, QtWidgets.QWidget):
         self._tracking_pan = False  # True when pan was set by pan_to() (tracker)
         self._coord_str = ""
         self._zone_name = ""
+        self._pve_flag_run_team_by_poi: dict[str, str] = {}
+        self._pve_flag_run_flag_by_poi: dict[str, bool] = {}
+        self._pve_flag_run_my_flag: str | None = None   # banner icon we carry
+        self._pve_flag_run_buffs: list[str] = []        # our buff icon ids
 
     def set_model(self, model) -> None:
         self.model = model
@@ -174,6 +180,9 @@ class _Canvas(LastDeathMixin, QtWidgets.QWidget):
         pois.append((x, y, z, kind, label, poi_id))
         return True
 
+    def _collect_pve_flag_run(self, pois):
+        render.collect_pve_flag_run(self, pois)
+
     def refresh(self):
         if self.model is None or not self.window().isVisible():
             self._pois = []
@@ -186,7 +195,23 @@ class _Canvas(LastDeathMixin, QtWidgets.QWidget):
             self._pois = []; self.update(); return
 
         pois, s = [], self.s
+        in_pve_flag_run = game_state.in_pve_flag_run_zone(self.model)
+        self._pve_flag_run_team_by_poi = {}
+        self._pve_flag_run_flag_by_poi = {}
+        self._pve_flag_run_my_flag = None
+        self._pve_flag_run_buffs = []
         here = (self._px, self._py, self._pz)   # every "nearest ..." query below
+        if self._zone_only:
+            # Dedicated PVE Flag Run map: only the CTF markers and team
+            # players, never the open-world POI layers.
+            self._zone_name = "PVE Flag Run"
+            self._done_ids = set()
+            self._collect_pve_flag_run(pois)
+            pois.sort(key=lambda p: math.hypot(p[0] - self._px, p[1] - self._py),
+                      reverse=True)
+            self._pois = pois
+            self.update()
+            return
         limit_z = getattr(s, "minimap_limit_by_zone", False)
         p_zone = geo_zones.resolve_zone(*here) if limit_z else None
         p_area = geo_zones.get_area_id(p_zone) if p_zone else None
@@ -286,11 +311,18 @@ class _Canvas(LastDeathMixin, QtWidgets.QWidget):
                 if (show_s and is_spark) or (show_e and e.unit_id not in hidden):
                     kind = "spark_enemy" if (show_s and is_spark) else "enemy"
                     self._add_poi(pois, e.x, e.y, e.z, kind, e.unit_id or "?", f"e{e.addr}")
-        if getattr(s, "minimap_players", True):
-            for e, _d in self.model.nearest_group_members(here, n=20, max_dist=max_d, use_2d=True):
-                if e.addr != self.model.player_addr:
-                    h_cls = (getattr(e, "hero_class", None) or udata.resolve_hero_class(e.cls, e.unit_id) or "warrior").lower()
-                    self._add_poi(pois, e.x, e.y, e.z, f"hero_{h_cls}", e.unit_id or "?", f"hero{e.addr}")
+        # PVE Flag Run zone: team players and event markers only. The map
+        # shows every player in the zone, with no cap and no distance limit.
+        if in_pve_flag_run:
+            self._collect_pve_flag_run(pois)
+        elif getattr(s, "minimap_players", True):
+            for e, _d in self.model.nearest_group_members(
+                    here, n=20, max_dist=max_d, use_2d=True):
+                if e.addr == self.model.player_addr:
+                    continue
+                h_cls = (getattr(e, "hero_class", None) or udata.resolve_hero_class(e.cls, e.unit_id) or "warrior").lower()
+                self._add_poi(pois, e.x, e.y, e.z, f"hero_{h_cls}",
+                              e.unit_id or "?", f"hero{e.addr}")
         if getattr(s, "minimap_companions", True):
             c_dist = float(s.show_companions_debug) if isinstance(getattr(s, "show_companions_debug", False), (int, float)) else (250.0 if not getattr(s, "show_companions_debug", False) else max_d)
             hide_comps = set(s.get_companion_hidden_units(profile))
@@ -405,6 +437,9 @@ class _Canvas(LastDeathMixin, QtWidgets.QWidget):
                                       names.goldorb_label(e.elem_id), e.elem_id,
                                       max_dist=max_d)
 
+        # 5b. World-map quests (undone activities) - optional radar layer
+        render.collect_activities(self, pois, p_area)
+
         # 6. Dungeons / Rifts (Static only)
         _zid = geo_zones.resolve_zone(self._px, self._py, self._pz)
         _zname = names.zone_name(_zid) if _zid else ""
@@ -480,11 +515,26 @@ class _Canvas(LastDeathMixin, QtWidgets.QWidget):
                         kind, poi_id = "enemy", f"e{e.addr}"
                     if not any(p[5] == poi_id for p in pois):
                         self._add_poi(pois, e.x, e.y, e.z, kind, e.unit_id or "?", poi_id)
-            elif tk in ("pos", "checkpoint", "chest_orb") and tid:
+            elif tk in ("pos", "food", "checkpoint", "chest_orb", "activity") and tid:
                 # A tracked goldorb keeps its pin (and the ring + compass
                 # line) even when the element is out of scene range or already
                 # taken: the tracked key is the only copy left.
                 tx, ty, tz, lbl, poi_id = render.tracked_pos_poi(tid)
+                if tk == "activity" and "|" in str(tid):
+                    aid = str(tid).rsplit("|", 1)[-1]
+                    orb = None
+                    if self._tracker is not None:
+                        try:
+                            orb = self._tracker._activity_live_orb(tid)
+                        except Exception:
+                            orb = None
+                    if orb is not None:
+                        tx, ty, tz, onum = orb
+                        lbl = (f"{lbl} · Orb {onum}"
+                               if onum is not None else lbl)
+                        poi_id = "activity_live|" + aid
+                        pois[:] = [p for p in pois
+                                   if not (p[3] == "activity" and p[5] == aid)]
                 if not any(abs(p[0] - tx) < 0.5 and abs(p[1] - ty) < 0.5 for p in pois):
                     pois.append((tx, ty, tz, tk, lbl or ("Goldorb" if tk in ("checkpoint", "chest_orb") else "Waypoint"), poi_id))
             elif tk == "chest" and tid and is_goldorb_track_key(tid):
@@ -663,9 +713,25 @@ class _Canvas(LastDeathMixin, QtWidgets.QWidget):
                     sz = int(sz * 0.9)
             if is_wp:
                 sz += 1
+            if kind.startswith("pve_flag_run_"):
+                # Event markers are many (snow piles, bonus pickups): keep
+                # them smaller so the map does not fill with icons.
+                if kind in ("pve_flag_run_flag_red", "pve_flag_run_flag_blue"):
+                    sz = max(10, int(sz * 0.8))
+                else:
+                    sz = max(8, int(sz * 0.6))
 
-            pm = render.poi_pixmap(self, orig_kind, label, sz, done, tracked=tracked,
-                                   poi_id=poi_id) if (self.s.minimap_icons or (render.USE_HERO_SVGS and orig_kind.startswith("hero_"))) else None
+            pve_flag_run_team = (self._pve_flag_run_team_by_poi.get(poi_id)
+                        if kind == "hero" else None)
+            if pve_flag_run_team:
+                # PVE Flag Run players: the person glyph tinted in the team colour,
+                # with a flag badge when they hold the enemy flag.
+                pm = render.pve_flag_run_player_pixmap(
+                    pve_flag_run_team, sz,
+                    has_flag=bool(self._pve_flag_run_flag_by_poi.get(poi_id)))
+            else:
+                pm = render.poi_pixmap(self, orig_kind, label, sz, done, tracked=tracked,
+                                       poi_id=poi_id) if (self.s.minimap_icons or (render.USE_HERO_SVGS and orig_kind.startswith("hero_"))) else None
 
             # Base radius for ground circle/dot
             rad = (5 if edge else 6) if kind == "hero" else (3 if edge else 4)
@@ -694,7 +760,12 @@ class _Canvas(LastDeathMixin, QtWidgets.QWidget):
                     render.draw_undiscovered_ring(
                         p, sx, sy, (pm.width() / 2) + 3)
             else:
-                col = QtGui.QColor(theme.HERO.get(hero_class, theme.TEXT)) if kind == "hero" and hero_class else QtGui.QColor(theme.KIND_COLOR.get(kind, theme.TEXT))
+                if pve_flag_run_team:
+                    col = QtGui.QColor("#ef4444" if pve_flag_run_team == "red" else theme.BLUE)
+                elif kind == "hero" and hero_class:
+                    col = QtGui.QColor(theme.HERO.get(hero_class, theme.TEXT))
+                else:
+                    col = QtGui.QColor(theme.KIND_COLOR.get(kind, theme.TEXT))
                 p.setPen(QtGui.QPen(QtGui.QColor(theme.BG), 1) if kind == "hero" else QtCore.Qt.NoPen)
                 rad = (5 if edge else 6) if kind == "hero" else (3 if edge else 4)
                 if is_wp:
@@ -739,6 +810,15 @@ class _Canvas(LastDeathMixin, QtWidgets.QWidget):
             p.drawEllipse(QtCore.QPointF(cx + self._pan_x, cy + self._pan_y), 4, 4)
             p.setPen(QtGui.QPen(accent, 2))
             p.drawLine(QtCore.QPointF(cx + self._pan_x, cy + self._pan_y), QtCore.QPointF(cx + self._pan_x + math.cos(fwd) * 13, cy + self._pan_y - math.sin(fwd) * 13))
+
+        # PVE Flag Run: mark our own marker when we carry a flag, and show
+        # our active buffs as a small icon row at the bottom of the map.
+        if getattr(self, "_pve_flag_run_my_flag", None):
+            render.draw_pve_flag_run_carrier(
+                p, cx + self._pan_x, cy + self._pan_y,
+                int(self.s.minimap_icon_size * 1.5),
+                self._pve_flag_run_my_flag)
+        render.draw_pve_flag_run_buffs(self, p, w, h)
 
         # Draw Coords & Zone Overlay
         bare = getattr(self.window(), "_bare", False)
@@ -787,7 +867,9 @@ class _Canvas(LastDeathMixin, QtWidgets.QWidget):
             return
         if e.button() == QtCore.Qt.LeftButton and not getattr(self.window(), "_locked", False):
             tr, poi = self._tracker, render.poi_at(self, e.position())
-            if poi and tr:
+            in_flag_zone = (self._zone_only
+                            or game_state.in_pve_flag_run_zone(self.model))
+            if poi and tr and (dev_launch() or not in_flag_zone):
                 wx, wy, wz, kind, label, poi_id = poi
 
                 # ChestOrb / TimerCollectRun spawned orbs (goldorbs) are
@@ -831,6 +913,16 @@ class _Canvas(LastDeathMixin, QtWidgets.QWidget):
                     tr.toggle("gather", f"{wx:.1f},{wy:.1f},{wz:.1f}|{label or kind}|{poi_id}")
                 elif kind == "recipe":
                     tr.toggle("recipe", f"{wx:.1f},{wy:.1f},{wz:.1f}|{label or kind}|{poi_id}")
+                elif kind == "activity":
+                    aid = str(poi_id).split("|", 1)[-1]
+                    if (getattr(tr.s, "track_kind", "") == "activity"
+                            and str(getattr(tr.s, "track_id", "") or "").rsplit("|", 1)[-1] == aid):
+                        tr.toggle("activity", tr.s.track_id)
+                    else:
+                        act = next((a for a in geo_activities.load_activities()
+                                    if a.id == aid), None)
+                        if act is not None:
+                            tr.toggle("activity", geo_activities.track_key(act))
                 else:
                     tr.toggle(kind, f"{wx:.1f},{wy:.1f},{wz:.1f}|{label or kind}|{poi_id}")
 
@@ -843,7 +935,7 @@ class _Canvas(LastDeathMixin, QtWidgets.QWidget):
                             norm_kind = "hero"
                         elif kind == "companion":
                             norm_kind = "comp"
-                        elif kind in ("dungeon", "rift", "obelisk", "respawn", "checkpoint", "pos", "soulstone"):
+                        elif kind in ("dungeon", "rift", "obelisk", "respawn", "checkpoint", "pos", "food", "soulstone"):
                             norm_kind = "static"
                         elif kind in ("flower", "ore"):
                             norm_kind = "gather"
@@ -851,6 +943,10 @@ class _Canvas(LastDeathMixin, QtWidgets.QWidget):
                             norm_kind = "recipe"
                         elif kind in ("chest", "chest_orb"):
                             norm_kind = "chest"
+                        elif kind == "activity":
+                            norm_kind = "activity"
+                            if str(poi_id).startswith("activity_live|"):
+                                poi_id = str(poi_id).split("|", 1)[1]
 
                         ck = poi_id
                         if norm_kind == "static":
@@ -934,8 +1030,13 @@ class _Canvas(LastDeathMixin, QtWidgets.QWidget):
 
 
 class MinimapOverlay(OverlayWindow):
+    #: Geometry key in settings.geometry; a subclass gets its own saved spot.
+    GEO_KEY = "minimap"
+    #: True for the dedicated PVE Flag Run map: only CTF markers and players.
+    ZONE_ONLY = False
+
     def __init__(self, model, settings, parent=None):
-        super().__init__("Minimap", settings, geo_key="minimap", parent=parent)
+        super().__init__("Minimap", settings, geo_key=self.GEO_KEY, parent=parent)
         self._page_key = "settings:HUD's"
         self.model = model
         self.s, self._tracker, self._sync_fn, self._zoom_sync_fn = settings, None, None, None
@@ -960,7 +1061,7 @@ class MinimapOverlay(OverlayWindow):
         self._update_snap_btn()
         self.titlebar.extra.insertWidget(self.titlebar.extra.count() - 2, self._snap_btn)
 
-        self.canvas = _Canvas(model, settings)
+        self.canvas = _Canvas(model, settings, zone_only=self.ZONE_ONLY)
         self.content.addWidget(self.canvas, 1)
         self._hint = QtWidgets.QLabel("Double click to hide/show border")
         self._hint.setObjectName("Muted")
@@ -1078,3 +1179,21 @@ class MinimapOverlay(OverlayWindow):
         self._fast.stop()
         self._slow.stop()
         super().closeEvent(e)
+
+
+class PveFlagRunMapOverlay(MinimapOverlay):
+    """Dedicated PVE Flag Run event-zone minimap (PVE CTF), titled "PVE Flag Run".
+
+    Same radar window as the main minimap, but it has its own geometry key
+    (`pve_flag_run_map`) so it keeps its own saved screen spot, and it draws
+    only the PVE Flag Run markers: Red/Blue team players (with a flag badge on
+    the carrier), capture flags, bonus pickups and snow piles. It shows only in
+    the PVE Flag Run event zone, when its Overlays toggle is on.
+    """
+
+    GEO_KEY = "pve_flag_run_map"
+    ZONE_ONLY = True
+
+    def __init__(self, model, settings, parent=None):
+        super().__init__(model, settings, parent=parent)
+        self.titlebar.title.setText("PVE Flag Run")

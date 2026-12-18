@@ -19,6 +19,7 @@ first version of that list was already stale by one module.
 - speedrun_overlay.py   the Run Timer (clock tiles + its Activity Log
                         edge diagnostics)
 - dungeon_overlay.py    the dungeon/rift HUD (+ dungeon_render sections)
+- pve_flag_run_overlay.py  the PVE Flag Run HUD (event zone players, both teams)
 
 The rest are shared row/section builders, not windows: `entity_gather.py`,
 `entity_render.py`, `entity_rows.py`, `loot_rows.py`. Only `overlay_manager`

@@ -43,7 +43,7 @@ def test_the_location_shim_lists_every_location_sheet():
     locs = dict(fresh.SHIM_SOURCES)["raw_locs.py"]
     assert set(locs) == {"poi_locs.json", "mob_locs.json", "chest_locs.json",
                          "gatherable_locs.json", "critter_locs.json",
-                         "orb_positions.json"}
+                         "orb_positions.json", "activity_locs.json"}
 
 
 def test_every_shipped_shim_is_classified():

@@ -42,6 +42,8 @@ _LAYER_GROUPS = [
          "show_gatherables", "minimap_gatherables", None),
         ("orbs", "Secret orbs", theme.KIND_COLOR["orb"],
          "show_orbs", "minimap_orbs", "dungeon_show_orbs"),
+        ("activities", "Quests", theme.KIND_COLOR["activity"],
+         "show_activities", "minimap_activities", None),
         # Players / Dropped loot (2026-09-19): these two used to be their own
         # "DUNGEON HUD" group at the very bottom of the tab, which nobody
         # scrolled to — so the switches looked missing. They are HUD layers
@@ -67,7 +69,7 @@ _LAYER_GROUPS = [
 # key -> [(attr, label, lo, hi, step)]
 _LAYER_EXTRA = {
     "gatherables": [
-        ("gatherable_count", "Gatherables shown", 1, 30, 1),
+        ("gatherable_count", "Gatherables shown", 1, 20, 1),
     ],
 }
 
@@ -105,6 +107,7 @@ _LAYER_SPRITES = {
     "soulstones": "soulstone",
     "players": "player",
     "loot": "box",
+    "activities": "box",
 }
 
 # A few layers have no matching atlas sprite, so they get an inline glyph/emoji
@@ -129,6 +132,7 @@ _LAYER_DESCS = {
     "soulstones": "Soulstone Boss arenas & summon shrines",
     "players": "Multiplayer co-op party member radar",
     "loot": "Ground item drops & gear loot beacons",
+    "activities": "World-map quests and activities (shows undone ones)",
 }
 
 

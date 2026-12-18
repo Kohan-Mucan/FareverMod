@@ -308,9 +308,9 @@ def test_matrix_builds_all_toggles_and_links(host):
     toggles = _by_attr(host)
     # 6 common x 2 + orbs dungeon + 4 map-only + players/loot
     # (the last-death skull is a Minimap Radar tile now, not a matrix row)
-    assert len(toggles) == 22
+    assert len(toggles) == 24
     linkable = [r for r in host._matrix_rows.values() if r["linkable"]]
-    assert len(linkable) == 7
+    assert len(linkable) == 8
     for r in linkable:
         assert r["link"] is not None
     # The MASTER LINK bar is gone (2026-09-19) — rows carry their own LINK
@@ -365,7 +365,7 @@ def test_linked_rows_mirror_hud_to_map_both_directions(host):
     for r in host._matrix_rows.values():
         if r["linkable"]:
             r["link"].setChecked(True)
-    assert len(host.s.layer_links) == 7
+    assert len(host.s.layer_links) == 8
 
     assert host.s.show_enemies is False         # default: HUD enemies off
     toggles["show_enemies"].setChecked(True)    # HUD enemies -> on
@@ -391,7 +391,7 @@ def test_stale_master_link_setting_folds_into_row_links(host):
     for key in host._TAB_ORDER:
         host._ensure_settings_tab(key)
     assert host.s.layer_link_master is False
-    assert len(host.s.layer_links) == 7
+    assert len(host.s.layer_links) == 8
     assert host._matrix_rows["chests"]["link"].isChecked() is True
     assert host._matrix_rows["chests"]["link"].isEnabled() is True
 
@@ -428,7 +428,7 @@ def test_unlinked_row_stops_mirroring(host):
 
 def test_steppers_write_settings(host):
     by_attr = dict(host._settings_steppers)
-    assert len(by_attr) == 16          # 10 HUD + 2 minimap + 4 DPS meter
+    assert len(by_attr) == 17          # 10 HUD + 2 minimap + 4 DPS meter + Quests
     by_attr["enemy_count"].setValue(9)
     assert ("enemy_count", 9) in host.writes
     by_attr["max_dist"].setValue(400)
@@ -865,15 +865,13 @@ def test_hud_display_config_writes(host):
     by_attr = dict(host._hud_toggles)
     assert set(by_attr) == {
         "entity_bare", "entity_transparent", "show_compass",
-        "gather_assist", "auto_select_next_collectible", "limit_by_zone",
+        "auto_select_next_collectible", "limit_by_zone",
         "entity_hide_collected", "PlayerNames",
         # per-section switches (2026-09-19): the HUD's titlebar buttons
-        "entity_show_rift", "show_loot",
+        "entity_show_rift", "show_loot", "show_activities",
         # the last-death row (off by default, like the minimap's skull)
         "entity_last_death",
     }
-    # Gather Assist (the harvest loop) starts OFF: it takes the target over.
-    assert host.s.gather_assist is False
     by_attr["entity_bare"].setChecked(True)
     assert host.s.entity_bare is True
     assert ("entity_bare", True) in host.writes
@@ -890,11 +888,6 @@ def test_hud_display_config_writes(host):
     assert host.s.auto_select_next_collectible is False
     assert ("auto_select_next_collectible", False) in host.writes
 
-    # With no overlay manager (game closed) the switch only records the want;
-    # `TrackController.set_model` starts the loop on attach.
-    by_attr["gather_assist"].setChecked(True)
-    assert host.s.gather_assist is True
-    assert ("gather_assist", True) in host.writes
 
 
 def test_row_marker_button_cycles_every_mode(host):
@@ -948,7 +941,7 @@ def test_minimap_section_writes(host):
         "minimap_hide_collected", "minimap_limit_by_zone",
         "minimap_compass_labels", "minimap_snap_player",
         # the last-death skull lives here, not in the Layers matrix
-        "minimap_last_death",
+        "minimap_last_death", "minimap_activities",
     }
     # Snap-to-player defaults ON: the radar is meant to follow the player, and
     # a panned view used to stick for the whole session instead.

@@ -683,7 +683,7 @@ def test_chest_row_click_no_open_tracks_chest_only_no_child(tmp_path, monkeypatc
             "label": names.chest_label(REAL_BASE, "WorldActivity"),
             "x": 100.0, "y": 103.0, "z": 5.0, "children": [],
             "expandable": False}
-    assert item["label"] == "Chest Orb 12"   # no trailing " 1"
+    assert item["label"] == "Under the Makeshift Camp"   # no trailing " 1"
     page._track_chest_orb(item)
     assert tracker._target is not None
     kind, key = tracker._target
@@ -1288,7 +1288,7 @@ def test_live_end_chest_and_base_make_one_row_named_for_the_base():
     ids = [c.chest_id for c in out]
     assert ids == [base, "W1_Siagarta_ChestOrb_14"], ids
     assert names.chest_label(out[0].chest_id, out[0].loot_table) == \
-        "Chest Orb 13"                       # no " 1" suffix
+        "The Monastery's Spoils"             # no " 1" suffix
     # The input rows are not mutated.
     assert rows[0].chest_id == end
     # A bad row is skipped, never raised.
@@ -1954,7 +1954,7 @@ def test_collected_timer_orb_steps_to_next_orb_in_same_chain():
     assert host._sel == ("static", base + "_Orb_2")
     assert tracked == [
         ("chest_orb",
-         f"2060.2,-771.6,148.8|TimerCollectRun 13 Orb 2|{base}_Orb_2")]
+         f"2060.2,-771.6,148.8|Race by the Falls Orb 2|{base}_Orb_2")]
     assert clears == []
 
     # Last orb of the chain taken (dead element still in the read):
@@ -1971,3 +1971,163 @@ def test_collected_timer_orb_steps_to_next_orb_in_same_chain():
     assert tracked == []
     assert clears == ["goldorb-chain-done"]
 
+
+
+# --- Codex Quests list: reopen / rebuild freshness --------------------------
+
+class _QuestModePage:
+    """Minimal host for `_set_dungeon_view_mode`: one grid count, one counter."""
+
+    def __init__(self, count=0):
+        from farever_companion.ui.pages.codex.grid import CodexGridMixin
+
+        class Host(CodexGridMixin):
+            pass
+
+        self._h = Host()
+        h = self._h
+        h._chest_orb_kind = "quests"
+        h._collection_sub = "quests"
+        h._dungeon_list_mode = False
+        h._soulstones_mode = False
+        h._npc_list_mode = False
+        h._rep_list_mode = False
+        h._codex_tabs = SimpleNamespace(currentText=lambda: "Collection")
+        h._nav_history = SimpleNamespace(_restoring=False, record=lambda *a: None)
+        h._codex_grid = SimpleNamespace(count=lambda: self._count)
+        self._count = count
+        self.refreshes = 0
+        h._refresh_codex_grid = self._refresh
+
+    def _refresh(self, reset_scroll=False):
+        self.refreshes += 1
+        self._count = 3
+
+    def __getattr__(self, name):
+        return getattr(self._h, name)
+
+
+def test_reopening_the_same_quests_view_refreshes_when_forced():
+    """The HUD Quests link asks for the view by name. When the codex page is
+    still on Quests, that request must still rebuild the rows: a quest marked
+    done in the Entity HUD leaves the old rows otherwise."""
+    page = _QuestModePage(count=3)
+    page._set_dungeon_view_mode("quests")
+    assert page.refreshes == 0                 # plain same-mode click: no-op
+    page._set_dungeon_view_mode("quests", force=True)
+    assert page.refreshes == 1
+
+
+def test_reopening_after_the_page_was_evicted_renders_the_list():
+    """Page eviction deletes the grid but keeps the mode flag. Rebuilding
+    the page leaves an empty grid; the same-mode guard used to skip the
+    refresh and show a blank Quests list."""
+    page = _QuestModePage(count=0)
+    page._set_dungeon_view_mode("quests")
+    assert page.refreshes == 1
+
+
+def test_quest_mark_done_removes_the_row_in_place():
+    """Right-clicking a quest row removes just that row: no grid rebuild,
+    no redraw/flicker, and the remaining rows keep their widgets."""
+    from farever_companion.ui.pages.codex.chest_orb_list import ChestOrbListView
+    page = _ListPage(_ListSettings())
+    page._codex_chest_orb_kind = lambda: "quests"
+    page._track_quest = lambda item: None
+    page._refresh_codex_grid = lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError("mark done must not rebuild the grid"))
+    view = ChestOrbListView(page)
+    assert view._tracked_only_btn is None
+    before = view.row_count
+    assert before > 2
+    item = view._cells[0].item
+    kept = [c.item["id"] for c in view._cells[1:]]
+    assert view.remove_quest_cell(item["id"]) is True
+    assert view.row_count == before - 1
+    assert [c.item["id"] for c in view._cells] == kept
+    assert view.remove_quest_cell(item["id"]) is False
+
+
+def test_quest_rows_can_all_be_removed_one_by_one():
+    """Marking rows off after a zone header was already torn down must not
+    touch the deleted header (the second right-click used to crash)."""
+    from farever_companion.ui.pages.codex.chest_orb_list import ChestOrbListView
+    page = _ListPage(_ListSettings())
+    page._codex_chest_orb_kind = lambda: "quests"
+    page._track_quest = lambda item: None
+    view = ChestOrbListView(page)
+    ids = [c.item["id"] for c in view._cells]
+    for qid in ids:
+        assert view.remove_quest_cell(qid) is True
+    assert view.row_count == 0 and view._cells == []
+    assert view.remove_quest_cell(ids[0]) is False
+
+
+def test_quests_done_view_lists_done_quests_and_restores_on_click():
+    """The Quests list has a Done toggle; done rows show there and a single
+    click (left or right) restores the quest."""
+    from PySide6 import QtTest
+    from farever_companion.ui.pages.codex.chest_orb_list import ChestOrbListView
+    page = _ListPage(_ListSettings())
+    page._codex_chest_orb_kind = lambda: "quests"
+    page._track_quest = lambda item: None
+    page._codex_quests_done_view = True
+    page._set_quests_done_view = lambda on: None
+    qid = "Z1_World_Greenlands_Elite_21"
+    page.s._done.add(qid)
+    view = ChestOrbListView(page)
+    assert view._tracked_only_btn is None
+    assert view._quests_done_btn.text().startswith("Done (1")
+    assert view.row_count == 1
+    cell = view._cells[0]
+    assert cell.item["id"] == qid and cell.item.get("done") is True
+    restored = []
+    page._restore_quest_done = restored.append
+    view.show()
+    QtTest.QTest.mouseClick(cell._name_lbl, QtCore.Qt.LeftButton)
+    assert [it["id"] for it in restored] == [qid]
+
+
+def test_last_hidden_chip_shows_a_done_quest_after_a_hidden_unit():
+    """A hidden unit/pet earlier in the session left the chip's local
+    `kind` unset when a quest was next marked done (UnboundLocalError)."""
+    from types import SimpleNamespace
+    from farever_companion.ui.pages.codex.settings import CodexSettingsMixin
+
+    class _Lbl:
+        def __init__(self):
+            self.text = ""
+        def setText(self, t):
+            self.text = t
+        def setStyleSheet(self, *a):
+            pass
+        def setVisible(self, v):
+            self.vis = v
+        def setToolTip(self, t):
+            self.tip = t
+
+    class _Icon(_Lbl):
+        def set_marker(self, *a):
+            self.marker = a
+        def set_outlined(self, *a):
+            pass
+
+    class Host(CodexSettingsMixin):
+        def __init__(self):
+            self.s = SimpleNamespace(
+                get_entity_hidden_units=lambda p: ["u1"],
+                get_companion_hidden_units=lambda p: [],
+                get_poi_done=lambda p: ["Q1"])
+            self.model = SimpleNamespace(player_profile=lambda: None)
+            self._last_hidden_unit = ("u1", "Wolf")
+            self._last_hidden_chest_orb = ("Q1", "A Quest", "quest")
+            self._lh_icon = _Icon()
+            self._lh_title = _Lbl()
+            self._lh_name = _Lbl()
+            self._last_hidden_frame = _Lbl()
+
+    h = Host()
+    h._update_last_hidden_widget()
+    assert h._last_hidden_uid == "Q1"
+    assert h._lh_name.text == "A Quest"
+    assert h._last_hidden_frame.vis is True

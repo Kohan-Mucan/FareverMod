@@ -177,10 +177,13 @@ source comments stay short and explain why the code works this way.
   `Riftstalker_Mira` scan position at (1446.5, -1459.3).
 - `_SCANNED_VENDOR_OFFERS` records live-scanned sales whose price is known
   but whose currency is not readable: Rumi, Demon Huntress
-  (`Riftstalker_Intendant`, Z4, at (1448.8, -1442.0)) sells `HM_Demon_Cache_35`
-  at 20, and Nelly Xyr (`Pilgrim_Intendant`, Z3, at (585.1, -72.2)) sells
-  `Mount_Goat_07`, `Glider_Crimson07`, `SparkCube`, `Mount_SnowPanther_04`
-  and `Glider_Feather_Green` at 10,000 / 1,000. Major Frostbite
+  (`Riftstalker_Intendant`) stands in all four main towns (Z1/Z2/Z3 positions
+  are the `Riftstalker_Intendant` placements in the W1_Siagarta gameplayData
+  prefabs) and sells `HM_Demon_Cache_35` at 20, and Nelly Xyr (`Pilgrim_Intendant`) stands in all four main towns
+  (Z1/Z2/Z4 positions are the `Pilgrim_Intendant` placements in the
+  W1_Siagarta gameplayData prefabs) and sells `Mount_Goat_07`,
+  `Glider_Crimson07`, `SparkCube`, `Mount_SnowPanther_04` and
+  `Glider_Feather_Green` at 10,000 / 1,000. Major Frostbite
   (`MountIdle` scan, `Snowman_Event`) stands in all four main towns and sells
   `Mount_Bear_Beige` and `Mount_SnowPanther_06` at 1,000,
   `Glider_Bagon_Grey_01` and `Glider_CristalOwl_Brown_02` at 500, and the

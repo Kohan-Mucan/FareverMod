@@ -559,8 +559,8 @@ class ControlPanel(CombatPageMixin, PBPageMixin, PartyPageMixin,
                     self._codex_tab_changed(0, record_history=False)
                 if tab == "Collection" and view:
                     v_low = view.lower()
-                    if v_low in ("chests", "orbs") and hasattr(self, "_set_dungeon_view_mode"):
-                        self._set_dungeon_view_mode(v_low)
+                    if v_low in ("chests", "orbs", "quests") and hasattr(self, "_set_dungeon_view_mode"):
+                        self._set_dungeon_view_mode(v_low, force=True)
                     elif hasattr(self, "_collection_sub_btns"):
                         btn = self._collection_sub_btns.get(view.capitalize())
                         if btn is not None:
@@ -568,7 +568,7 @@ class ControlPanel(CombatPageMixin, PBPageMixin, PartyPageMixin,
                 elif tab == "Dungeons" and view and hasattr(self, "_set_dungeon_view_mode"):
                     v_low = view.lower()
                     if v_low in ("list", "soulstones", "mobs"):
-                        self._set_dungeon_view_mode(v_low)
+                        self._set_dungeon_view_mode(v_low, force=True)
 
         if key == "entity" and hasattr(self, "_refresh_entity_page"):
             self._refresh_entity_page()

@@ -18,7 +18,7 @@ from .tracker import TrackController, _VolatileTrackSettings
 from ..geo import orb_sync
 from .orb_groups_tick import OrbGroupTickMixin
 from ..core.game_state import (GameState, TickReads, in_instance,
-                               read_instance)
+                               in_pve_flag_run_lobby, in_pve_flag_run_zone, read_instance)
 from ..core.game_state import _instance_gate_line  # noqa: F401  (re-exported: tests import it through here)
 
 
@@ -33,7 +33,7 @@ from .game_window import (_click_through_decision, _cursor_lock_state,
 # "devscanner" joins them for LOCKING (so it doesn't steal mouse clicks while
 # playing) but keeps its own always-visible rule in the visibility loop below.
 HUD_OVERLAYS = ("entity", "map", "speedrun", "dungeon", "dps", "dummy",
-                "devscanner")
+                "pve_flag_run", "pve_flag_run_map", "devscanner")
 
 # Overlay key -> (module, class). Resolved lazily in _make() so opening the
 # app idle doesn't import overlay modules' worth of code + PySide
@@ -45,6 +45,8 @@ _OVERLAY_SOURCES = {
     "dungeon": ("dungeon_overlay", "DungeonOverlay"),
     "dps": ("dps", "DpsOverlay"),
     "dummy": ("dummy_overlay", "DummyOverlay"),
+    "pve_flag_run": ("pve_flag_run_overlay", "PveFlagRunOverlay"),
+    "pve_flag_run_map": ("minimap", "PveFlagRunMapOverlay"),
 }
 
 _OVERLAY_CLASSES: dict[str, type] = {}
@@ -293,13 +295,22 @@ class OverlayRestoreMixin:
             here_in_instance = False
         at_dummy = _at_training_dummy(m, self.s)
         try:
+            here_in_pve_flag_run = in_pve_flag_run_zone(m)
+        except Exception:
+            here_in_pve_flag_run = False
+        here_in_pve_flag_run_lobby = in_pve_flag_run_lobby(m) if here_in_pve_flag_run else False
+        try:
             return not hud_place_hidden(self.s, key,
                                         in_instance=here_in_instance,
-                                        at_dummy=at_dummy)
+                                        at_dummy=at_dummy,
+                                        in_pve_flag_run=here_in_pve_flag_run,
+                                        in_pve_flag_run_lobby=here_in_pve_flag_run_lobby)
         except Exception:
             return True
 
-    def _queue_missing_huds(self, st, at_dummy: bool) -> None:
+    def _queue_missing_huds(self, st, at_dummy: bool,
+                            in_pve_flag_run: bool = False,
+                            in_pve_flag_run_lobby: bool = False) -> None:
         """Queue the ONE window a rule wants that does not exist yet.
 
         The other producer of the stagger queue, and the half the locate
@@ -338,7 +349,9 @@ class OverlayRestoreMixin:
             if not hud_build_anywhere(key) \
                     and hud_place_hidden(self.s, key,
                                          in_instance=st.in_instance,
-                                         at_dummy=at_dummy):
+                                         at_dummy=at_dummy,
+                                         in_pve_flag_run=in_pve_flag_run,
+                                         in_pve_flag_run_lobby=in_pve_flag_run_lobby):
                 continue
             self._enqueue_staggered({key})
             return
@@ -612,7 +625,7 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
             self.s.save()
         for oid in mark:                    # collected the needle's target
             if self.tracker.is_tracked("orb", oid):
-                self.tracker.clear()
+                self.tracker.clear(reason="orb-collected")
         if unmark:
             self.log.emit("Secret orb " + ", ".join(
                 o.rsplit("_", 1)[-1] for o in sorted(unmark)
@@ -727,9 +740,9 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
 
         return ov
 
-    def request(self, key: str, on: bool) -> None:
+    def request(self, key: str, on: bool, persist: bool = True) -> None:
         setting_name = f"open_overlay_{key}"
-        if hasattr(self.s, setting_name):
+        if persist and hasattr(self.s, setting_name):
             # Write only on a real change: startup restore re-requests the
             # persisted intent, and a full save from a stale copy would
             # clobber newer disk state (second instance launch wiping toggles).
@@ -917,7 +930,7 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
 
         if curr_prof and self._last_prof and curr_prof != self._last_prof:
             # Character changed — clear active tracking and selection
-            self.tracker.clear()
+            self.tracker.clear(reason="character-change")
             panel = self.parent() if hasattr(self, "parent") else None
             if panel:
                 if hasattr(panel, "_last_hidden_unit"): panel._last_hidden_unit = None
@@ -934,7 +947,7 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
 
         # Logged out check: if player address is gone, but was previously there
         if m.player_addr is None and getattr(self, "_last_had_addr", False):
-            self.tracker.clear()
+            self.tracker.clear(reason="logged-out")
             panel = self.parent() if hasattr(self, "parent") else None
             if panel:
                 if hasattr(panel, "_last_hidden_unit"): panel._last_hidden_unit = None
@@ -958,7 +971,7 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
             if self._last_map_id and curr_map != self._last_map_id:
                 # Clear active compass tracking on map/zone/dungeon/rift swap
                 # This ensures the tracker doesn't point to non-existent objects in new scenes.
-                self.tracker.clear()
+                self.tracker.clear(reason="map-change")
                 # Run Timer deliberately does NOT reset from a map-ID change.
                 # Its clock is owned only by the proven outside -> instance edge;
                 # map IDs can resolve late or change within one dungeon and must
@@ -968,8 +981,12 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
                 if dg_ov is not None:
                     dg_ov._dg_death_counts = {}
                     dg_ov._dg_prev_alive = {}
+                # Reset the PVE Flag Run HUD's zone state on map/zone change
+                pve_flag_run_ov = self.overlays.get("pve_flag_run")
+                if pve_flag_run_ov is not None and hasattr(pve_flag_run_ov, "reset_state"):
+                    pve_flag_run_ov.reset_state()
                 # Dungeon needle target dies with the instance too
-                self.dungeon_tracker.clear()
+                self.dungeon_tracker.clear(reason="map-change")
             self._last_map_id = curr_map
 
         # 4.7 ONE snapshot per tick: the menu/instance flags above (held across a
@@ -989,19 +1006,32 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
         # training dummy in range. The dummy HUD's row and each window's own
         # empty state share this one answer, which is how they can't disagree.
         at_dummy = _at_training_dummy(m, self.s)
-        # Event zones (e.g. Snowflakes Realms): overlays are disabled for now.
+        # Event zones (e.g. Snowflakes Realms): overlays are disabled for now,
+        # except on a dev-mode run where the zone becomes a PVE Flag Run test
+        # zone: the PVE Flag Run HUD (when its card is on) and, on a dev run
+        # only, the minimap stay up.
         try:
             _ez = getattr(m, "in_event_zone", None)
             event_zone = bool(_ez()) if callable(_ez) else False
         except Exception:
             event_zone = False
+        try:
+            pve_flag_run_zone = in_pve_flag_run_zone(m) if event_zone else False
+        except Exception:
+            pve_flag_run_zone = False
+        try:
+            pve_flag_run_lobby = in_pve_flag_run_lobby(m) if pve_flag_run_zone else False
+        except Exception:
+            pve_flag_run_lobby = False
+        event_zone_hides = event_zone and not pve_flag_run_zone
         # Build the one window a RULE wants but that does not exist yet (the
         # staggered queue's second producer — see _queue_missing_huds). It reads
         # the same placement answers as the loop below and queues at most one
         # per tick, so zoning into a rift builds its HUDs one tick at a time
         # instead of all of them in the tick the instance read flips.
-        if not event_zone:
-            self._queue_missing_huds(st, at_dummy)
+        if not event_zone_hides:
+            self._queue_missing_huds(st, at_dummy, in_pve_flag_run=pve_flag_run_zone,
+                                     in_pve_flag_run_lobby=pve_flag_run_lobby)
         items = list(self.overlays.items())
         if self.tracker._needle is not None:
             items.append(("compass", self.tracker._needle))
@@ -1017,8 +1047,9 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
                         ov.show()
                     continue
                 # Event zone (Snowflakes Realms): hide every overlay here for
-                # now, regardless of its placement row, menu or app focus.
-                if event_zone:
+                # now, regardless of its placement row, menu or app focus
+                # (dev-mode PVE Flag Run zones fall through to the placement rows).
+                if event_zone_hides:
                     if ov.isVisible():
                         ov.hide()
                     continue
@@ -1031,7 +1062,7 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
                         ov.hide()
                     continue
                 # 1. Player / Focus check: Immediately hide map, entity, and compasses if player address is missing (character screen, loading) or neither game nor app is focused
-                if m.player_addr is None and key in ("map", "entity", "compass", "dcompass"):
+                if m.player_addr is None and key in ("map", "entity", "pve_flag_run", "pve_flag_run_map", "compass", "dcompass"):
                     if ov.isVisible():
                         ov.hide()
                     continue
@@ -1059,7 +1090,7 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
                     
                     # Rule A: Escape menu hides everything except Entity, Minimap, Dungeon HUD, DPS and the Test Dummy HUD
                     if is_esc_menu:
-                        should_hide = (key not in ("entity", "map", "dungeon", "dps", "speedrun", "dummy"))
+                        should_hide = (key not in ("entity", "map", "dungeon", "dps", "speedrun", "dummy", "pve_flag_run", "pve_flag_run_map"))
                     # Rule B: Gameplay menus hide everything if enabled
                     elif st.held_menu_gameplay and auto_hide_enabled:
                         should_hide = True
@@ -1080,7 +1111,8 @@ class OverlayManager(OverlayLifecycleMixin, OverlayRestoreMixin,
                 if not should_hide:
                     should_hide = hud_place_hidden(
                         self.s, key,
-                        in_instance=st.in_instance, at_dummy=at_dummy)
+                        in_instance=st.in_instance, at_dummy=at_dummy,
+                        in_pve_flag_run=pve_flag_run_zone, in_pve_flag_run_lobby=pve_flag_run_lobby)
 
                 if should_hide:
                     if ov.isVisible():

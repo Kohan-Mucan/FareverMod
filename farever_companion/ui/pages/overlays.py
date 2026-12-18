@@ -86,6 +86,10 @@ class OverlaysPageMixin:
              "per-skill numbers, vs-last-test and dummy health bars. Auto-shows "
              "while a training dummy is in range (Settings > DPS > Test Dummy).",
              getattr(self.s, "dummy_bare", False), getattr(self.s, "dummy_transparent", False), True, True),
+            ("pve_flag_run", "activity", "PVE Flag Run HUD",
+             "Event PVE Flag Run roster: every Red and Blue player, deaths "
+             "and flag carrier. Shows only in the PVE Flag Run event zone.",
+             False, False, False, False),
             ("compass", "crosshair", "Compass Needle",
              "Accent ring on minimap + 3D pointer overlay.",
              False, False, False, False),
@@ -141,6 +145,38 @@ class OverlaysPageMixin:
                     card.transparentToggled.connect(lambda on, k=key: self._set_transparent(k, on))
                 init_checked = bool(self.overlay_mgr.overlays.get(key) is not None) or bool(getattr(self.s, f"open_overlay_{key}", False))
                 card.set_checked_silent(init_checked)
+                if key == "pve_flag_run" and dev_launch():
+                    # Developer aid (source run only): the PVE Flag Run map
+                    # toggle sits inside the HUD card, like Track Line on the
+                    # Compass card, so a release build has no map card/pill.
+                    map_btn = QtWidgets.QPushButton("PVE Flag Run")
+                    map_btn.setCheckable(True)
+                    map_btn.setCursor(QtCore.Qt.PointingHandCursor)
+                    map_btn.setFixedHeight(24)
+                    map_btn.setToolTip("Show the PVE Flag Run map overlay")
+                    map_btn.setStyleSheet(
+                        "QPushButton {"
+                        f" background: transparent; border: 1px solid {theme.BORDER};"
+                        f" border-radius: 4px; padding: 3px 8px; color: {theme.MUTED};"
+                        " font-size: 11px; font-weight: 600; }"
+                        f" QPushButton:hover {{ color: {theme.TEXT}; }}"
+                        f" QPushButton:checked {{ color: {theme.TEXT};"
+                        f" border-color: {theme.ACCENT}; }}")
+                    map_init = (bool(self.overlay_mgr.overlays.get("pve_flag_run_map") is not None)
+                                or bool(getattr(self.s, "open_overlay_pve_flag_run_map", False)))
+
+                    def _map_silent(on: bool, b=map_btn) -> None:
+                        b.blockSignals(True)
+                        b.setChecked(bool(on))
+                        b.blockSignals(False)
+
+                    map_btn.set_checked_silent = _map_silent
+                    _map_silent(map_init)
+                    map_btn.toggled.connect(
+                        lambda on: self._on_overlay_open_toggled("pve_flag_run_map", on))
+                    if not card.add_option_widget(map_btn):
+                        card.layout().addWidget(map_btn, 0, QtCore.Qt.AlignRight)
+                    self._register_card("pve_flag_run_map", map_btn)
             
             self._register_card(key, card)
             if key in ("dps", "dummy"):

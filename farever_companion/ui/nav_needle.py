@@ -53,6 +53,7 @@ class NeedleOverlay(QtWidgets.QWidget):
         self._squash = DEFAULT_SQUASH        # smoothed ground tilt (camera pitch)
         self._scene = None                   # projected mode (see set_scene)
         self._track_line = None              # (player, target) window px
+        self._mob = None                     # (x, y, on_screen, label) marker
         self.setWindowFlags(
             QtCore.Qt.FramelessWindowHint
             | QtCore.Qt.WindowStaysOnTopHint
@@ -106,18 +107,20 @@ class NeedleOverlay(QtWidgets.QWidget):
             angle = self._angle + (d if abs(d) > 1.0 else d * self.ALPHA_ANGLE)
         self._angle, self._dist, self._dz, self._label = angle, dist, dz, label
         self._track_line = None
+        self._mob = None
         if squash is not None:
             self._squash += (squash - self._squash) * self.ALPHA_SQUASH
         self.update()
 
     def set_scene(self, head, tail, ring, text_xy, dist: float, dz: float,
-                  label: str, track_line=None) -> None:
+                  label: str, track_line=None, mob=None) -> None:
         """Projected mode: `head`/`tail` are needle polygons and `ring` the
         feet circle, all as window-coordinate point lists already projected
         through the live camera matrix (head/tail may be None when on the
         target or searching). Drawn exactly where the game's ground is."""
         self._scene = (head, tail, ring, text_xy)
         self._track_line = track_line
+        self._mob = mob
         self._dist, self._dz, self._label = dist, dz, label
         self.update()
 
@@ -127,6 +130,7 @@ class NeedleOverlay(QtWidgets.QWidget):
             self._scene = None
             self._legacy_geometry(rect)
         self._track_line = None
+        self._mob = None
         self._angle, self._dist, self._dz, self._label = None, -1.0, 0.0, label
         self.update()
 
@@ -229,6 +233,8 @@ class NeedleOverlay(QtWidgets.QWidget):
         head, tail, ring, text_xy = self._scene
         if self._track_line and self._track_line_on():
             self._paint_track_line(p, *self._track_line)
+        if self._mob and self._track_line_on():
+            self._paint_mob_marker(p, *self._mob)
         searching = self._dist < 0
         here = not searching and self._dist <= ARRIVE
         color = QtGui.QColor(theme.GOOD) if here else self._state_color()
@@ -317,6 +323,64 @@ class NeedleOverlay(QtWidgets.QWidget):
             p.setBrush(accent)
             p.drawPath(head)
         p.restore()
+
+    def _paint_mob_marker(self, p, x, y, on_screen, label) -> None:
+        """Draw the tracked mob on the game screen: a ring over its head, its
+        name above and the distance under it.
+
+        Gated by the dev track-line switch (`_track_line_on`), but no ground
+        line is drawn to a mob: it is a screen marker over the mob, so walls
+        do not hide it. `x`, `y` are the mob's head point through the live
+        camera; a mob behind the camera or off the window arrives clamped to
+        the edge with `on_screen` False and is drawn softer, so the marker
+        still shows which way it lies.
+        """
+        accent = QtGui.QColor(getattr(self.s, "hud_accent", None) or theme.ACCENT)
+        if not on_screen:
+            accent.setAlpha(170)
+        halo = QtGui.QColor(0, 0, 0, 170)
+        r = 14.0
+        c = QtCore.QPointF(x, y)
+        halo_pen = QtGui.QPen(halo, 5.0)
+        halo_pen.setCapStyle(QtCore.Qt.RoundCap)
+        p.setBrush(QtCore.Qt.NoBrush)
+        p.setPen(halo_pen)
+        p.drawEllipse(c, r, r)
+        for dx, dy in ((r + 3, 0), (-r - 3, 0), (0, r + 3), (0, -r - 3)):
+            p.drawLine(QtCore.QPointF(x + dx * 0.55, y + dy * 0.55),
+                       QtCore.QPointF(x + dx, y + dy))
+        pen = QtGui.QPen(accent, 2.5)
+        pen.setCapStyle(QtCore.Qt.RoundCap)
+        p.setPen(pen)
+        p.drawEllipse(c, r, r)
+        for dx, dy in ((r + 3, 0), (-r - 3, 0), (0, r + 3), (0, -r - 3)):
+            p.drawLine(QtCore.QPointF(x + dx * 0.55, y + dy * 0.55),
+                       QtCore.QPointF(x + dx, y + dy))
+        p.setBrush(accent)
+        p.setPen(QtCore.Qt.NoPen)
+        p.drawEllipse(c, 2.5, 2.5)
+        # name above the ring, distance below - dark keyline under both
+        f = p.font()
+        f.setFamilies([theme.MONO_FONT, theme.SYMBOL_FONT])
+        f.setBold(True)
+        lines = []
+        if label:
+            f.setPointSize(10)
+            lines.append((label, -r - 20.0, QtGui.QColor(theme.TEXT)))
+        if self._dist > 0:
+            f.setPointSize(9)
+            lines.append((f"{self._dist:.0f}m", r + 8.0, accent))
+        f.setPointSize(10)
+        p.setFont(f)
+        fm = p.fontMetrics()
+        for text, dy, col in lines:
+            tw = fm.horizontalAdvance(text)
+            tx, ty = x - tw / 2.0, y + dy
+            p.setPen(halo)
+            for ox, oy in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
+                p.drawText(QtCore.QPointF(tx + ox, ty + oy), text)
+            p.setPen(col)
+            p.drawText(QtCore.QPointF(tx, ty), text)
 
     @staticmethod
     def _needle_polys():

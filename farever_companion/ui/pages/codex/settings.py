@@ -53,29 +53,36 @@ class CodexSettingsMixin:
             is_pet = False
             show_lh = True
         elif last_co and last_co[0] in done:
-            item_id, name, kind = last_co
             is_pet = False
             show_lh = True
 
         if show_lh and not query:
             if last_co and last_co[0] in done:
-                # Chest / orb marked collected via the Chests & Orbs list
-                # right-click — undo chip with the orb/chest marker.
-                accent = theme.KIND_COLOR["orb"] if kind == "orb" else theme.CHEST
-                self._lh_icon.set_marker("orb" if kind == "orb" else "chest", accent)
+                # Chest / orb / quest marked done via a list right-click —
+                # undo chip with its marker. Unpack `last_co` here, not in
+                # the unit/pet chain above: a unit hidden earlier must not
+                # leave `kind` / `name` unset or stale for this chip.
+                item_id, co_name, kind = last_co
+                if kind == "quest":
+                    from ....geo import activities as _geo_activities
+                    accent = theme.KIND_COLOR.get("activity", theme.ACCENT)
+                    self._lh_icon.set_marker(_geo_activities.DONE_ICON, accent)
+                else:
+                    accent = theme.KIND_COLOR["orb"] if kind == "orb" else theme.CHEST
+                    self._lh_icon.set_marker("orb" if kind == "orb" else "chest", accent)
                 self._lh_icon.setStyleSheet("border: 0; background: transparent;")
                 self._lh_title.setText("LAST HIDDEN")
                 self._lh_title.setStyleSheet(f"color: {accent}; font-weight: bold; font-size: 11px; letter-spacing: 0.5px;")
-                self._lh_name.setText(name)
+                self._lh_name.setText(co_name)
                 self._lh_name.setStyleSheet(f"color: {theme.TEXT}; font-weight: bold; font-size: 12px;")
-                self._last_hidden_frame.setToolTip(f"Last Hidden: {name}\nClick to unhide")
+                self._last_hidden_frame.setToolTip(f"Last Hidden: {co_name}\nClick to unhide")
                 self._last_hidden_uid = item_id
                 self._last_hidden_is_pet = False
                 self._last_hidden_frame.setVisible(True)
                 return
 
             item_data = codex.enemies_data().get(uid, {"id": uid, "name": name, "is_critter": is_pet})
-            sheet = "collection" if is_pet else "units"
+            sheet = "pets" if is_pet else "units"
             icon_val = item_data.get("icon") or uid
             if isinstance(icon_val, str):
                 if "." in icon_val: icon_val = icon_val.rsplit(".", 1)[0]

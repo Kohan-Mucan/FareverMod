@@ -39,7 +39,7 @@ logic_sheets = [
 essential_location_data = [
     "poi_locs.json", "chest_locs.json", "critter_locs.json",
     "orb_positions.json", "gatherable_locs.json", "_version.json",
-    "mob_locs.json"
+    "mob_locs.json", "activity_locs.json"
 ]
 
 # Item / Craft page sheets: compiled into their own shims (raw_item_drops.py /

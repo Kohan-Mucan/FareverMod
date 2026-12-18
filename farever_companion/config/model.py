@@ -118,7 +118,7 @@ class Settings(_ProfileAccessors):
     # ===================== Entity Overlay (HUD) =====================
     entity_layers: list = field(default_factory=lambda: ["chests", "loot", "companions", "orbs", "obelisks", "group_members"])
     entity_options: list = field(default_factory=lambda: ["hide_collected", "auto_select_next_collectible", "limit_by_zone"])
-    entity_counts: dict = field(default_factory=lambda: {"chests": 4, "companions": 2, "enemies": 4, "gatherables": 4, "group": 5, "orbs": 4})
+    entity_counts: dict = field(default_factory=lambda: {"chests": 4, "companions": 2, "enemies": 4, "gatherables": 4, "group": 5, "orbs": 4, "activities": 4})
     loot_filter: str = "Rare+"           # loot rarity floor (Off / All / Uncommon+ / Rare+ / Epic+ / Legendary)
     show_companions_debug: bool | int = False
     max_dist: float = 0.0
@@ -134,18 +134,16 @@ class Settings(_ProfileAccessors):
     show_gatherable_sizes: dict = field(
         default_factory=lambda: {"flowers": list(ALL_GATHER_SIZES),
                                  "ore": list(ALL_GATHER_SIZES)})
-    # Gather Assist (Entity HUD card): the compass needle walks the gatherable
-    # types ticked above - nearest node now, the NEXT one as soon as the
-    # current node is picked (see `ui.tracker.GATHER_NEXT`). Off by default:
-    # it takes the target over. The target itself is not persisted
-    # (track_kind/track_id never are), so this bit is what brings the loop
-    # back on attach; `TrackController.track`/`clear` keep it in sync.
-    gather_assist: bool = False
     # Entity HUD rift-timer card's own on/off (2026-09-19) — the section switch
     # the Dungeon HUD has as dungeon_show_rift. The `show_rift_timer` MODE
     # (Off / Active / Always) still applies on top, so the card shows only when
     # both say yes. Loot reuses the existing show_loot layer toggle.
     entity_show_rift: bool = True
+    # World-map quests / activities in the Entity HUD and on the minimap.
+    # Plain bools (not in the layer lists) so a saved settings file keeps
+    # quests OFF in the HUD and OFF on the radar without a migration.
+    show_activities: bool = False
+    minimap_activities: bool = False
     # What every HUD row draws beside its distance (`ROW_MARKER_MODES`):
     # "Distance" is the number alone, "Distance + Height" adds the «/» turn
     # cue and the ▲/▼ metres column. ONE setting for both HUDs; a part that
@@ -411,9 +409,11 @@ class Settings(_ProfileAccessors):
         if name in _DICT_PROPS:
             target_dict, key, default_val = _DICT_PROPS[name]
             d = getattr(self, target_dict, None)
-            if isinstance(d, dict):
-                return d.get(key, default_val)
-            return default_val
+            raw = d.get(key, default_val) if isinstance(d, dict) else default_val
+            try:
+                return max(1, min(20, int(raw)))
+            except (TypeError, ValueError):
+                return default_val
         raise AttributeError(f"'Settings' object has no attribute '{name}'")
 
     def __setattr__(self, name: str, value):
@@ -433,6 +433,10 @@ class Settings(_ProfileAccessors):
             if not isinstance(d, dict):
                 d = {}
                 super().__setattr__(target_dict, d)
+            try:
+                value = max(1, min(20, int(value)))
+            except (TypeError, ValueError):
+                value = default_val
             d[key] = value
             return
         super().__setattr__(name, value)
@@ -552,12 +556,13 @@ class Settings(_ProfileAccessors):
         # stale settings entry cannot resurrect a window.
         try:
             known_overlays = {"entity", "map", "dungeon", "speedrun", "dps",
-                              "dummy"}
+                              "dummy", "pve_flag_run", "pve_flag_run_map"}
             cleaned = [k for k in inst.open_overlays if k in known_overlays]
             if cleaned != inst.open_overlays:
                 inst.open_overlays = cleaned
         except Exception:
             pass
+
 
         # Load collection data from collection.json (separate from settings.json)
         coll_path = _collection_path()

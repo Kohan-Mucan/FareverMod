@@ -598,13 +598,13 @@ class CodexGridMixin:
             # search view uses the Others 'All' predicate for the Z0 rows so
             # released mounts/gliders never render under the Other header
             # there either.
-            if rid == "Z0":
+            if rid in ("Z0", "Mounts", "Gliders"):
                 if collection_tab:
                     sub_tag = ("all" if collection_search
                                else self._codex_collection_sub_tag())
                     if not self._codex_collection_ok(item, sub_tag):
                         continue
-                elif hasattr(self, "_others_btn_group"):
+                elif rid == "Z0" and hasattr(self, "_others_btn_group"):
                     sub_tag = self._codex_others_sub_tag() if cur_rid == "Z0" else "all"
                     if not self._codex_others_sub_ok(item, sub_tag):
                         continue
@@ -626,13 +626,13 @@ class CodexGridMixin:
                 not x[1].get("is_boss", False),
                 x[1]["name"].lower()
             ))
-        elif rid in ("Pets", "Z0"):
+        elif rid in ("Pets", "Z0", "Mounts", "Gliders"):
             # Pets group by species, Collection mounts/gliders by their
             # `group` family, and Z0 Others rows by type bucket — the shared
             # `_codex_sub_group` key keeps each family's cards contiguous so
             # the sub-headers render one per group.
             matches.sort(key=lambda x: (
-                self._codex_sub_group(x[1], rid, collection_tab and rid == "Z0"),
+                self._codex_sub_group(x[1], rid, collection_tab and rid in ("Z0", "Mounts", "Gliders")),
                 not x[1].get("is_boss", False),
                 x[1]["name"].lower()
             ))
@@ -665,9 +665,9 @@ class CodexGridMixin:
         for c in range(cols):
             grid.setColumnStretch(c, 1)
 
-        # The Collection tab's All view renders two regions back to back, so it
-        # keeps the section headers there too — otherwise the pets simply run
-        # into the first mount family with nothing saying where you are.
+        # The Collection tab's All view renders three regions back to back, so
+        # it keeps the section headers there too — otherwise the pets simply
+        # run into the first mount family with nothing saying where you are.
         if is_global or (collection_tab and (
                 collection_all or self._codex_collection_sub_tag() == "all")):
             header = C.SectionHeader(rname)
@@ -696,15 +696,15 @@ class CodexGridMixin:
             # 'ALL' view. The Collection tab's Mounts/Gliders views key by the
             # compiled `group` family (Aries / Boar / Wolf / …), just like
             # Pets keys by species — via the shared `_codex_sub_group` helper.
-            group_key = self._codex_sub_group(item, rid, collection_tab and rid == "Z0")
-            if rid in ("Pets", "Bosses", "Z0") and not is_global and status_filter == "ALL" and group_key != last_type:
+            group_key = self._codex_sub_group(item, rid, collection_tab and rid in ("Z0", "Mounts", "Gliders"))
+            if rid in ("Pets", "Bosses", "Z0", "Mounts", "Gliders") and not is_global and status_filter == "ALL" and group_key != last_type:
                 if curr_col > 0:
                     add_row(row_cards, grid_row)
                     row_cards = []
                     grid_row += 1
                     curr_col = 0
                 last_type = group_key
-                if (collection_tab and rid == "Z0") or rid == "Pets":
+                if rid in ("Pets", "Mounts", "Gliders") or (collection_tab and rid == "Z0"):
                     # Species families read as spaced words: 'FlyingFish' ->
                     # 'FLYING FISH' (Mounts/Gliders) and 'DemonDog' ->
                     # 'DEMON DOG' (Pets) — the same labels as the group
@@ -872,35 +872,30 @@ class CodexGridMixin:
         return getattr(self, "_collection_sub", "pets")
 
     def _codex_collection_ok(self, item: dict, sub_tag: str) -> bool:
-        """True when a Z0 item belongs in the active Collection sub-view
-        (Mounts / Gliders / All). Pets never render Z0 (they're the 'Pets'
-        region). Unreleased/todo items aren't collectible yet — they live on
-        the Others tab; shop items are buyable now, so they stay."""
+        """True when an item belongs in the active Collection sub-view
+        (Mounts / Gliders / All). Pets render from their own 'Pets' region."""
         uid = item["id"]
         itype = (item.get("type") or "").lower()
         is_m = "mount" in itype or uid.startswith("Mount_")
         is_g = "glider" in itype or uid.startswith("Glider_")
-        # Shop and vendor items are obtainable now — a leftover 'unreleased'
-        # flag does not apply to them, so they stay in the obtainable lists.
-        is_unreleased = codex.is_unreleased(item)
         if sub_tag == "mounts":
-            return is_m and not is_unreleased
+            return is_m
         if sub_tag == "gliders":
-            return is_g and not is_unreleased
-        return (is_m or is_g) and not is_unreleased  # 'all'
+            return is_g
+        return is_m or is_g  # 'all'
 
     def _codex_collection_regions(self, all_sub: bool = False) -> dict[str, str]:
         """{region_id: header label} rendered by the Collection tab's active
-        sub-view: Pets region for 'pets', Z0 (type-filtered) for the rest, and
-        both for 'all' — the default view. `all_sub` forces the all view for a
-        search, which looks through every sub-view."""
+        sub-view: Pets / Mounts / Gliders regions, and all three for 'all' —
+        the default view. `all_sub` forces the all view for a search, which
+        looks through every sub-view."""
         sub = "all" if all_sub else self._codex_collection_sub_tag()
         if sub == "mounts":
-            return {"Z0": "Mounts"}
+            return {"Mounts": "Mounts"}
         if sub == "gliders":
-            return {"Z0": "Gliders"}
+            return {"Gliders": "Gliders"}
         if sub == "all":
-            return {"Pets": "Pets", "Z0": "Collection"}
+            return {"Pets": "Pets", "Mounts": "Mounts", "Gliders": "Gliders"}
         return {"Pets": "Pets"}  # 'pets' (and the safe default)
 
     def _codex_type_header(self, rid: str, ttype: str | None) -> str:
@@ -930,6 +925,8 @@ class CodexGridMixin:
             regions = self._codex_regions_to_show(current_rid, tab_label, is_global=False)
         for rid in regions:
             for item in codex.units_by_region(rid, ingame_order=True):
+                if rid in ("Mounts", "Gliders") and current_rid == "Pets" and not self._codex_collection_ok(item, self._codex_collection_sub_tag()):
+                    continue
                 if rid == "Z0" and current_rid == "Pets" and not self._codex_collection_ok(item, self._codex_collection_sub_tag()):
                     continue
                 if rid == "Z0" and current_rid == "Z0" and not self._codex_others_sub_ok(item, self._codex_others_sub_tag()):
@@ -1032,6 +1029,10 @@ class CodexGridMixin:
         """Orbs view active — swap the grid to the remaining-secret-orbs list."""
         self._set_dungeon_view_mode("orbs")
 
+    def _on_quest_list_toggled(self, checked: bool) -> None:
+        """Quests view active — swap the grid to the remaining-quests list."""
+        self._set_dungeon_view_mode("quests")
+
     def _on_collection_sub_toggled(self, checked: bool) -> None:
         """Collection sub-view (All / Pets / Mounts / Gliders) selected — the
         card-grid modes. Chests/Orbs are handled by their own handlers. Reads
@@ -1043,7 +1044,7 @@ class CodexGridMixin:
         if checked_btn is None:
             return
         tag = checked_btn.text().lower()
-        if tag in ("chests", "orbs"):
+        if tag in ("chests", "orbs", "quests"):
             return
         old_sub = getattr(self, "_collection_sub", "pets")
         if old_sub != tag and hasattr(self, "_nav_history") and not getattr(self._nav_history, "_restoring", False):
@@ -1053,22 +1054,26 @@ class CodexGridMixin:
         self._dungeon_list_mode = False
         self._refresh_codex_grid(reset_scroll=True)
 
-    def _set_dungeon_view_mode(self, mode: str) -> None:
+    def _set_dungeon_view_mode(self, mode: str, force: bool = False) -> None:
         """Switch between the card grid ('mobs'), the dungeon list ('list'),
-        the soulstone list ('soulstones'), the chests/orbs lists, and the
-        Other tab's NPC ('npcs') and reputation ('rep') lists. Skip the
-        refresh when the view didn't change."""
+        the soulstone list ('soulstones'), the chests/orbs/quests lists, and
+        the Other tab's NPC ('npcs') and reputation ('rep') lists. Skip the
+        refresh when the view didn't change, unless the grid is empty (the
+        page was rebuilt after eviction) or `force` is set (an explicit
+        navigation to this view must show fresh rows)."""
         cur = (getattr(self, "_chest_orb_kind", None)
                or ("npcs" if getattr(self, "_npc_list_mode", False)
                    else "rep" if getattr(self, "_rep_list_mode", False)
                    else "soulstones" if getattr(self, "_soulstones_mode", False)
                    else "list" if getattr(self, "_dungeon_list_mode", False)
                    else "mobs"))
-        if mode == cur:
+        grid = getattr(self, "_codex_grid", None)
+        grid_empty = grid is None or not isValid(grid) or grid.count() == 0
+        if mode == cur and not force and not grid_empty:
             return
         if hasattr(self, "_nav_history") and not getattr(self._nav_history, "_restoring", False):
             tab_label = self._codex_tabs.currentText().strip() if hasattr(self, "_codex_tabs") else ""
-            if tab_label == "Collection" and mode in ("chests", "orbs"):
+            if tab_label == "Collection" and mode in ("chests", "orbs", "quests"):
                 self._nav_history.record(f"codex:Collection:{cur.capitalize()}", f"codex:Collection:{mode.capitalize()}")
             elif tab_label == "Dungeons" and mode in ("list", "soulstones", "mobs"):
                 self._nav_history.record(f"codex:Dungeons:{cur.capitalize()}", f"codex:Dungeons:{mode.capitalize()}")
@@ -1078,8 +1083,8 @@ class CodexGridMixin:
         self._soulstones_mode = mode == "soulstones"
         self._npc_list_mode = mode == "npcs"
         self._rep_list_mode = mode == "rep"
-        self._chest_orb_kind = mode if mode in ("chests", "orbs") else None
-        if mode in ("chests", "orbs"):
+        self._chest_orb_kind = mode if mode in ("chests", "orbs", "quests") else None
+        if mode in ("chests", "orbs", "quests"):
             self._collection_sub = mode
         self._refresh_codex_grid(reset_scroll=True)
 

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+import re
+import struct
 import time
 
 log = logging.getLogger(__name__)
@@ -17,6 +19,7 @@ from .rift_tracker import RiftTracker, RiftStatus
 from .dps_source import DamageSourceManager
 from .dps_tracker import DpsTracker
 from .group_reader import GroupReader
+from .activity_progress import ActivityProgressReader
 from .game_state import GameState, read_game_state
 from . import attributes, game_state
 from ..constants import (OFF_HERO_OWNERPLAYER, OFF_FOE_OWNER, OFF_FOE_TARGET_OBJ,
@@ -53,6 +56,7 @@ class LiveModel:
         self.view = ViewCamera(proc, self.hl, self.locator.app)
         self.chests_resolver = ChestResolver()
         self.rift_tracker = RiftTracker(self)
+        self.activity_progress = ActivityProgressReader(proc, self.hl, self.locator)
         # Real combat-event source (DamageDisplay numbers / HUD group meter).
         # Lazy: its background thread starts on the first DPS tracker update,
         # and shutdown() below stops it (previously referenced but never set).
@@ -167,6 +171,14 @@ class LiveModel:
             return self.scene.elements(self.player_addr)
         except ProcError:
             return []
+
+    def activity_states(self):
+        """{activity_id: completed_once} from st.player.Progress.activities,
+        or None when the game is not attached or the read fails."""
+        try:
+            return self.activity_progress.states()
+        except Exception:
+            return None
 
     def player_xyz(self) -> XYZ | None:
         try:
@@ -317,7 +329,7 @@ class LiveModel:
         return [e for e in self.units() if e.is_enemy]
 
     @staticmethod
-    def _ranked(pool: list[Entity], xyz: XYZ, n: int, max_dist: float, use_2d: bool = False):
+    def _ranked(pool: list[Entity], xyz: XYZ, n: int | None, max_dist: float, use_2d: bool = False):
         if use_2d:
             ranked = sorted(((e, e.dist2d(xyz[0], xyz[1])) for e in pool), key=lambda t: t[1])
         else:
@@ -325,7 +337,7 @@ class LiveModel:
             
         if max_dist > 0:
             ranked = [(e, d) for e, d in ranked if d <= max_dist]
-        return ranked[:n]
+        return ranked if n is None else ranked[:n]
 
     def nearest_enemies(self, xyz: XYZ, n: int, max_dist: float = 0.0,
                         enemies_only: bool = False,
@@ -753,7 +765,7 @@ class LiveModel:
             return cls_name.replace("ent.hero.", "")
         return hero.unit_id or "Hero"
 
-    def nearest_group_members(self, xyz: XYZ, n: int, max_dist: float = 0.0,
+    def nearest_group_members(self, xyz: XYZ, n: int | None, max_dist: float = 0.0,
                               player_zone: str | None = None,
                               use_2d: bool = False):
         # A known enemy unit is never a player, even when the scene walk
@@ -761,7 +773,7 @@ class LiveModel:
         # PLAYERS list as a raw unit id). Real heroes have no codex enemy
         # id, so the codex check keeps them and drops only known mobs.
         pool = [e for e in self.units()
-                if e.is_hero and e.addr != self.player_addr
+                if e.is_player_hero and e.addr != self.player_addr
                 and not udata.is_codex_unit(e.unit_id)]
         # For group members, we ignore player_zone filtering if they are close enough (within max_dist)
         # as zone boundaries shouldn't hide teammates.
@@ -1184,11 +1196,72 @@ class LiveModel:
         return self.is_in_dungeon() or self.is_in_rift()
 
     def in_event_zone(self) -> bool:
-        """True in an event zone (Z4_Event / Snowflakes Realms). Overlays are
-        disabled there for now; it is not a dungeon/rift instance."""
+        """True in an event zone (Z4_Event / Snowflakes Realms). It is not a
+        dungeon/rift instance; it is a PVE Flag Run zone (see
+        `in_pve_flag_run_zone`), where the PVE Flag Run HUD can show."""
         try:
             return self.scene.event_zone(self.player_addr)
         except ProcError:
+            return False
+
+    def in_pve_flag_run_zone(self) -> bool:
+        """True in a PVE Flag Run event zone (Z4_Event / Snowflakes Realms).
+
+        Available to every user; the minimap's dev-only gate lives in the
+        overlay placement rules, not here.
+        """
+        return self.in_event_zone()
+
+    def in_pve_flag_run_lobby(self) -> bool:
+        """True in the PVE Flag Run event lobby (safe room before a match).
+
+        LIVE 2026-12-18: the lobby room has no team assigned yet (`hero.team`
+        is null); a running Snowball match sets Red/Blue on every hero. Keeps
+        the Entity HUD out of the lobby while it still shows in the match.
+        """
+        if not self.in_pve_flag_run_zone():
+            return False
+        try:
+            return self.hero_team(self.player_addr) is None
+        except Exception:
+            return False
+
+    def hero_has_flag(self, hero_addr: int | None) -> bool:
+        """True when the hero carries a Snowball event flag.
+
+        The game's own FlagBearer buff (`FlagBearer` / `FlagBearer_Red` /
+        `FlagBearer_Blue`) is the only readable carrier signal: the Snowball
+        activity's match context is empty on the client and the hero has no
+        flag field (live 2026-12-18).
+        """
+        if not hero_addr:
+            return False
+        try:
+            from . import inspect as insp
+            for b in insp.hero_buffs(self.proc, self.hl, hero_addr):
+                if str(b.get("kind") or "").lower().startswith("flagbearer"):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def hero_in_pve_flag_run_zone(self, hero_addr: int | None) -> bool:
+        """True when `hero_addr` is in the same PVE Flag Run event zone as the player.
+
+        A loaded hero can belong to another zone/layer (or be a foreign hero
+        object) even though the local client enumerates it. Check the hero's
+        own GameLayer for the Snowball event activity and require it to be the
+        local player's GameLayer, so the PVE Flag Run HUD and minimap only list actual
+        event-zone players. Unreadable data is False, never a guessed entry.
+        """
+        if not hero_addr or not self.player_addr:
+            return False
+        try:
+            if not self.scene.event_zone(hero_addr):
+                return False
+            my_gl = self.scene.gamelayer(self.player_addr)
+            return bool(my_gl) and self.scene.gamelayer(hero_addr) == my_gl
+        except Exception:
             return False
 
     def instance_state(self) -> tuple[bool, bool] | None:
@@ -1313,6 +1386,50 @@ class LiveModel:
             for u in self.units() or []:
                 if getattr(u, "addr", 0) == hero_addr:
                     return getattr(u, "hero_class", None) or resolve_hero_class(getattr(u, "cls", None), getattr(u, "unit_id", None)) or None
+        except Exception:
+            pass
+        return None
+
+    def hero_team(self, hero_addr: int | None) -> str | None:
+        """CTF team label ('Red' | 'Blue') for a hero in the Snowball event.
+
+        Read from the reflected `ent.Hero.team` field (a Virtual object).
+        LIVE 2026-12-18: that object holds the game's team term string
+        (`SnowballTeamRed` / `SnowballTeamBlue`). The Virtual object has no
+        reflected sub-field names, so scan its small body for the term String
+        and accept only a Red/Blue team term; missing/unreadable data returns
+        None rather than a guessed team.
+        """
+        if not hero_addr:
+            return None
+        try:
+            hero_type = self.hl.ptr(hero_addr)
+            if not hero_type:
+                return None
+            off = self.hl.field_offset(hero_type, "team")
+            if not off:
+                return None
+            team_obj = self.hl.ptr(hero_addr + off)
+            if not team_obj:
+                return None
+            raw = self.proc.try_read(team_obj, 0x80)
+            if not raw:
+                return None
+            for i in range(0, len(raw) - 7, 8):
+                ptr = struct.unpack_from("<Q", raw, i)[0]
+                if not _is_ptr(ptr):
+                    continue
+                try:
+                    if self.hl.class_of(ptr) != "String":
+                        continue
+                    term = self.hl.hl_string(ptr)
+                except Exception:
+                    continue
+                if not term:
+                    continue
+                m = re.search(r"team[_ ]*(red|blue)\b", term, re.I)
+                if m:
+                    return m.group(1).capitalize()
         except Exception:
             pass
         return None

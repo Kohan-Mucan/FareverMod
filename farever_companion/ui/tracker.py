@@ -47,25 +47,31 @@ POS_CLEAR = 10.0
 # than point at a corpse neither surface still shows.
 ARRIVE_CLEAR_DIST = {"dungeon": ARRIVE_CLEAR, "soulstone": ARRIVE_CLEAR,
                      "rift": ARRIVE_CLEAR, "obelisk": ARRIVE_CLEAR,
-                     "pos": POS_CLEAR,
+                     "pos": POS_CLEAR, "food": POS_CLEAR,
                      "death": LAST_DEATH_CLEAR_RANGE}
 # Both of those are places on a FLOOR, not just points on the map: a spawn
 # 8m away and 20m below (over a ledge, through the floor of a hatch) is not
 # walked onto, and a corpse on the floor under your feet is not walked up
 # to. `LEVEL_DZ` is the needle's own same-level threshold, so the ▲/▼ mark
 # it draws and the arrival rule agree on what "same level" means.
-SAME_LEVEL_KINDS = ("pos", "death")
+SAME_LEVEL_KINDS = ("pos", "death", "activity")
 # The kinds whose tracked key is a world coordinate ("x,y,z|label[|id]"): the
 # minimap's markers and the codex's pins. ONE set, because three places used to
 # spell it out for themselves and had drifted - the HUD's `static` alias below,
 # `_fixed_waypoint` and `_target`'s coordinate branch.
-WAYPOINT_KINDS = frozenset({"pos", "chest", "chest_orb", "recipe", "dungeon",
-                            "rift", "obelisk", "soulstone", "death",
-                            "checkpoint"})
+WAYPOINT_KINDS = frozenset({"pos", "food", "chest", "chest_orb", "recipe",
+                            "dungeon", "rift", "obelisk", "soulstone",
+                            "death", "checkpoint", "activity"})
 # The HUD's `static` row kind stands in for every fixed waypoint that has no row
 # kind of its own, plus a respawn point (which the HUD files as static too).
 STATIC_ALIAS_KINDS = (WAYPOINT_KINDS | {"respawn"}) - {"chest", "chest_orb",
                                                        "recipe", "death"}
+
+# Kinds whose tracked target the profile can mark done (a chest, chest orb,
+# recipe chest, secret orb, or POI/NPC spot). When the profile says the
+# target is done, the tracker drops it on its own tick - even when no HUD is
+# on screen. Food is NOT here: a food spot is never a "done" POI.
+_DONE_CLEAR_KINDS = frozenset({"orb", "chest", "chest_orb", "recipe", "pos"})
 
 
 def track_id_part(key) -> str:
@@ -127,6 +133,9 @@ N_BASE = 0.65
 N_TAIL = 1.3
 N_TAIL_W = 0.25
 RING_R = 0.7
+# The tracked mob's on-screen marker (dev track line only): the head point sits
+# this far above the unit's feet position, so the marker floats over the mob.
+MOB_MARK_DZ = 2.0
 
 
 def _game_window_rect(pid: int):
@@ -225,10 +234,64 @@ class TrackController(QtCore.QObject):
                 self._needle.hide()
         elif self.s.track_kind and self.s.track_id:
             self._start()
-        elif getattr(self.s, "gather_assist", False):
-            # The loop is a TARGET and targets are never written to disk, so
-            # the settings bit is what brings Gather Assist back on attach.
+        elif self._gather_loop_default():
+            # The harvest loop is always on: with no other target the needle
+            # walks the ticked gatherables (see `GATHER_NEXT`). It is a TARGET
+            # and targets are never written to disk, so it starts on attach.
             self.track("gather", GATHER_NEXT)
+
+    def _kind_layer_on(self, kind: str) -> bool:
+        """True when this target kind's layer is on for a tracker surface.
+
+        Entity HUD and minimap each have their own switch; either one on keeps
+        the kind visible and trackable. Unknown/unlayered kinds stay on. Tests
+        use a bare settings double: missing Entity attrs default to on.
+        """
+        if isinstance(self.s, _VolatileTrackSettings):
+            return True
+        k = str(kind or "")
+        if not k:
+            return True
+        if k == "gather":
+            pairs = (("show_gatherables", True), ("minimap_gatherables", False))
+        elif k in ("chest", "chest_orb", "recipe"):
+            pairs = (("show_chests", True), ("minimap_chests", False))
+        elif k == "orb":
+            pairs = (("show_orbs", True), ("minimap_orbs", False))
+        elif k == "activity":
+            pairs = (("show_activities", True), ("minimap_activities", False))
+        elif k == "unit":
+            pairs = (("show_enemies", True), ("minimap_enemies", False),
+                     ("show_spark_mobs", True), ("minimap_spark_mobs", False),
+                     ("show_companions", True), ("minimap_companions", False))
+        elif k == "hero":
+            pairs = (("show_group_members", True), ("minimap_players", False))
+        elif k == "death":
+            pairs = (("entity_last_death", True), ("minimap_last_death", False))
+        elif k in ("obelisk", "soulstone"):
+            pairs = (("show_obelisks", True), ("minimap_obelisks", False),
+                     ("minimap_soulstones", False))
+        else:
+            return True
+        return any(bool(getattr(self.s, attr, default)) for attr, default in pairs)
+
+    def _gather_loop_default(self) -> bool:
+        """True when an empty target falls back to the harvest loop.
+
+        Only the main compass: the Dungeon HUD needle keeps an empty default.
+        The loop follows the same layer rule as every other target group: no
+        gatherables on the Entity HUD or the minimap, or no ticked type, means
+        no harvest-loop fallback (a finished quest must not start tracking a
+        plant the user has switched off).
+        """
+        if isinstance(self.s, _VolatileTrackSettings):
+            return False
+        if not self._kind_layer_on("gather"):
+            return False
+        types = getattr(self.s, "show_gatherable_types", None)
+        if types is not None and not types:
+            return False
+        return True
 
     def shutdown(self) -> None:
         self._timer.stop()
@@ -320,10 +383,6 @@ class TrackController(QtCore.QObject):
         if kind == "orb" and key not in geo_orbs.by_id():
             return
         self.s.track_kind, self.s.track_id = kind, key
-        # The switch IS this target: tracking anything else (a row click, an
-        # orb, a specific plant type) turns the harvest loop off.
-        if hasattr(self.s, "gather_assist"):
-            self.s.gather_assist = (kind == "gather" and key == GATHER_NEXT)
         self._gather_pick = None
         self._gather_name = ""
         self._track_in_instance = self._in_instance()
@@ -335,21 +394,35 @@ class TrackController(QtCore.QObject):
         self.changed.emit()
 
     def clear(self, reason: str = "unspecified") -> None:
-        _dev_track_clear_log(
-            f"reason={reason} kind={getattr(self.s, 'track_kind', '') or ''} "
-            f"target={getattr(self.s, 'track_id', '') or ''}")
+        prev_kind = getattr(self.s, "track_kind", "") or ""
+        prev_id = getattr(self.s, "track_id", "") or ""
+        # Log only a real clear: a no-op clear on an empty tracker (a map
+        # change, a detach) used to add an empty "kind= target=" line.
+        if prev_kind or prev_id:
+            _dev_track_clear_log(
+                f"reason={reason} kind={prev_kind} target={prev_id}")
         self.s.track_kind = self.s.track_id = ""
-        if hasattr(self.s, "gather_assist"):
-            self.s.gather_assist = False
         self._gather_pick = None
         self._gather_name = ""
         self._lock_addr = None
         self._hard_lock = False
         self._track_in_instance = False
+        # The harvest loop is the only cross-kind fallback. It may take over
+        # only when gatherables is on AND the cleared target's own layer was
+        # on: a group switched off must clear empty, never jump to another
+        # group (reported live after a quest switched Gatherables off).
+        fallback = (self._gather_loop_default()
+                    and (not prev_kind or self._kind_layer_on(prev_kind)))
+        if fallback:
+            self.s.track_kind, self.s.track_id = "gather", GATHER_NEXT
+            self._track_in_instance = self._in_instance()
         self.s.save()
-        self._timer.stop()
-        if self._needle is not None:
-            self._needle.hide()
+        if self.model is not None and fallback:
+            self._start()
+        else:
+            self._timer.stop()
+            if self._needle is not None:
+                self._needle.hide()
         self.changed.emit()
 
     @property
@@ -500,11 +573,97 @@ class TrackController(QtCore.QObject):
                     return True
         return False
 
+    def _tracked_target_done(self, kind: str, key) -> bool:
+        """True when the tracked target is marked done for this profile.
+
+        `key` is the waypoint key ("x,y,z|label[|id]") or, for kind "orb",
+        the orb id. A burst child still held in its saved chest-orb group
+        is not done here: the group tick prunes it when collected, and only
+        then does this check fire. Activity orbs (ChestOrb / TimerCollectRun)
+        are marked done under their activity base id, so the base id counts
+        too when the key names a child. Honours the Entity HUD's "Hide
+        Collected" switch, the same gate the HUD's own done-clear uses.
+        Never raises.
+        """
+        if kind == "activity":
+            # World-map quest: done when its id is saved in the profile done
+            # list (auto-marked after a stable live read, or right-clicked).
+            if "|" not in str(key):
+                return False
+            tid = track_id_part(key)
+            is_done = getattr(self.s, "is_done", None)
+            if not tid or not callable(is_done):
+                return False
+            profile = None
+            try:
+                if self.model is not None:
+                    profile = self.model.player_profile()
+            except Exception:
+                profile = None
+            try:
+                return bool(is_done(tid, profile))
+            except Exception:
+                return False
+        if kind not in _DONE_CLEAR_KINDS:
+            return False
+        if not getattr(self.s, "entity_hide_collected", True):
+            return False
+        is_done = getattr(self.s, "is_done", None)
+        if not callable(is_done):
+            return False
+        tid = str(key or "") if kind == "orb" else track_id_part(key)
+        if not tid:
+            return False
+        if kind != "orb" and self._tracked_child_in_group(key):
+            return False
+        profile = None
+        try:
+            if self.model is not None:
+                profile = self.model.player_profile()
+        except Exception:
+            profile = None
+        try:
+            if is_done(tid, profile):
+                return True
+        except Exception:
+            return False
+        try:
+            # Orb tails (_Orb_<n>, _StartOrb_<n>, _Chest_<n>): the activity
+            # base is what the profile marks done.
+            from ..core.chest_orb_groups import activity_base_id
+            base = activity_base_id(tid) or ""
+        except Exception:
+            base = ""
+        if base and base != tid:
+            try:
+                return bool(is_done(base, profile))
+            except Exception:
+                return False
+        return False
+
+    def _activity_live_orb(self, key):
+        """Next live event orb for a tracked activity key, or None."""
+        if "|" not in str(key) or self.model is None:
+            return None
+        aid = track_id_part(key)
+        if not aid:
+            return None
+        try:
+            els = self.model.live_chest_orbs()
+        except Exception:
+            return None
+        from ..geo import activities as geo_activities
+        return geo_activities.live_orb_target(els, aid)
+
     def _target(self):
         """(x, y, z, label) of the current target, or (None, label) shapes:
         returns None when the target is gone for good, ('searching', label)
         when a tracked unit just isn't in the loaded scene right now."""
         kind, key = self.s.track_kind, self.s.track_id
+        if kind and not self._kind_layer_on(kind):
+            # The target's layer is off: drop it. clear() sees the layer off
+            # and will not fall back to another group either.
+            return None
         if self._fixed_waypoint(kind, key) and self._space_changed():
             # A burst child still held in its saved group stays a valid
             # target: it was tracked in THIS space (a hand pick on its
@@ -515,14 +674,30 @@ class TrackController(QtCore.QObject):
             else:
                 return None
         if kind == "orb":
+            if self._tracked_target_done(kind, key):
+                return None
             o = geo_orbs.by_id().get(key)
             if o is None:
                 return None
             return (o.x, o.y, o.z,
                     f"{geo_orbs.orb_label(key)} · {geo_orbs.orb_region_name(o)}")
         if kind in WAYPOINT_KINDS or kind in ("gather", "respawn"):
+            # A tracked chest / orb / POI that the profile already marks done
+            # is no longer a target (even with the Entity HUD closed).
+            if self._tracked_target_done(kind, key):
+                return None
+            if kind == "activity":
+                orb = self._activity_live_orb(key)
+                if orb is not None:
+                    ox, oy, oz, onum = orb
+                    base_lbl = str(key).split("|")[1] if "|" in str(key) else "Activity"
+                    lbl = (f"{base_lbl} · Orb {onum}"
+                           if onum is not None else base_lbl)
+                    return (ox, oy, oz, lbl)
             # fixed waypoint: "x,y,z|label[|id]" (any minimap marker)
             if kind == "gather" and "|" not in key:
+                if key == GATHER_NEXT and not self._gather_loop_default():
+                    return None
                 # One resolver for both: Gather Assist (`GATHER_NEXT`) walks
                 # every ticked type, a row click pins ONE type. Neither may
                 # point at a node the scan no longer has, which is what the
@@ -895,11 +1070,24 @@ class TrackController(QtCore.QObject):
                     # but keep going, so the clamped track line below
                     # still draws instead of the centred legacy fallback.
                     head = tail = None
+        # A tracked live unit (a mob, or a tracked player) draws a marker on
+        # the game screen itself, over its head, like the Rust rebuild's
+        # marker overlay. It is a screen overlay, so it shows through walls.
+        # No ground line for a unit: the line made the mob marker look off.
+        mob = None
+        is_live_unit = (not searching
+                        and getattr(self.s, "track_kind", "") in ("unit", "hero"))
+        if is_live_unit:
+            mxy = nav.target_on_screen(M, tx, ty, tz + MOB_MARK_DZ, rw, rh)
+            if mxy is not None:
+                mob = (mxy[0], mxy[1], mxy[2], label)
         # The source-run track line (Settings.compass_track_line): the
         # player's own ground point and the target's, both projected through
         # this camera, so the needle can join them. Computing it here is what
-        # keeps the line on the ground the needle already lies on.
+        # keeps the line on the ground the needle already lies on. Fixed
+        # waypoint targets only - a live unit uses the marker above.
         if (track is None and not searching and dist > ARRIVE
+                and not is_live_unit
                 and getattr(self.s, "compass_track_line", False)):
             # `nav.needle_xy` for the player (in front of the camera);
             # `nav.clamped_target_xy` for the target, whose behind-camera
@@ -916,5 +1104,5 @@ class TrackController(QtCore.QObject):
         text_xy = (sum(p[0] for p in ring) / len(ring),
                    max(p[1] for p in all_pts) + 6)
         n.set_scene(head, tail, ring, text_xy, dist, dz, label,
-                    track_line=track)
+                    track_line=track, mob=mob)
         return True

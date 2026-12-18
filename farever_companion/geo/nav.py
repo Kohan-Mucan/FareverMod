@@ -93,6 +93,26 @@ def clamped_target_xy(M, x: float, y: float, z: float, width: float,
             min(max(sy, margin), max(margin, height - margin)))
 
 
+def target_on_screen(M, x: float, y: float, z: float, width: float,
+                     height: float, margin: float = 24.0):
+    """World point -> (screen_x, screen_y, on_screen) for an on-screen marker.
+
+    A front point that lands inside the window keeps on_screen True and its
+    exact pixel. A point behind the camera or outside the window falls back to
+    `clamped_target_xy` (edge of the window, the way the target lies) with
+    on_screen False. None only when the point sits on the camera plane.
+    """
+    p = project(M, x, y, z)
+    if p is not None:
+        sx, sy = screen_xy(p[0], p[1], width, height)
+        if 0.0 <= sx <= width and 0.0 <= sy <= height:
+            return sx, sy, True
+    c = clamped_target_xy(M, x, y, z, width, height, margin)
+    if c is None:
+        return None
+    return c[0], c[1], False
+
+
 def ground_view_phi(M, px: float, py: float, pz: float) -> float | None:
     """The minimap/needle view rotation derived from the real camera matrix:
     the ground direction that maps to screen-up, via the screen-space jacobian

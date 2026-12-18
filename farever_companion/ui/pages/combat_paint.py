@@ -14,6 +14,7 @@ inert and installs nothing.
 from __future__ import annotations
 
 from PySide6 import QtCore, QtWidgets
+from shiboken6 import isValid
 
 from ...core.bridge_log import dev_mode
 
@@ -45,7 +46,15 @@ class PaintCounter(QtCore.QObject):
     def detach(self) -> None:
         """Remove every filter. The counts stay for the summary already read."""
         for widget in list(self._watched):
-            widget.removeEventFilter(self)
+            # A watched child can be deleted while the page is open (dynamic
+            # labels). The C++ object is gone then, so skip it instead of
+            # raising "Internal C++ object already deleted".
+            if not isValid(widget):
+                continue
+            try:
+                widget.removeEventFilter(self)
+            except RuntimeError:
+                continue
         self._watched.clear()
         self._pending.clear()
         self.active = False
@@ -71,6 +80,9 @@ class PaintCounter(QtCore.QObject):
     def eventFilter(self, obj, ev):  # noqa: N802
         surface = self._watched.get(obj)
         if surface is None:
+            return False
+        if not isValid(obj):
+            self._watched.pop(obj, None)
             return False
         kind = ev.type()
         if kind == QtCore.QEvent.ChildAdded:

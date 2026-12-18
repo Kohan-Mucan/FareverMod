@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 
 from ...config.model import LAST_DEATH_CLEAR_RANGE
+from ...core import game_state
 from ..nav_needle import LEVEL_DZ
 
 
@@ -67,6 +68,21 @@ class LastDeathMixin:
             float(getattr(dps, "last_local_death_m", 0.0) or 0.0))
         self._last_death_hook()
 
+    def _ignore_instance_death(self) -> None:
+        """A death inside a dungeon/rift is not a world corpse: never record
+        it, and dismiss its marker so no surface picks it up after leaving."""
+        try:
+            marker = float(getattr(getattr(self.model, "dps", None),
+                                   "last_local_death_m", 0.0) or 0.0)
+        except Exception:
+            return
+        self._death_m = marker
+        self._forget_last_death()
+        try:
+            self.s.dismiss_last_death(marker)
+        except Exception:
+            pass
+
     def _track_last_death(self, zone_id, xyz) -> None:
         try:
             marker = float(getattr(getattr(self.model, "dps", None),
@@ -75,6 +91,14 @@ class LastDeathMixin:
             return
         if self._death_m is None:            # opened mid-session: baseline only
             self._death_m = marker
+            return
+        try:
+            in_inst = bool(game_state.in_instance(self.model))
+        except Exception:
+            in_inst = False
+        if in_inst:
+            if marker != self._death_m or self._death_xyz is not None:
+                self._ignore_instance_death()
             return
         if self.s.last_death_dismissed(marker):
             self._death_m = marker

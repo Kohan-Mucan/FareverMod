@@ -13,7 +13,7 @@ from collections import defaultdict
 from .. import theme
 from ...core import game_state
 from ...data import icons, names, units as udata
-from ...geo import orbs as geo_orbs
+from ...geo import activities as geo_activities, orbs as geo_orbs
 from .entity_rows import (
     RowSpec, dist_text, hud_view_phi, level_dz, side_bearing)
 from .minimap_render import done_marker
@@ -167,7 +167,9 @@ class EntityRenderMixin:
                 # but use the Accent for the name color and tracking status.
                 icon_col = theme.KIND_COLOR.get(e.kind, theme.DANGER)
                 name_col = self.s.hud_accent or theme.ACCENT
-                spark_sheet = "collection" if (icons.has_icon("collection", e.unit_id) and not icons.has_icon("Units", e.unit_id)) else "Units"
+                spark_sheet = next(
+                    (sh for sh in ("pets", "collection") if icons.has_icon(sh, e.unit_id)),
+                    "Units")
 
                 dz = level_dz(e.z, pz)
                 specs.append(RowSpec(
@@ -427,7 +429,7 @@ class EntityRenderMixin:
                 hidden_comps = set(self.s.get_companion_hidden_units(profile))
                 if last[0] in hidden_comps:
                     specs.append(RowSpec(
-                        "collection", last[0], theme.MUTED, last[1], theme.MUTED,
+                        "pets", last[0], theme.MUTED, last[1], theme.MUTED,
                         sub="Undo Last Hidden", value="HIDDEN",
                         highlight=True, outlined=True,
                         cb=lambda: panel._unhide_last_comp() if panel else None,
@@ -678,11 +680,16 @@ class EntityRenderMixin:
             for f in sorted(self._foods, key=_fdist)[:4]:
                 disp_name, iid = _cat.resolve_food_info(f.name)
                 dz = level_dz(f.z, pz)
+                pos_key = f"{f.x:.1f},{f.y:.1f},{f.z:.1f}|{disp_name}"
+                _it = getattr(self, "_is_tracked", None)
+                tracked = bool(_it and _it("food", pos_key))
+                _tr = getattr(self, "_track", None)
                 common = dict(
                     accent="#FB923C", name=disp_name, name_color="#FDBA74",
                     value=dist_text(_fdist(f),
                                     side_bearing(phi, px, py, f.x, f.y)),
-                    level_dz=dz,
+                    level_dz=dz, bold=tracked, highlight=tracked,
+                    cb=(lambda k=pos_key: _tr("food", k)) if _tr else None,
                     key=("food", getattr(f, "addr", None)))
                 food_specs.append(RowSpec("item", iid, **common))
             if food_specs:
@@ -776,6 +783,71 @@ class EntityRenderMixin:
                 self.rift_box.hide()
         else:
             self.rift_box.hide()
+
+        # 6.4) render undone quests (world activities not yet completed)
+        _acts = getattr(self, "_activities", None)
+        if _acts and getattr(self.s, "show_activities", False):
+            a_specs = []
+            _alive = getattr(self, "_activity_live", None)
+            for a in _acts:
+                akey = ("activity", a.id)
+                asel = self._sel == akey
+                atkey = geo_activities.track_key(a)
+                atracked = self._is_tracked("activity", atkey)
+                tx, ty, tz = a.x, a.y, a.z
+                if atracked and _alive is not None:
+                    tx, ty, tz = _alive[0], _alive[1], _alive[2]
+                ad = (math.hypot(tx - px, ty - py)
+                      if px is not None and py is not None else 0.0)
+                # Like orbs/chests: the second line shows only on the tracked
+                # row. Untracked quest rows stay one line.
+                asub = ""
+                if atracked:
+                    if _alive is not None and _alive[3] is not None:
+                        asub = "◈ TRACKING  ·  ORB " + str(_alive[3])
+                    else:
+                        asub = "◈ TRACKING  ·  " + geo_activities.kind_label(a.kind)
+                        _objs = getattr(a, "objectives", ()) or ()
+                        if _objs:
+                            _otxt = _objs[0] + ("…" if len(_objs) > 1 else "")
+                            asub += "  ·  " + _otxt
+                acol = self.s.hud_accent if (asel or atracked) else theme.KIND_COLOR.get("activity", theme.ACCENT)
+                a_specs.append(RowSpec(
+                    None, None, acol, a.name,
+                    self.s.hud_accent if (asel or atracked) else theme.TEXT,
+                    sub=asub,
+                    sub_color=(self.s.hud_accent if atracked else theme.MUTED),
+                    value=dist_text(ad, side_bearing(phi, px, py, tx, ty)),
+                    level_dz=level_dz(tz, pz),
+                    bold=asel or atracked, highlight=asel or atracked,
+                    ui_icon=geo_activities.activity_icon(a),
+                    icon_pixmap=icons.asset_icon(
+                        geo_activities.activity_icon(a), isz),
+                    outlined=True, outline_border=2,
+                    cb=(lambda k=akey: self._select(*k)),
+                    right_cb=(lambda aid=a.id, nm=a.name:
+                              self._toggle_activity_done(aid, nm)),
+                    key=akey))
+            self.activity_box.header.set_text("QUESTS  ·  " + str(len(a_specs)))
+            self.activity_box.header.set_tag("")
+            _last_done = getattr(self, "_last_done_act", None)
+            if _last_done:
+                _done_ids = {str(d or "").casefold() for d in (done_list or [])}
+                if _last_done[0].casefold() in _done_ids:
+                    a_specs.append(RowSpec(
+                        None, None, theme.MUTED, _last_done[1], theme.MUTED,
+                        sub="Undo Last Done", value="DONE",
+                        highlight=True, outlined=True,
+                        ui_icon=geo_activities.DONE_ICON,
+                        icon_pixmap=icons.asset_icon(
+                            geo_activities.DONE_ICON, isz),
+                        cb=self._undo_last_activity_done,
+                        right_cb=self._undo_last_activity_done,
+                        key=("activity_done", _last_done[0])))
+            self.activity_box.show()
+            self.activity_box.fill(a_specs, isz)
+        elif hasattr(self, "activity_box"):
+            self.activity_box.hide()
 
         # 6.5) render tracked static POIs (Dungeons/Obelisks/Waypoints)
         specs = []

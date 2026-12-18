@@ -18,6 +18,13 @@ CARD_MIN_W = 100
 CARD_MIN_W_COMPACT = 92
 
 
+def _soft_accent(color: str, keep: float = 0.62) -> str:
+    """A dimmer copy of a color (scaled toward black), so a thick round
+    outline ring in Outline view reads as a calm blue and does not glare."""
+    c = QtGui.QColor(color)
+    return QtGui.QColor(int(c.red() * keep), int(c.green() * keep), int(c.blue() * keep)).name()
+
+
 class CodexUnitCard(QtWidgets.QFrame):
     """A visual card for a mob or pet in the bestiary."""
     # Right-click toggles the card, so the app-wide copy menu skips it. It is
@@ -62,7 +69,6 @@ class CodexUnitCard(QtWidgets.QFrame):
         # Badges are lazily created on demand in set_active() to avoid allocating
         # 10+ child QWidgets for every card when 90% of cards show no badges.
         self._check_icon = None
-        self._hide_icon = None
         self._dungeon_ico = None
         self._chest_ico = None
         self._vendor_ico = None
@@ -111,7 +117,7 @@ class CodexUnitCard(QtWidgets.QFrame):
             icon_val = os.path.splitext(os.path.basename(icon_val))[0]
 
         self.icon_id = icon_val
-        self.sheet = "collection" if data.get("is_critter") else "units"
+        self.sheet = "pets" if data.get("is_critter") else "units"
         # A card can name art the sheet does not carry under that name: the
         # `Shop_Frostlet` card names `Shop_IceGem`, the `Beetle_Ice_01` card
         # `Beetle_Cristal_Ice_01`, and the White Frostacean `Crab_IceCrystal01`
@@ -132,12 +138,11 @@ class CodexUnitCard(QtWidgets.QFrame):
         
         self.set_active(active)
 
-    # Every badge whose x follows the card's width (all of them except the
-    # top-left hide eye, which is pinned at x=4). `set_active` places them for
+    # Every badge whose x follows the card's width . `set_active` places them
     # the width the card had when its state last changed — its 100/92px
     # minimum at construction, before the grid gives the column its real
     # share — so a resize has to move them to the anchored spots again.
-    _BADGE_ATTRS = ("_check_icon", "_mob_ico", "_soulstone_ico",
+    _BADGE_ATTRS = ("_mob_ico", "_soulstone_ico",
                     "_achievement_ico", "_shop_ico", "_dungeon_ico",
                     "_chest_ico", "_vendor_ico", "_spark_ico")
 
@@ -158,7 +163,7 @@ class CodexUnitCard(QtWidgets.QFrame):
             b = getattr(self, attr, None)
             if b is None:
                 continue
-            b.move(w - 24 if attr == "_check_icon" else x_off, b.y())
+            b.move(x_off, b.y())
 
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
         # Sticker (compact) view: the cards sit close together, so a press on
@@ -184,7 +189,7 @@ class CodexUnitCard(QtWidgets.QFrame):
                 self.selected.emit(self.uid)
         super().mousePressEvent(event)
 
-    def _badge(self, attr: str, size: int = 21) -> C.IconTile:
+    def _badge(self, attr: str, size: int = 21, parent=None) -> C.IconTile:
         """The lazily created badge, explicitly HIDDEN until a caller shows it.
 
         A fresh child widget is not `isHidden()` while its parent card is
@@ -196,7 +201,7 @@ class CodexUnitCard(QtWidgets.QFrame):
         """
         w = getattr(self, attr, None)
         if w is None:
-            w = C.IconTile(size=size, parent=self)
+            w = C.IconTile(size=size, parent=parent or self)
             w.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
             w.setVisible(False)
             setattr(self, attr, w)
@@ -252,50 +257,60 @@ class CodexUnitCard(QtWidgets.QFrame):
         else:
             self.setToolTip(f"ID: {self.data['id']}{drop_line}{ach_line}")
 
-        # Update hide icon badge
-        if not active and not self.locked:
-            h_ico = self._badge("_hide_icon", 20)
-            h_ico.set_ui_icon("eye-off", theme.ACCENT)
-            h_ico.move(4, 2)
-            h_ico.setVisible(True)
-        else:
-            self._hide_badge("_hide_icon")
 
         is_boss = self.data.get("is_boss", False)
         is_elite = self.data.get("is_elite", False)
-        is_critter = self.data.get("is_critter", False) or self.sheet == "collection"
+        is_critter = self.data.get("is_critter", False) or self.sheet in ("collection", "pets")
         # The VARIANT question ("is this a sparkling one"), asked through the one
         # shared predicate instead of a private `"spark" in name` test — the same
         # answer the rest of the app gives, including for the `_Spark` companions
         # and the `<creature> Sparkle` elementals the build's own test misses.
         is_spark_critter = is_critter and udata.is_spark_variant(self.uid)
         
-        # Apply icon style
+        # Apply icon style. A hidden card (not active, not locked) gets the
+        # FADED art with the eye-off glyph over it, drawn into the tile
+        # pixmap so the tile border/outline stays exactly as it is.
+        hidden = (not active) and not self.locked
         if self.compact:
-            self.icon_tile.set(self.sheet, self.icon_id, accent="#00000000")
-            
-            if is_boss or is_spark_critter:
-                bcol = theme.GOLD if active else "#a16207"
-                if is_critter:
-                    self.icon_tile.set_outlined(self.sheet, self.icon_id, accent=bcol, border=4)
-                    self.icon_tile.setStyleSheet("border: 0; background: transparent;")
-                else:
-                    self.icon_tile.setStyleSheet(f"border: 4px solid {bcol}; border-radius: 40px; background: transparent;")
+            # Outline view: EVERY card gets the round ring (gold boss, silver
+            # elite, accent plain/pet) with the art floating on a transparent
+            # tile. Hidden and visible look the same; the only hidden change
+            # is the faded art plus the eye-off glyph.
+            blue = _soft_accent(theme.ACCENT)   # soft blue for the plain ring / glyph
+            is_spark = is_spark_critter or udata.is_spark_variant(self.uid)
+            if is_boss or is_spark:
+                bcol = theme.GOLD      # bosses and every sparkling creature
             elif is_elite:
-                bcol = theme.SILVER if active else "#717171"
-                self.icon_tile.setStyleSheet(f"border: 4px solid {bcol}; border-radius: 40px; background: transparent;")
+                bcol = theme.SILVER
             else:
-                self.icon_tile.setStyleSheet("border: 0; background: transparent;")
+                bcol = blue
+            if hidden:
+                self.icon_tile.setPixmap(icons.hidden_tile(
+                    self.sheet, self.icon_id, 80, bcol,
+                    glyph_accent=blue, flat=True))
+            else:
+                self.icon_tile.set(self.sheet, self.icon_id, accent="#00000000")
+            self.icon_tile.setStyleSheet(f"border: 4px solid {bcol}; border-radius: 40px; background: transparent;")
             
             self.setStyleSheet("QFrame#Cell { background-color: transparent; border: 0; }")
         else:
             accent = theme.ACCENT if active else theme.ACCENT_DIM
             if is_spark_critter:
                 bcol = theme.GOLD if active else "#a16207"
-                self.icon_tile.set_outlined(self.sheet, self.icon_id, accent=bcol, border=4)
+                if hidden:
+                    self.icon_tile.setPixmap(icons.hidden_tile(
+                        self.sheet, self.icon_id, 80, bcol,
+                        glyph_accent=theme.ACCENT, outlined_border=4))
+                else:
+                    self.icon_tile.set_outlined(self.sheet, self.icon_id, accent=bcol, border=4)
                 self.icon_tile.setStyleSheet("border: 0;")
             else:
-                self.icon_tile.set(self.sheet, self.icon_id, accent=accent)
+                if hidden:
+                    self.icon_tile.setPixmap(icons.hidden_tile(
+                        self.sheet, self.icon_id, 80, accent,
+                        glyph_accent=theme.ACCENT))
+                else:
+                    self.icon_tile.set(self.sheet, self.icon_id, accent=accent)
                 if is_boss:
                     bcol = theme.GOLD if active else "#a16207"
                     self.icon_tile.setStyleSheet(f"border: 2px solid {bcol};")
@@ -314,13 +329,16 @@ class CodexUnitCard(QtWidgets.QFrame):
         color = theme.TEXT if active else theme.DIM
         self.name_lbl.setStyleSheet(f"font-size: 11px; font-weight: bold; color: {color};")
 
-        # Update check icon
+        # Done check: a badge centred ON the art tile, parented to it so it
+        # always travels with the picture. One cached pixmap per size/colour.
         is_complete = self.progress >= 3
         if is_complete:
-            c_ico = self._badge("_check_icon", 20)
-            c_ico.set_ui_icon("check", theme.GOOD if active else theme.DIM)
-            c_ico.move(self.width() - 24, 2)
+            c_ico = self._badge("_check_icon", 34, parent=self.icon_tile)
+            c_ico.setPixmap(icons.done_overlay(34, theme.GOOD if active else theme.DIM))
+            c_ico.move((self.icon_tile.width() - 34) // 2,
+                       (self.icon_tile.height() - 34) // 2)
             c_ico.setVisible(True)
+            c_ico.raise_()
         else:
             self._hide_badge("_check_icon")
 

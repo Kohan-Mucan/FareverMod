@@ -55,7 +55,7 @@ def dev_launch() -> bool:
 # this tuple against config._PROP_MAP so a new overlay key can't silently
 # miss its persistence mapping.
 OPEN_STATE_OVERLAYS = ("entity", "map", "dungeon", "speedrun", "dps",
-                       "dummy")
+                       "dummy", "pve_flag_run", "pve_flag_run_map")
 
 
 def _is_app_process() -> bool:
@@ -591,6 +591,8 @@ _PROP_MAP: dict[str, tuple[str, str]] = {
     "open_overlay_speedrun": ("open_overlays", "speedrun"),
     "open_overlay_dps": ("open_overlays", "dps"),
     "open_overlay_dummy": ("open_overlays", "dummy"),
+    "open_overlay_pve_flag_run": ("open_overlays", "pve_flag_run"),
+    "open_overlay_pve_flag_run_map": ("open_overlays", "pve_flag_run_map"),
     "dps_bare": ("dps_options", "bare"),
     "dps_transparent": ("dps_options", "transparent"),
     # Test Dummy HUD chrome (Overlays card: Bare / Transparent).
@@ -674,6 +676,7 @@ _DICT_PROPS: dict[str, tuple[str, str, object]] = {
     "gatherable_count": ("entity_counts", "gatherables", 4),
     "group_count": ("entity_counts", "group", 5),
     "orb_count": ("entity_counts", "orbs", 4),
+    "activity_count": ("entity_counts", "activities", 4),
 }
 
 

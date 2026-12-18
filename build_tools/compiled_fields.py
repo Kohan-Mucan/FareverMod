@@ -56,7 +56,8 @@ SOURCE_FILES = {
     "raw_craft": ["recipe.json", "job.json"],
     "raw_codex": ["codex.json"],
     "raw_locs": ["chest_locs.json", "gatherable_locs.json", "mob_locs.json",
-                 "poi_locs.json", "orb_positions.json", "critter_locs.json"],
+                 "poi_locs.json", "orb_positions.json", "critter_locs.json",
+                 "activity_locs.json"],
 }
 
 # Reads that are deliberately tolerated, keyed (shim, payload, field) with the

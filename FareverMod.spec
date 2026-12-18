@@ -286,6 +286,7 @@ a = Analysis(
         # in tests/test_repo_hygiene.py is what keeps the list honest.
         "farever_companion.ui.overlays.entity_overlay",
         "farever_companion.ui.overlays.minimap",
+        "farever_companion.ui.overlays.pve_flag_run_overlay",
         "farever_companion.ui.overlays.speedrun_overlay",
         "farever_companion.ui.overlays.dungeon_overlay",
         "farever_companion.ui.overlays.dps",

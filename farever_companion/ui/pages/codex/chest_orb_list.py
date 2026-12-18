@@ -13,10 +13,12 @@ from PySide6 import QtCore, QtWidgets
 from ... import components as C
 from ... import theme
 from ....data import codex, names
+from ....geo import activities as geo_activities
 from ....geo import chests as geo_chests
 from ....geo import orbs as geo_orbs
 from ....geo import zones as geo_zones
-from .dungeon_list import _WrapLabel, _make_track_button, _tracked_only_button
+from .dungeon_list import (_WrapLabel, _make_track_button, _plain_btn_style,
+                           _tracked_only_button)
 
 
 def _chest_zone(c) -> str:
@@ -173,6 +175,56 @@ def remaining_items(ui, kinds=None) -> list[dict]:
     return items
 
 
+def remaining_quests(ui) -> list[dict]:
+    """Undone world activities + NPC dialog quests, in the same item shape as
+    `remaining_items` (kind 'quest'). `tracked` reads the saved tracked mark
+    so a row shows TRACKING without depending on the live waypoint."""
+    from ....data import dungeons as _dungeons
+    profile = ui.model.player_profile() if (hasattr(ui, "model") and ui.model) else None
+    done = _done_id_set(ui, profile)
+    tracked = _tracked_id_set(ui, profile, done)
+    rows = geo_activities.undone(None, None, None, limit=0, done=done)
+    items = []
+    for a in rows:
+        items.append({
+            "kind": "quest",
+            "id": a.id,
+            "label": a.name,
+            "x": a.x, "y": a.y, "z": a.z,
+            "zone": _dungeons.zone_tag_from_zone_id(a.zone) or "Other",
+            "tracked": a.id.lower() in tracked,
+            "poi_type": geo_activities.kind_label(a.kind),
+            "icon": geo_activities.activity_icon(a),
+            "objectives": tuple(getattr(a, "objectives", ()) or ()),
+        })
+    return items
+
+
+def remaining_done_quests(ui) -> list[dict]:
+    """Quests saved as done (manual right-click or auto-marked) — the
+    Quests Done view uses these rows so a miss-click can be restored."""
+    from ....data import dungeons as _dungeons
+    profile = ui.model.player_profile() if (hasattr(ui, "model") and ui.model) else None
+    done = _done_id_set(ui, profile)
+    items = []
+    for a in geo_activities.load_activities():
+        if a.id.casefold() not in done:
+            continue
+        items.append({
+            "kind": "quest",
+            "done": True,
+            "id": a.id,
+            "label": a.name,
+            "x": a.x, "y": a.y, "z": a.z,
+            "zone": _dungeons.zone_tag_from_zone_id(a.zone) or "Other",
+            "tracked": False,
+            "poi_type": geo_activities.kind_label(a.kind),
+            "icon": geo_activities.DONE_ICON,
+            "objectives": tuple(getattr(a, "objectives", ()) or ()),
+        })
+    return items
+
+
 def _done_id_set(ui, profile: str | None) -> set[str]:
     """Collected ids (lower-cased) plus the activity base of any end-chest id.
 
@@ -241,6 +293,9 @@ class ChestOrbListCell(QtWidgets.QFrame):
             icon.set_marker("orb", theme.KIND_COLOR["orb"])
         elif item["kind"] == "gold_orb":
             icon.set_marker("chest_orb", theme.KIND_COLOR["chest_orb"])
+        elif item["kind"] == "quest":
+            icon.set_marker(item.get("icon") or "activity_exclamation",
+                            theme.KIND_COLOR.get("activity", theme.ACCENT))
         else:
             icon.set_marker("chest", theme.CHEST)
         lay.addWidget(icon)
@@ -268,10 +323,15 @@ class ChestOrbListCell(QtWidgets.QFrame):
         zone_name = geo_orbs.REGION_NAMES.get(item["zone"], item["zone"])
         kind_word = ("Secret Orb" if item["kind"] == "orb"
                      else "Gold Orb" if item["kind"] == "gold_orb"
+                     else "Quest" if item["kind"] == "quest"
                      else "Chest")
         dist = item.get("dist")
         dist_txt = f" · {dist:.0f} m" if dist is not None else ""
         sub = f"{zone_name} · {kind_word}{dist_txt}"
+        if item["kind"] == "quest":
+            objs = item.get("objectives") or ()
+            if objs:
+                sub += f" · {objs[0]}"
         self._sub_lbl = _WrapLabel(sub)
         self._sub_lbl.setStyleSheet(f"color:{theme.MUTED}; font-size:12px;")
         self._sub_lbl.setMinimumWidth(0)
@@ -286,7 +346,13 @@ class ChestOrbListCell(QtWidgets.QFrame):
         self._save_btn = _make_track_button(
             lambda: self.save_track.emit(self.item))
         lay.addWidget(self._save_btn)
-        self.setToolTip(f"{item['id']}\nRight-click to mark collected (hides it)")
+        if item["kind"] == "quest" and item.get("done"):
+            _tip = "Click to restore (mark it not done)"
+        elif item["kind"] == "quest":
+            _tip = "Right-click to mark done (hides it)"
+        else:
+            _tip = "Right-click to mark collected (hides it)"
+        self.setToolTip(f"{item['id']}\n{_tip}")
         self.refresh_tracked()
 
     def refresh_tracked(self) -> None:
@@ -301,9 +367,13 @@ class ChestOrbListCell(QtWidgets.QFrame):
         accent = self.ui.s.hud_accent or theme.ACCENT
         self._track_lbl.setStyleSheet(f"color:{accent}; font-size:11px; font-weight:bold;")
         self._track_lbl.setVisible(on)
-        self._name_lbl.setStyleSheet(
-            f"color:{accent}; font-size:14px; font-weight:bold;" if on
-            else f"color:{theme.TEXT}; font-size:14px; font-weight:bold;")
+        if self.item.get("done"):
+            self._name_lbl.setStyleSheet(
+                f"color:{theme.MUTED}; font-size:14px; font-weight:bold;")
+        else:
+            self._name_lbl.setStyleSheet(
+                f"color:{accent}; font-size:14px; font-weight:bold;" if on
+                else f"color:{theme.TEXT}; font-size:14px; font-weight:bold;")
         self._save_btn.setText("Untrack" if on else "Track")
 
     def set_expanded(self, on: bool) -> None:
@@ -315,6 +385,16 @@ class ChestOrbListCell(QtWidgets.QFrame):
             self._expand_lbl.setText("")
 
     def mousePressEvent(self, e):
+        if self.item["kind"] == "quest" and self.item.get("done"):
+            # Done row (Quests Done view): any plain click restores it.
+            if (not (e.modifiers() & QtCore.Qt.ControlModifier)
+                    and e.button() in (QtCore.Qt.LeftButton,
+                                       QtCore.Qt.RightButton)):
+                restore = getattr(self.ui, "_restore_quest_done", None)
+                if callable(restore):
+                    restore(self.item)
+            super().mousePressEvent(e)
+            return
         if e.button() == QtCore.Qt.LeftButton:
             self.pick.emit(self.item)
         elif e.button() == QtCore.Qt.RightButton:
@@ -326,7 +406,9 @@ class ChestOrbListCell(QtWidgets.QFrame):
             # Record as collected in the attached profile -> row disappears.
             # A burst-orb child collects into its group (the tick prunes
             # it), never into the static done list under its instance id.
-            if self._is_child:
+            if self.item["kind"] == "quest":
+                self.ui._mark_quest_done(self.item)
+            elif self._is_child:
                 mark_child_done = getattr(self.ui, "_mark_child_done", None)
                 if callable(mark_child_done):
                     mark_child_done(self.item)
@@ -370,6 +452,10 @@ class ChestOrbListView(QtWidgets.QFrame):
         self._expandable_cells: dict[str, ChestOrbListCell] = {}
 
         grid = QtWidgets.QGridLayout(self)
+        self._grid = grid
+        self._quest_headers: dict[str, QtWidgets.QLabel] = {}
+        self._quest_cells_by_zone: dict[str, list[ChestOrbListCell]] = {}
+        self._quest_zone_names: dict[str, str] = {}
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(16)
         grid.setVerticalSpacing(4)
@@ -382,9 +468,16 @@ class ChestOrbListView(QtWidgets.QFrame):
         kinds = ({"chest"} if kind == "chests" else {"orb"} if kind == "orbs"
                  else {"chest", "orb"})
         zone = getattr(ui, "_dungeon_zone", "All") or "All"
-        tracked_only = bool(getattr(ui, "_codex_tracked_only", False))
+        tracked_only = (False if kind == "quests"
+                        else bool(getattr(ui, "_codex_tracked_only", False)))
+        done_view = (kind == "quests"
+                     and bool(getattr(ui, "_codex_quests_done_view", False)))
+        self._quests_done_view = done_view
         try:
-            items = [it for it in remaining_items(ui, kinds)
+            source = (remaining_done_quests(ui) if done_view
+                      else remaining_quests(ui) if kind == "quests"
+                      else remaining_items(ui, kinds))
+            items = [it for it in source
                      if zone == "All" or it["zone"] == zone]
         except Exception as exc:
             _log_list_fault("remaining_items", exc)
@@ -393,10 +486,28 @@ class ChestOrbListView(QtWidgets.QFrame):
             items = [it for it in items if it.get("tracked")]
         items.sort(key=_sort_key)
 
-        # Tracked-only toggle: state lives on the page (ui), so it
-        # survives the rebuild this click triggers.
-        self._tracked_only_btn = _tracked_only_button(ui, tracked_only)
-        grid.addWidget(self._tracked_only_btn, 0, 0, 1, 2)
+        # Top filter button: Tracked only for chests/orbs; Done for quests
+        # (click again to go back to remaining quests).
+        self._has_tracked_only = kind != "quests"
+        self._tracked_only_btn = None
+        self._quests_done_btn = None
+        if kind == "quests":
+            n_done = len(remaining_done_quests(ui))
+            btn = QtWidgets.QPushButton(
+                f"{'Done' if done_view else 'Show done'} ({n_done})")
+            btn.setCheckable(True)
+            btn.setChecked(done_view)
+            btn.setCursor(QtCore.Qt.PointingHandCursor)
+            btn.setToolTip(
+                "Show quests marked done; click a done row to restore it")
+            btn.setStyleSheet(_plain_btn_style())
+            btn.toggled.connect(
+                lambda on: ui._set_quests_done_view(bool(on)))
+            self._quests_done_btn = btn
+            grid.addWidget(btn, 0, 0, 1, 2)
+        elif self._has_tracked_only:
+            self._tracked_only_btn = _tracked_only_button(ui, tracked_only)
+            grid.addWidget(self._tracked_only_btn, 0, 0, 1, 2)
 
         # Expanded state lives on the ui (like the tracked-only toggle),
         # so it survives the rebuild a track click triggers. A chest with
@@ -418,11 +529,18 @@ class ChestOrbListView(QtWidgets.QFrame):
             n_orb = sum(1 for it in zi if it["kind"] == "orb")
             n_chest = len(zi) - n_orb
             zname = geo_orbs.REGION_NAMES.get(ztag, "Other")
-            counts = " · ".join(p for p in (f"{n_orb} orbs" if n_orb else "",
-                                             f"{n_chest} chests" if n_chest else "") if p)
+            if kind == "quests":
+                counts = f"{len(zi)} {'done' if done_view else 'quests'}"
+            else:
+                counts = " · ".join(p for p in (f"{n_orb} orbs" if n_orb else "",
+                                                 f"{n_chest} chests" if n_chest else "") if p)
             header = QtWidgets.QLabel(f"{zname.upper()} — {counts}")
             header.setStyleSheet(f"color: {theme.ACCENT}; margin-top: 10px; margin-bottom: 4px; font-size: 13px;")
             grid.addWidget(header, row, 0, 1, 2)
+            if kind == "quests":
+                self._quest_headers[ztag] = header
+                self._quest_cells_by_zone[ztag] = []
+                self._quest_zone_names[ztag] = zname
             row += 1
             # A chest occupies its own line when it has grouped children
             # (expanded or not): the children stack indented under it.
@@ -472,10 +590,16 @@ class ChestOrbListView(QtWidgets.QFrame):
                             r += 1
                 else:
                     cell = ChestOrbListCell(ui, it)
-                    cell.pick.connect(ui._track_chest_orb)
-                    cell.save_track.connect(ui._toggle_chest_orb_saved_tracked)
+                    cell.pick.connect(ui._track_quest if it["kind"] == "quest"
+                                      else ui._track_chest_orb)
+                    if it["kind"] == "quest":
+                        cell._save_btn.hide()   # quest rows track by tap
+                    else:
+                        cell.save_track.connect(ui._toggle_chest_orb_saved_tracked)
                     grid.addWidget(cell, r, col, 1, 1, QtCore.Qt.AlignTop)
                     self._cells.append(cell)
+                    if kind == "quests":
+                        self._quest_cells_by_zone.setdefault(ztag, []).append(cell)
                     col += 1
                     if col == 2:
                         r += 1
@@ -493,6 +617,76 @@ class ChestOrbListView(QtWidgets.QFrame):
         for cell in self._cells:
             cell.save_track.connect(lambda _it, c=cell: c.refresh_tracked())
         self.refresh_tracked()
+
+    def remove_quest_cell(self, quest_id: str) -> bool:
+        """Remove one quest row in place (no grid rebuild): the cell is
+        dropped and the remaining rows are re-packed in their zones. Keeps
+        the scroll position stable when the removed row was above the view."""
+        if getattr(self.ui, "_codex_chest_orb_kind", lambda: None)() != "quests":
+            return False
+        cell = next((c for c in self._cells
+                     if c.item.get("id") == quest_id), None)
+        if cell is None:
+            return False
+        scroll = getattr(self.ui, "_codex_scroll", None)
+        sb = scroll.verticalScrollBar() if scroll is not None else None
+        removed_y = None
+        if sb is not None and scroll.widget() is not None:
+            removed_y = cell.mapTo(scroll.widget(), QtCore.QPoint(0, 0)).y()
+        row_h = cell.height() + self._grid.verticalSpacing()
+        self._grid.removeWidget(cell)
+        cell.setVisible(False)
+        cell.deleteLater()
+        from shiboken6 import isValid
+        self._cells = [c for c in self._cells
+                       if c is not cell and isValid(c)]
+        for ztag, cells in list(self._quest_cells_by_zone.items()):
+            self._quest_cells_by_zone[ztag] = [c for c in cells
+                                               if c is not cell and isValid(c)]
+        self.row_count = len(self._cells)
+        if self._quests_done_btn is not None:
+            try:
+                n_done = len(remaining_done_quests(self.ui))
+                self._quests_done_btn.setText(
+                    f"{'Done' if self._quests_done_view else 'Show done'}"
+                    f" ({n_done})")
+            except Exception:
+                pass
+        row = 1
+        for ztag in (*codex.zone_region_ids(), "Other"):
+            cells = self._quest_cells_by_zone.get(ztag) or []
+            header = self._quest_headers.get(ztag)
+            if header is not None and not isValid(header):
+                self._quest_headers.pop(ztag, None)
+                header = None
+            if header is None:
+                continue
+            if not cells:
+                self._quest_headers.pop(ztag, None)
+                self._grid.removeWidget(header)
+                header.setVisible(False)
+                header.deleteLater()
+                continue
+            self._grid.removeWidget(header)
+            self._grid.addWidget(header, row, 0, 1, 2)
+            header.setText(
+                f"{str(self._quest_zone_names.get(ztag, ztag)).upper()}"
+                f" — {len(cells)} {'done' if self._quests_done_view else 'quests'}")
+            row += 1
+            c = 0
+            for ccell in cells:
+                self._grid.removeWidget(ccell)
+                self._grid.addWidget(ccell, row, c, 1, 1, QtCore.Qt.AlignTop)
+                c += 1
+                if c == 2:
+                    c = 0
+                    row += 1
+            if c:
+                row += 1
+        if sb is not None and removed_y is not None and removed_y < sb.value():
+            val = max(0, sb.value() - row_h)
+            QtCore.QTimer.singleShot(0, lambda: sb.setValue(val))
+        return True
 
     def refresh_tracked(self) -> None:
         if not self.isVisible():

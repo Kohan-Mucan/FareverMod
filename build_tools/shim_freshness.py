@@ -41,7 +41,7 @@ SHIM_SOURCES = (
     # (see `_compile_loc_datasets` / the location loop in compile_to_py).
     ("raw_locs.py", ("poi_locs.json", "mob_locs.json", "chest_locs.json",
                      "gatherable_locs.json", "critter_locs.json",
-                     "orb_positions.json")),
+                     "orb_positions.json", "activity_locs.json")),
     # Multi-input, but still a dedicated page shim written behind
     # `codex_order.json`'s existence guard: it also reads codex.json, ach.json,
     # zone.json, dungeons.json and the two spawn sheets (plus the units/items it

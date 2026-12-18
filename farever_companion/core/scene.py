@@ -28,7 +28,7 @@ from . import attributes
 from .hl import Hl, is_ptr
 from .inspect import _array_entries, _unwrap_proxy_array
 from .proc import Proc, ProcError
-from ..data.units import canonical_unit_id, is_codex_unit
+from ..data.units import canonical_unit_id, is_codex_unit, resolve_hero_class
 from ..constants import (   # offsets live in one place; re-exported for callers
     OFF_GAMELAYER, OFF_UNITS_ARR, OFF_ELEMS_ARR, OFF_ENTITIES_ARR, OFF_POS,
     OFF_UNITID, OFF_ELEMID, OFF_ELEMSTATE, UNIT_BLOCK,
@@ -83,7 +83,7 @@ ACTIVITY_ID_FIELDS = ("activityId", "id", "name", "activity_id", "type", "mapId"
 INSTANCE_ACTIVITY_WORDS = ("dungeon", "rift")
 # Activities that mark a special event zone WITHOUT living in mainActivity:
 # some maps put their activity object in GameLayer.entities instead. Live
-# evidence 2026-12-18: Z4_Event ("Snowflakes Realms", the winter PvP map in
+# evidence 2026-12-18: Z4_Event ("Snowflakes Realms", the winter PVE Flag Run map in
 # World/W1_Siagarta; lobby room is a safe area, second room is the match) carries
 # one `st.activity.Snowball` entity, mainActivity is null and map_id is the
 # overworld world id. It is NOT a dungeon/rift instance: the overlays are just
@@ -226,6 +226,22 @@ class Entity:
     @property
     def is_enemy(self) -> bool:
         return self.is_foe and not self.is_player_owned
+
+    @property
+    def is_player_hero(self) -> bool:
+        """True only for actual player hero classes, not engine hero-derived props.
+
+        Some world objects (e.g. event roots like `Christmas_Tree01_Root_13`)
+        descend from `ent.Hero` and carry no codex unit id, so `is_hero` alone
+        let them reach the HUD PLAYERS list briefly. Require a real hero class
+        name or `ent.hero.<Class>` type; a player hero always has one.
+        """
+        if not self.is_hero or is_codex_unit(self.unit_id):
+            return False
+        cls = self.cls or ""
+        if cls.startswith("ent.hero."):
+            return True
+        return bool(resolve_hero_class(cls, self.unit_id))
 
     @property
     def kind(self) -> str:
@@ -457,6 +473,7 @@ class Scene:
         self._entity_inst_key: int | None = None  # GameLayer the scan ran on
         self._entity_inst_at = 0.0                # last entity scan (throttle)
         self._entity_inst = False
+        self._entity_inst_pos: tuple[float, float, float] | None = None
         # shared element scan (see ELEMS_TTL below)
         self._elems: list[Element] = []
         self._elems_key: int | None = None
@@ -1095,6 +1112,12 @@ class Scene:
         return None
 
     ENTITY_ACTIVITY_TTL = 0.5
+    # The Snowball event zone lives in the world layer even while the player is
+    # elsewhere in the open world (live 2026-12-18: activity at x~106,
+    # y~-2082, z~1039; open-world player ~1.2 km away). The activity entity
+    # therefore proves the ZONE EXISTS, not that the player is inside it:
+    # require the player within this radius of the activity entity too.
+    EVENT_ZONE_RADIUS = 500.0
 
     def _entity_activity_kind(self, gl: int) -> str | None:
         """'dungeon' when GameLayer.entities holds an event activity (see
@@ -1112,6 +1135,7 @@ class Scene:
                 < self.ENTITY_ACTIVITY_TTL):
             return "dungeon" if getattr(self, "_entity_inst", False) else None
         found = False
+        found_pos = None
         try:
             off = getattr(self, "_entity_act_off", None)
             if off is None:
@@ -1141,12 +1165,20 @@ class Scene:
                         words |= _class_words(name)
                     if words & set(ENTITY_INSTANCE_WORDS):
                         found = True
+                        try:
+                            raw_pos = self.proc.try_read(obj + OFF_POS, 24)
+                            if raw_pos and len(raw_pos) >= 24:
+                                found_pos = struct.unpack_from("<ddd", raw_pos, 0)
+                        except Exception:
+                            found_pos = None
                         break
         except Exception:
             found = False
+            found_pos = None
         self._entity_inst_key = gl
         self._entity_inst_at = now
         self._entity_inst = found
+        self._entity_inst_pos = found_pos
         return "dungeon" if found else None
 
     def event_zone(self, pbase: int | None) -> bool:
@@ -1160,9 +1192,20 @@ class Scene:
             gl = self.gamelayer(pbase)
             if gl is None:
                 return False
-            return self._entity_activity_kind(gl) is not None
-        except ProcError:
+            if self._entity_activity_kind(gl) is None:
+                return False
+            center = getattr(self, "_entity_inst_pos", None)
+            if not center:
+                # No readable activity position (old capture/test double):
+                # keep the original entity-only answer.
+                return True
+            raw = self.proc.try_read(pbase + OFF_POS, 24)
+            if raw and len(raw) >= 24:
+                pxyz = struct.unpack_from("<ddd", raw, 0)
+                return math.dist(pxyz, center) <= self.EVENT_ZONE_RADIUS
+        except Exception:
             return False
+        return True
 
     def _rift_flag(self, gl: int) -> bool:
         """st.GameLayer's rift bool: reflected field first, then OFF_RIFT_BOOL."""
@@ -1612,6 +1655,64 @@ class Scene:
         except ProcError:
             return None
         return None
+
+    # --- PVE Flag Run bonus pickups -----------------------------------------
+    # Every pickup element carries the same id (Snowball_Speed_Bonus); the game
+    # rolls which buff it gives when the pickup spawns. The rolled step lives on
+    # the pickup's own st.skill.SkillObject (skill kind
+    # Snowball_Activity_PickupBonus): `fromStep.index` is the step's place in
+    # that skill's steps array, and the skill's `owner` points back at the
+    # pickup element. Live check 2026-12-19: step indexes 1..4, steps len 6.
+    PICKUP_BONUS_SKILL = "Snowball_Activity_PickupBonus"
+    # Snowball_Activity_PickupBonus.steps order (game data skill.json):
+    # 0 start, 1 Speed, 2 Giant, 3 Invisibility, 4 Spring, 5 end.
+    PICKUP_BONUS_BY_STEP = {1: "speed", 2: "giant", 3: "invisibility", 4: "spring"}
+
+    def pve_flag_run_bonus_types(self, pbase: int | None) -> dict[int, str]:
+        """{pickup element addr: rolled bonus type} for PVE Flag Run pickups.
+
+        Fields are read by NAME (reflection), so a moved field still resolves.
+        A pickup whose step cannot be read is left out; the map then keeps its
+        plain "?" marker for it.
+        """
+        out: dict[int, str] = {}
+        for el in self.elements(pbase):
+            if "skillobject" not in (el.cls or "").lower() or not is_ptr(el.type_ptr):
+                continue
+            try:
+                sk = self._read_ptr_field(el.addr, self._elem_field_offsets(
+                    el.type_ptr, ("skill", "baseSkill"), None))
+                if not is_ptr(sk):
+                    continue
+                sktp = self.hl.ptr(sk)
+                ko = self.hl.field_offset(sktp, "kind")
+                raw = self.proc.try_read(sk + ko, 8) if ko else None
+                if not raw or len(raw) < 8:
+                    continue
+                kp = struct.unpack_from("<Q", raw, 0)[0]
+                if not is_ptr(kp) or not self.hl.is_string_obj(kp):
+                    continue
+                if self.hl.hl_string(kp) != self.PICKUP_BONUS_SKILL:
+                    continue
+                oo = self.hl.field_offset(sktp, "owner")
+                raw = self.proc.try_read(sk + oo, 8) if oo else None
+                if not raw or len(raw) < 8:
+                    continue
+                owner = struct.unpack_from("<Q", raw, 0)[0]
+                if not is_ptr(owner):
+                    continue
+                fs = self._read_ptr_field(el.addr, self._elem_field_offsets(
+                    el.type_ptr, ("fromStep",), None))
+                if not is_ptr(fs):
+                    continue
+                ix = self._elem_field_offsets(self.hl.ptr(fs), ("index",), None)
+                bonus = self.PICKUP_BONUS_BY_STEP.get(
+                    self._read_i32_field(fs, ix, 0, 64) or -1)
+                if bonus:
+                    out[owner] = bonus
+            except (ProcError, OSError):
+                continue
+        return out
 
     _RARITY_NAMES = ("Common", "Uncommon", "Rare", "Epic", "Legendary")
 

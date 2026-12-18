@@ -324,6 +324,31 @@ def in_instance(m) -> bool:
                 or _live_dungeon(m) or _live_rift(m))
 
 
+def in_pve_flag_run_zone(m) -> bool:
+    """True in a PVE Flag Run event zone (Z4_Event / Snowflakes Realms).
+
+    Every run gets the PVE Flag Run HUD there; the minimap stays dev-run only
+    (see `overlay_rules.hud_place_hidden`).
+    """
+    fn = getattr(m, "in_pve_flag_run_zone", None)
+    if callable(fn):
+        return bool(_safe(fn, False))
+    ez = getattr(m, "in_event_zone", None)
+    if not callable(ez):
+        return False
+    return bool(_safe(ez, False))
+
+
+def in_pve_flag_run_lobby(m) -> bool:
+    """True in the PVE Flag Run event lobby (safe room, before team assignment)."""
+    if not in_pve_flag_run_zone(m):
+        return False
+    fn = getattr(m, "in_pve_flag_run_lobby", None)
+    if callable(fn):
+        return bool(_safe(fn, False))
+    return False
+
+
 #: The three instance difficulties, as the stored tokens (the game words them
 #: Normal / Veteran / Heroic — see `ui/dps_source_text.DIFFICULTY_LABELS`).
 MODES = ("normal", "hard", "heroic")

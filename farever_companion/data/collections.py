@@ -58,7 +58,8 @@ def categories() -> list[dict]:
         if k and k not in seen:
             seen.append(k)
     ordered = [k for k in _CATEGORY_ORDER if k in seen] + [k for k in seen if k not in _CATEGORY_ORDER]
-    return [{"key": k, "label": k.capitalize(), "icon_sheet": "collection"}
+    return [{"key": k, "label": k.capitalize(),
+             "icon_sheet": "pets" if k in ("companions", "companion", "pets") else "collection"}
             for k in ordered]
 
 
@@ -70,7 +71,9 @@ def items(category: str | None = None) -> list[dict]:
 
 
 def icon_sheet(category: str) -> str:
-    if category in ("mounts", "gliders", "companions"):
+    if category in ("companions", "companion", "pets"):
+        return "pets"
+    if category in ("mounts", "gliders"):
         return "collection"
     for c in categories():
         if c.get("key") == category:

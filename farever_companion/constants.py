@@ -7,7 +7,7 @@ feature flags.
 from __future__ import annotations
 
 # --- Branding & Versioning -------------------------------------------------
-VERSION = "0.4.2"
+VERSION = "0.4.3"
 APP_NAME = "FareverMod"
 
 
@@ -45,9 +45,9 @@ NA_DATA_OFF = 0x18   # NativeArray data (8B object pointers)
 # --- Combat Bridge HashLink Function Indexes (functions_ptrs[]) ----------
 # In HashLink VM bytecode, every method call is dispatched through functions_ptrs[findex].
 # These findexes are resolved from hlboot.dat analysis and hooked by dps_bridge.
-HL_FINDEX_INFLICT_DAMAGE = 13065     # ent.Unit.onInflictDamage(dealer, dr)
-HL_FINDEX_PLAY_HIT_HEAL_FX = 12944   # ent.Unit.playHitHealFX(target, hitData)
-HL_FINDEX_SET_HEALTH = 20669        # ent.UnitAttributes.set_health(val)
+HL_FINDEX_INFLICT_DAMAGE = 13072     # ent.Unit.onInflictDamage(dealer, dr)
+HL_FINDEX_PLAY_HIT_HEAL_FX = 12951   # ent.Unit.playHitHealFX(target, hitData)
+HL_FINDEX_SET_HEALTH = 20682        # ent.UnitAttributes.set_health(val)
 # st.Player.notifyUnitKilled__impl(this : st.Player, unitId : String) — a
 # client-side per-death notification carrying ONLY the killed unit's id
 # (no killer / no DamageResult), which confirms a boss defeat host-side by uid.
@@ -57,7 +57,7 @@ HL_FINDEX_SET_HEALTH = 20669        # ent.UnitAttributes.set_health(val)
 # ent.Foe.onDie fired in the same millisecond. The death hook now reads the
 # dying unit's own id and sends the identical uid-only payload. Kept as the
 # documented findex for this function; nothing reads it.
-HL_FINDEX_NOTIFY_KILLED = 46177      # st.Player.notifyUnitKilled__impl(this, unitId)
+HL_FINDEX_NOTIFY_KILLED = 46193      # st.Player.notifyUnitKilled__impl(this, unitId)
 
 # The game-side name per armed findex: the DLL reports the method it armed
 # (`onInflictDamage findex 4932 -> OK`) but never the type it belongs to, and
@@ -72,10 +72,10 @@ HL_FINDEX_NAMES = {
 }
 
 # Static anchors in fmt.hdll to locate functions_ptrs table
-HL_ANCHOR_JPG_DECODE = 52171        # fmt_jpg_decode
-HL_ANCHOR_PNG_DECODE = 52172        # fmt_png_decode
-HL_ANCHOR_INFLATE_INIT = 52175      # fmt_inflate_init
-HL_ANCHOR_INFLATE_BUF = 52176       # fmt_inflate_buffer
+HL_ANCHOR_JPG_DECODE = 52194        # fmt_jpg_decode
+HL_ANCHOR_PNG_DECODE = 52195        # fmt_png_decode
+HL_ANCHOR_INFLATE_INIT = 52198      # fmt_inflate_init
+HL_ANCHOR_INFLATE_BUF = 52199       # fmt_inflate_buffer
 
 # --- GameObject / unit layout ----------------------------------------------
 # ent.Hero / ent.Foe / ent.interactible.* share the ent.GameObject layout, so
@@ -178,7 +178,7 @@ OFF_RIFT_BOOL = 0xf8          # st.GameLayer.isRift (bool)
 # OFF_TIME_SERVERNOW = 0x9b     # serverNow timestamp offset (FIXME: Scanner failed)
 OFF_WORLD_MAPID = 0xb8        # st.GameLayer.serverName / world map id
 OFF_BOX_VALUE = 0x08          # boxed Null<Int> -> i32 value
-OFF_LAST_HEROIC = 0x190  # st.GameLayer.lastHeroic (live-verified 2026-09-20, dmode probe: 0x188 reads garbage, reflection resolves lastHeroic@0x190; reads 01 during a HEROIC run, 00 in Normal/Veteran)
+OFF_LAST_HEROIC = 0x198  # st.GameLayer.lastHeroic (live-verified 2026-09-20, dmode probe: 0x188 reads garbage, reflection resolves lastHeroic@0x190; reads 01 during a HEROIC run, 00 in Normal/Veteran)
 CONFIG_SCAN_BYTES = 0x800     # how far into GameLayer to hunt the config pointer
 
 OFF_CONFIG_CANDIDATES = [0xcc, 0xc8, 0xd0]  # ALL DEAD on 2026-09-20 (null / TimeState / garbage) — kept as fallbacks; the validated scan resolves
@@ -270,20 +270,26 @@ OFF_PLAYER_HERO = 0x160
 OFF_HITDATA_BASESKILL = 0x8
 # st.skill.HitData - handed to ent.Unit.playHitDamage (the DAMAGE branch
 # of ent.Unit.clientReceiveHit, src/ent/Unit.hx:934) and to
-# playHitHealFX (:936). Aligned, from the 2026-12-04 dump of the
-# installed hlboot: amount 0x20 (F64), skill 0x8 (BaseSkill*), target
-# 0xb8 (GameObject*), kill 0xd0 (Bool), affinity 0xd8 (String*),
-# effectKind 0xe0 (I32), result 0x100 (st.skill.HitResult enum).
+# playHitHealFX (:936). Aligned, from the 2026-12-19 hlboot dump
+# (Hlboot Decompiled/data/classes.json): amount 0x20 (F64), skill 0x8
+# (BaseSkill*), target 0xb0 (GameObject*), hitCount 0xb8 (I32), kill
+# 0xd0 (Bool), affinity 0xd8 (String*), effectKind 0xe0 (I32), result
+# 0x100 (st.skill.HitResult enum). The Dec-19 game build moved target
+# from 0xb8 -> 0xb0 (0xb8 is hitCount now), so the old value read an
+# I32 as a pointer and every healed/hit target fell back to the unit.
 # There is NO crit field in HitData - the critical flag lives on the
 # DamageResult toDamage() builds - so the bridge sends c=0 rather than
 # guessing an offset. Generated into bridge_offsets.h by
 # gen_bridge_offsets.py, never hand-edited there.
 OFF_HITDATA_AMOUNT = 0x20
-OFF_HITDATA_TARGET = 0xb8
+OFF_HITDATA_TARGET = 0xb0
 OFF_HITDATA_KILL = 0xd0
 OFF_HITDATA_AFFINITY = 0xd8
 OFF_HITDATA_EFFECT_KIND = 0xe0
-OFF_UA_HEALTH = 0xf0
+# ent.UnitAttributes.health (f64). The Dec-19 game build moved it 0xf0 ->
+# 0x48 (72); the old 0xf0 read past the 208-byte struct, so unit_health()
+# returned garbage and every hit measured a 0 HP drop -> 0.0 dmg.
+OFF_UA_HEALTH = 0x48
 # ent.Unit/ent.Hero -> ent.UnitAttributes, whose health is OFF_UA_HEALTH.
 # The bridge reads a hit's HP across the game's own damage branch: the drop
 # IS the damage, because HitData.amount is only a modifier bundle.
@@ -439,7 +445,7 @@ OFF_SCENE_UNIT_ID = 0x20
 # Current Health (f64). Validated live 2026-05-25; reflected per attributes
 # type first since 2026-09-18 (attributes.health_offset) — same drift risk as
 # the element fields, now with the constant as calibrated fallback.
-OFF_HEALTH = 72        # *Attributes + 0xF0 -> current Health (f64)
+OFF_HEALTH = 0x48     # *Attributes.health -> current Health (f64); Dec-19 build moved it 0xF0 -> 0x48
 
 # --- st.Player struct ------------------------------------------------------
 OFF_PLAYER_NAME = 0xc0

@@ -13,6 +13,9 @@ from PySide6 import QtCore, QtGui
 
 from .. import theme
 from ... import constants as C
+from ...config.store import dev_launch
+from ...core import game_state
+from ...core.scene import is_picked
 from ...data import icons, names, units as udata
 from ...geo import gatherables as geo_gatherables, orbs as geo_orbs, pois as geo_pois, zones as geo_zones
 
@@ -97,7 +100,7 @@ def draw_map(cv, p, cx, cy, scale, phi):
 
 _MARKER = {
     "chest": "chest", "flower": "flower", "ore": "ore", "obelisk": "obelisk",
-    "checkpoint": "goldorb", "orb": "orb", "activity": "activity",
+    "checkpoint": "goldorb", "orb": "orb", "activity": "box",
     "dungeon": "dungeon", "respawn": "respawnpoint", "recipe": "recipe",
     "chest_orb": "goldorb", "rift": "rift", "spark_enemy": "swords",
     "petshop": "npc", "mountshop": "npc", "vendor": "npc",
@@ -107,6 +110,9 @@ _MARKER = {
     # fall through to a 'map-pin' glyph, which neither this atlas nor the UI
     # icons carry, so the waypoint drew a bare dot / blank tile.)
     "pos": "npc",
+    # Player-placed food (feast / cauldron): same neutral marker as a
+    # tracked position, and it clears at 10 m on arrival.
+    "food": "npc",
     # The local player's last death has no entry here: it is NOT the atlas's
     # flat red skull cell. `poi_pixmap` hands it the Entity HUD row's own
     # marker (`icons.last_death_marker`), so both surfaces show one piece of
@@ -141,7 +147,7 @@ def poi_fade(pz, zp) -> float:
 # Done-state (collected) sprite names for markers that have a distinct
 # collected look. Single source of truth so the Entity HUD, the minimap
 # (Dungeon HUD) and the dev icon preview all stay in sync when a name changes.
-DONE_MARKER = {"chest": "chestopen", "orb": "orbdone"}
+DONE_MARKER = {"chest": "chestopen", "orb": "orbdone", "activity": "activity_check"}
 
 
 def done_marker(name: str) -> str:
@@ -163,9 +169,322 @@ def tracked_pos_poi(tid: str) -> tuple[float, float, float, str, str]:
     return x, y, z, lbl, unit_id or "tracked_pos"
 
 
+# PVE Flag Run event markers (the `skills` sheet in the bundled atlas — same
+# PNGs as the unpacked Snowfight folder). The game rolls a bonus pickup's
+# buff when the pickup spawns, so the map reads the rolled step from the
+# pickup's SkillObject (scene.pve_flag_run_bonus_types) and draws that buff's
+# marker: emoji for Speed/Gigantic, the eye-off glyph for Stealthed, the
+# game's Spring status icon for Spring. A pickup whose step cannot be read
+# shows the game's golden snow pile under the plain "Bonus pickup" label.
+_PVE_FLAG_RUN_BONUS_LABELS = {
+    "speed": "Bonus: Speed-up",
+    "giant": "Bonus: Gigantic",
+    "invisibility": "Bonus: Stealthed",
+    "spring": "Bonus: Spring",
+}
+
+_PVE_FLAG_RUN_GAME_ICONS = {
+    "pve_flag_run_snow": "SnowPile_Simple",
+    # A pickup whose rolled bonus cannot be read yet: the golden snow pile.
+    "pve_flag_run_bonus": "SnowPile_Golden",
+    # Spring bonus: the game's own Spring status art.
+    "pve_flag_run_bonus_spring": "Snowball_Activity_Spring_Status",
+    # Capture flags: the game's team banner shields (same art the Snowfight
+    # folder carries as TeamRed / TeamBlue). The painted flag below is only
+    # the fallback when the atlas has no such art.
+    "pve_flag_run_flag_red": "TeamRed",
+    "pve_flag_run_flag_blue": "TeamBlue",
+}
+
+# Bonus markers drawn as emoji: the Footprints glyph the player-inspect page
+# uses for the Feet slot (👣) for the speed-up buff, the flexed arm for
+# Gigantic.
+_PVE_FLAG_RUN_EMOJI = {
+    "pve_flag_run_bonus_speed": "\U0001F463",   # 👣 footprints (player-inspect Feet glyph)
+    "pve_flag_run_bonus_giant": "\U0001F4AA",   # 💪
+}
+
+
+def pve_flag_run_bonus_marker(bonus_type: str | None) -> tuple[str, str]:
+    """(POI kind, label) for a bonus pickup with the rolled bonus `bonus_type`.
+
+    Unknown/None (step not readable) gives the plain "?" marker kind.
+    """
+    t = (bonus_type or "").lower()
+    if t in _PVE_FLAG_RUN_BONUS_LABELS:
+        return f"pve_flag_run_bonus_{t}", _PVE_FLAG_RUN_BONUS_LABELS[t]
+    return "pve_flag_run_bonus", "Bonus pickup"
+
+
+def _pve_flag_run_marker_pixmap(kind, size):
+    """Pixmap for a PVE Flag Run event marker (bonus pickup, flags, snow pile).
+
+    Snow piles, the golden bonus pile, the Spring buff and the Red/Blue
+    capture flags use the game's own icons (SnowPile_Simple, SnowPile_Golden,
+    Snowball_Activity_Spring_Status, TeamRed, TeamBlue). The speed-up and
+    Gigantic buffs draw an emoji (footprints, flexed arm); Stealthed draws
+    the app's eye-off glyph. Any marker whose art is missing uses the
+    painted shape below (a red/blue flag, a gold "?" disc, a white dot).
+    """
+    sz = max(8, int(size))
+    emoji = _PVE_FLAG_RUN_EMOJI.get(kind)
+    if emoji:
+        pm = icons.emoji_pixmap(emoji, sz)
+        if pm is not None and not pm.isNull():
+            return pm
+    if kind == "pve_flag_run_bonus_invisibility":
+        pm = icons.ui_icon("eye-off", theme.ACCENT, sz)
+        if pm is not None and not pm.isNull():
+            return pm
+    icon_name = _PVE_FLAG_RUN_GAME_ICONS.get(kind)
+    if icon_name and icons.has_icon("skills", icon_name):
+        pm = icons.pixmap("skills", icon_name, sz)
+        if pm is not None and not pm.isNull():
+            return pm
+    pm = QtGui.QPixmap(sz, sz)
+    pm.fill(QtCore.Qt.transparent)
+    p = QtGui.QPainter(pm)
+    try:
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        bg = QtGui.QColor(theme.BG)
+        c = sz / 2.0
+        if kind == "pve_flag_run_bonus" or kind.startswith("pve_flag_run_bonus_"):
+            # Bonus type not readable (or its icon is missing): gold "?" disc.
+            p.setPen(QtGui.QPen(bg, max(1.0, sz * 0.08)))
+            p.setBrush(QtGui.QColor(theme.GOLD))
+            p.drawEllipse(QtCore.QPointF(c, c), sz * 0.40, sz * 0.40)
+            # Draw the "?" as strokes, so it never depends on a font glyph.
+            qr = sz * 0.17
+            path = QtGui.QPainterPath()
+            path.moveTo(c - qr, c - sz * 0.12)
+            path.cubicTo(c - qr, c - sz * 0.40, c + qr, c - sz * 0.40,
+                         c + qr, c - sz * 0.12)
+            path.cubicTo(c + qr, c + sz * 0.02, c, c + sz * 0.02,
+                         c, c + sz * 0.16)
+            qpen = QtGui.QPen(QtGui.QColor("#101218"), max(1.2, sz * 0.11),
+                              QtCore.Qt.SolidLine, QtCore.Qt.RoundCap,
+                              QtCore.Qt.RoundJoin)
+            p.setPen(qpen)
+            p.setBrush(QtCore.Qt.NoBrush)
+            p.drawPath(path)
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(QtGui.QColor("#101218"))
+            p.drawEllipse(QtCore.QPointF(c, c + sz * 0.30), sz * 0.07, sz * 0.07)
+        elif kind in ("pve_flag_run_flag_red", "pve_flag_run_flag_blue"):
+            col = QtGui.QColor("#ef4444" if kind == "pve_flag_run_flag_red"
+                               else theme.BLUE)
+            pole_x = c - sz * 0.18
+            p.setPen(QtGui.QPen(col, max(1.6, sz * 0.11),
+                                QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+            p.drawLine(QtCore.QPointF(pole_x, sz * 0.18),
+                       QtCore.QPointF(pole_x, sz * 0.84))
+            p.setPen(QtGui.QPen(bg, max(1.0, sz * 0.08)))
+            p.setBrush(col)
+            p.drawPolygon(QtGui.QPolygonF([
+                QtCore.QPointF(pole_x, sz * 0.18),
+                QtCore.QPointF(sz * 0.80, c),
+                QtCore.QPointF(pole_x, c)]))
+        elif kind == "pve_flag_run_snow":
+            p.setPen(QtGui.QPen(bg, max(1.0, sz * 0.08)))
+            p.setBrush(QtGui.QColor("#dbeafe"))
+            p.drawEllipse(QtCore.QPointF(c, c), sz * 0.27, sz * 0.27)
+    finally:
+        if p.isActive():
+            p.end()
+    return pm
+
+
+_PVE_FLAG_RUN_MARKERS = frozenset(
+    {"pve_flag_run_bonus", "pve_flag_run_flag_red", "pve_flag_run_flag_blue", "pve_flag_run_snow"}
+    | {f"pve_flag_run_bonus_{t}" for t in _PVE_FLAG_RUN_BONUS_LABELS})
+
+
+_PVE_FLAG_RUN_TEAM_COLOR = {"red": "#ef4444", "blue": theme.BLUE}
+
+
+# Local player's active buffs on the map: (part of the buff kind name, icon
+# id). The status art for the event buffs lives in the bundled skills atlas
+# under these names; any other buff whose kind is a bundled skills icon is
+# drawn with its own art.
+_PVE_FLAG_RUN_BUFF_ICONS = (
+    ("flagbearer", "FlagBearer"),
+    ("speedbonus", "Snowball_Activity_SpeedBonus_Status"),
+    ("speed", "Snowball_Activity_SpeedBonus_Status"),
+    ("gigantic", "Snowball_Activity_Gigantic"),
+    ("giant", "Snowball_Activity_Gigantic"),
+    ("invisib", "Snowball_Activity_Invisible_Status"),
+    ("spring", "Snowball_Activity_Spring_Status"),
+    ("snowpile", "SnowPile_Simple_Status"),
+)
+_PVE_FLAG_RUN_MAX_BUFFS = 8
+
+
+def pve_flag_run_buff_icon(kind: str | None) -> str | None:
+    """Icon id for one buff kind name, or None when no art is known."""
+    k = str(kind or "").strip()
+    if not k or k == "?":
+        return None
+    low = k.lower()
+    for token, icon_id in _PVE_FLAG_RUN_BUFF_ICONS:
+        if token in low:
+            return icon_id
+    if icons.has_icon("skills", k):
+        return k
+    return None
+
+
+def pve_flag_run_player_buffs(model) -> list[str]:
+    """Icon ids of the local player's active buffs, in show order."""
+    out: list[str] = []
+    if model is None:
+        return out
+    try:
+        from ...core import inspect as insp
+        buffs = insp.hero_buffs(model.proc, model.hl, model.player_addr)
+    except Exception:
+        return out
+    for b in buffs or []:
+        icon_id = pve_flag_run_buff_icon(b.get("kind"))
+        if icon_id and icon_id not in out:
+            out.append(icon_id)
+        if len(out) >= _PVE_FLAG_RUN_MAX_BUFFS:
+            break
+    return out
+
+
+def draw_pve_flag_run_buffs(cv, p, w: int, h: int) -> None:
+    """Row of the local player's active buff icons, bottom centre of the map."""
+    ids = getattr(cv, "_pve_flag_run_buffs", None) or []
+    if not ids:
+        return
+    sz = max(14, int(getattr(cv.s, "minimap_icon_size", 20)))
+    gap = 3
+    total = len(ids) * sz + (len(ids) - 1) * gap
+    x = (w - total) / 2.0
+    y = h - sz - 10
+    p.save()
+    p.setClipping(False)
+    for icon_id in ids:
+        pm = icons.pixmap("skills", icon_id, sz)
+        if pm is not None and not pm.isNull():
+            cxm, cym = x + sz / 2.0, y + sz / 2.0
+            p.setPen(QtGui.QPen(QtGui.QColor(theme.BORDER), 1.0))
+            p.setBrush(QtGui.QColor(11, 14, 20, 200))
+            p.drawEllipse(QtCore.QPointF(cxm, cym), sz / 2.0 + 1.5, sz / 2.0 + 1.5)
+            p.drawPixmap(int(x), int(y), pm)
+        x += sz + gap
+    p.restore()
+
+
+def draw_pve_flag_run_carrier(p, cx: float, cy: float, size: int,
+                              flag_icon: str) -> None:
+    """Bright ring plus the carried flag's banner badge on the local
+    player's own marker while the player carries a flag."""
+    fs = max(12, int(size * 0.85))
+    badge = icons.pixmap("skills", flag_icon, fs)
+    if badge is None or badge.isNull():
+        return
+    r = size / 2.0 + 4.0
+    p.save()
+    p.setBrush(QtCore.Qt.NoBrush)
+    p.setPen(QtGui.QPen(QtGui.QColor("#0b0e14"), 5.0))
+    p.drawEllipse(QtCore.QPointF(cx, cy), r, r)
+    p.setPen(QtGui.QPen(QtGui.QColor(theme.TEXT), 2.5))
+    p.drawEllipse(QtCore.QPointF(cx, cy), r, r)
+    bx, by = cx + r * 0.78, cy - r * 0.78
+    p.setPen(QtGui.QPen(QtGui.QColor(theme.TEXT), 1.5))
+    p.setBrush(QtGui.QColor("#0b0e14"))
+    p.drawEllipse(QtCore.QPointF(bx, by), fs / 2.0 + 2.0, fs / 2.0 + 2.0)
+    p.drawPixmap(int(round(bx - badge.width() / 2.0)),
+                 int(round(by - badge.height() / 2.0)), badge)
+    p.restore()
+
+
+def _pve_flag_run_carried_flag(team: str) -> str | None:
+    """Banner icon of the flag a player of `team` carries (the ENEMY flag)."""
+    if team == "red":
+        return "TeamBlue"
+    if team == "blue":
+        return "TeamRed"
+    return None
+
+
+def pve_flag_run_player_pixmap(team: str, size: int, has_flag: bool = False):
+    """Tinted person glyph for a PVE Flag Run team player (Red or Blue).
+
+    A dark outline is painted behind the glyph so it reads over the black
+    event map and over the other event markers. With `has_flag` the carrier
+    gets a bright white ring around the glyph AND the enemy flag's team
+    banner as a big badge on a dark disc at the bottom-right, so the flag
+    carrier is easy to spot. Falls back to None when the glyph cannot be
+    loaded; the caller then draws its plain team dot.
+    """
+    col = _PVE_FLAG_RUN_TEAM_COLOR.get(team)
+    if not col:
+        return None
+    pm = icons.ui_icon("player", col, max(12, int(size * 1.15)))
+    if pm is None or pm.isNull():
+        return None
+    gw = pm.width()
+    badge = None
+    pad = 0
+    if has_flag:
+        flag_icon = _pve_flag_run_carried_flag(team)
+        if flag_icon:
+            fs = max(12, int(gw * 0.72))
+            badge = icons.pixmap("skills", flag_icon, fs)
+            if badge is not None and badge.isNull():
+                badge = None
+        if badge is not None:
+            pad = badge.width() // 2 + 3
+    out = QtGui.QPixmap(gw + 2 * pad, gw + 2 * pad)
+    out.fill(QtCore.Qt.transparent)
+    p = QtGui.QPainter(out)
+    p.setRenderHint(QtGui.QPainter.Antialiasing)
+    sil = _dark_silhouette(pm)
+    for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1),
+                   (-1, -1), (1, 1), (-1, 1), (1, -1)):
+        p.drawPixmap(pad + dx, pad + dy, sil)
+    p.drawPixmap(pad, pad, pm)
+    if badge is not None:
+        c = pad + gw / 2.0
+        r = gw / 2.0 + 2.0
+        p.setBrush(QtCore.Qt.NoBrush)
+        p.setPen(QtGui.QPen(QtGui.QColor("#0b0e14"), 4.5))
+        p.drawEllipse(QtCore.QPointF(c, c), r, r)
+        p.setPen(QtGui.QPen(QtGui.QColor("#ffffff"), 2.0))
+        p.drawEllipse(QtCore.QPointF(c, c), r, r)
+        bw = badge.width()
+        bx = pad + gw - 1.0
+        by = pad + gw - 1.0
+        p.setPen(QtGui.QPen(QtGui.QColor("#ffffff"), 1.5))
+        p.setBrush(QtGui.QColor("#0b0e14"))
+        p.drawEllipse(QtCore.QPointF(bx, by), bw / 2.0 + 2.0, bw / 2.0 + 2.0)
+        p.drawPixmap(int(round(bx - bw / 2.0)), int(round(by - bw / 2.0)), badge)
+    p.end()
+    return out
+
+
+_ACT_BY_ID = None
+
+
+def _activity_by_id(aid):
+    global _ACT_BY_ID
+    if _ACT_BY_ID is None:
+        try:
+            from ...geo import activities as ga
+            _ACT_BY_ID = {a.id: a for a in ga.load_activities()}
+        except Exception:
+            _ACT_BY_ID = {}
+    return _ACT_BY_ID.get(aid)
+
+
 def poi_pixmap(cv, kind, label, size, done=False, tracked=False, poi_id=None):
     if USE_HERO_SVGS and kind.startswith("hero_"):
         return icons.ui_icon("player", theme.HERO.get(kind.split("_", 1)[1], theme.TEXT), size)
+
+    if kind in _PVE_FLAG_RUN_MARKERS:
+        return _pve_flag_run_marker_pixmap(kind, size)
 
     if kind == "death":
         # The corpse skull is the Entity HUD's LAST DEATH row marker itself:
@@ -184,11 +503,13 @@ def poi_pixmap(cv, kind, label, size, done=False, tracked=False, poi_id=None):
         return icons.outlined("Units", poi_id, size, col, border=1)
 
     if kind in ("enemy", "companion", "spark_enemy") and label:
-        sheet = "collection" if kind == "companion" else "Units"
+        sheet = "pets" if kind == "companion" else "Units"
         if not icons.has_icon(sheet, label):
-            other_sheet = "Units" if sheet == "collection" else "collection"
-            if icons.has_icon(other_sheet, label):
-                sheet = other_sheet
+            for other_sheet in (("Units", "collection") if sheet == "pets"
+                                else ("pets", "collection")):
+                if icons.has_icon(other_sheet, label):
+                    sheet = other_sheet
+                    break
         if icons.has_icon(sheet, label):
             is_special = False
             if kind == "companion":
@@ -233,6 +554,21 @@ def poi_pixmap(cv, kind, label, size, done=False, tracked=False, poi_id=None):
         if pm:
             return pm
 
+    if kind == "activity" and poi_id:
+        a = _activity_by_id(str(poi_id).split("|", 1)[-1])
+        if a is not None:
+            try:
+                from ...geo import activities as geo_activities
+                iname = (geo_activities.DONE_ICON if done
+                         else geo_activities.activity_icon(a))
+            except Exception:
+                iname = "activity_check" if done else "activity_exclamation"
+            eff_accent = (None if done else
+                          theme.KIND_COLOR.get("activity", theme.ACCENT))
+            pm = icons.marker(iname, size, accent=eff_accent)
+            if pm:
+                return pm
+
     name = _MARKER.get(kind)
     if name:
         m_name = done_marker(name) if (done and name in DONE_MARKER) else name
@@ -248,6 +584,8 @@ def poi_pixmap(cv, kind, label, size, done=False, tracked=False, poi_id=None):
             eff_accent = theme.KIND_COLOR.get("rift", "#a855f7")
         elif not done and kind == "chest":
             eff_accent = theme.GOLD
+        elif kind == "activity":
+            eff_accent = theme.KIND_COLOR.get("activity", theme.ACCENT)
         elif not done and kind in ("petshop", "mountshop", "vendor"):
             # The three shop families are three colours here, from the one table
             # the Codex NPC directory also reads (`codex.npc_list._role_accent`),
@@ -264,6 +602,67 @@ def poi_pixmap(cv, kind, label, size, done=False, tracked=False, poi_id=None):
 
     glyph = {"chest": "box", "obelisk": "radio", "checkpoint": "radio", "flower": "flower", "ore": "ore", "enemy": "swords", "orb": "broadcast", "activity": "box", "dungeon": "dungeon", "rift": "rift", "companion": "heart", "recipe": "box", "chest_orb": "broadcast", "soulstone": "gem"}.get(kind)
     return icons.ui_icon(glyph, theme.KIND_COLOR.get(kind, theme.TEXT), size) if glyph else None
+
+
+def collect_pve_flag_run(cv, pois) -> None:
+    """Fill `pois` with the PVE Flag Run players (team-tinted, flag badge)
+    and event markers (bonus pickups, capture flags, snow piles), and set the
+    canvas' team/flag maps, the local player's carried flag and buff icons."""
+    cv._pve_flag_run_my_flag = None
+    try:
+        my_team = (cv.model.hero_team(cv.model.player_addr) or "").lower()
+        if (my_team in ("red", "blue")
+                and cv.model.hero_has_flag(cv.model.player_addr)):
+            cv._pve_flag_run_my_flag = (
+                "TeamBlue" if my_team == "red" else "TeamRed")
+    except Exception:
+        pass
+    cv._pve_flag_run_buffs = pve_flag_run_player_buffs(cv.model)
+    here = (cv._px, cv._py, cv._pz)
+    for e, _d in cv.model.nearest_group_members(
+            here, n=None, max_dist=0, use_2d=True):
+        if e.addr == cv.model.player_addr:
+            continue
+        if not cv.model.hero_in_pve_flag_run_zone(e.addr):
+            continue
+        h_cls = (getattr(e, "hero_class", None)
+                 or udata.resolve_hero_class(e.cls, e.unit_id) or "warrior").lower()
+        poi_id = f"hero{e.addr}"
+        if cv._add_poi(pois, e.x, e.y, e.z, f"hero_{h_cls}",
+                       e.unit_id or "?", poi_id):
+            try:
+                team = (cv.model.hero_team(e.addr) or "").lower()
+            except Exception:
+                team = ""
+            if team in ("red", "blue"):
+                cv._pve_flag_run_team_by_poi[poi_id] = team
+            try:
+                has_flag = cv.model.hero_has_flag(e.addr)
+            except Exception:
+                has_flag = False
+            if has_flag:
+                cv._pve_flag_run_flag_by_poi[poi_id] = True
+    # Event objects: bonus pickups, capture flags and uncollected snow
+    # piles. The rolled bonus is read from the pickup's SkillObject.
+    try:
+        bt = cv.model.scene.pve_flag_run_bonus_types(cv.model.player_addr)
+        for e in cv.model.scene.elements(cv.model.player_addr):
+            eid = getattr(e, "elem_id", None) or ""
+            if "Snowball" in eid and "Bonus" in eid:
+                k, lbl = pve_flag_run_bonus_marker(bt.get(e.addr))
+                cv._add_poi(pois, e.x, e.y, e.z, k, lbl,
+                            f"pve_flag_run_bonus{e.addr}", max_dist=0)
+            elif eid.startswith("CaptureFlag_Red"):
+                cv._add_poi(pois, e.x, e.y, e.z, "pve_flag_run_flag_red",
+                            "Red flag", f"pve_flag_run_flag_red{e.addr}", max_dist=0)
+            elif eid.startswith("CaptureFlag_Blue"):
+                cv._add_poi(pois, e.x, e.y, e.z, "pve_flag_run_flag_blue",
+                            "Blue flag", f"pve_flag_run_flag_blue{e.addr}", max_dist=0)
+            elif eid.startswith("SnowPile") and not is_picked(e):
+                cv._add_poi(pois, e.x, e.y, e.z, "pve_flag_run_snow",
+                            "Snow pile", f"pve_flag_run_snow{e.addr}", max_dist=0)
+    except Exception:
+        pass
 
 
 def add_soulstone_pois(cv, pois, p_area):
@@ -515,13 +914,34 @@ def draw_compass(cv, p, cx, cy, rad, phi):
 
 
 def track_pos(cv):
-    if cv.s.track_kind != "pos":
+    if cv.s.track_kind not in ("pos", "activity"):
         return None
     try:
         coords = cv.s.track_id.split("|", 1)[0].split(",")
         return (float(coords[0]), float(coords[1]))
     except (ValueError, IndexError):
         return None
+
+
+def collect_activities(cv, pois, p_area=None) -> None:
+    """Plot undone world-map quests on the radar when the layer is on."""
+    s = cv.s
+    if not getattr(s, "minimap_activities", False):
+        return
+    try:
+        from ...geo import activities as geo_activities, zones as geo_zones
+        count = int(getattr(s, "activity_count", 4) or 4)
+        done = getattr(cv, "_done_ids", None)
+        if done is None:
+            done = s.get_poi_done(cv.model.player_profile())
+        rows = geo_activities.undone(None, cv._px, cv._py, limit=0, done=done)
+        if p_area:
+            rows = [a for a in rows
+                    if not a.zone or geo_zones.get_area_id(a.zone) == p_area]
+        for a in rows[:count]:
+            cv._add_poi(pois, a.x, a.y, a.z, "activity", a.name, a.id, max_dist=0)
+    except Exception:
+        pass
 
 
 def is_waypoint(cv, kind, label, poi_id, wx, wy, track_pos) -> bool:
@@ -531,6 +951,16 @@ def is_waypoint(cv, kind, label, poi_id, wx, wy, track_pos) -> bool:
     # unhighlighted.
     if kind == "respawn":
         return False
+    if not dev_launch():
+        # PVE Flag Run tracking is a developer aid only: a packaged build
+        # never shows or follows a tracked marker there.
+        if getattr(cv, "_zone_only", False):
+            return False
+        try:
+            if cv.model is not None and game_state.in_pve_flag_run_zone(cv.model):
+                return False
+        except Exception:
+            pass
     tk, tid = cv.s.track_kind, cv.s.track_id
     if not tk or not tid:
         return False
@@ -571,12 +1001,18 @@ def is_waypoint(cv, kind, label, poi_id, wx, wy, track_pos) -> bool:
             if o and abs(wx - o.x) < 2.0 and abs(wy - o.y) < 2.0:
                 return True
 
+    # 2b. Tracked activity following a live trial orb: match by activity id.
+    if tk == "activity" and kind == "activity" and "|" in str(tid):
+        aid = str(tid).rsplit("|", 1)[-1]
+        if poi_id == "activity_live|" + aid:
+            return True
+
     # 3. Position-based tracking (everything else: Chests, Recipes, Gatherables, Static POIs)
     # These usually have coordinates in the track_id, e.g., "123.4,567.8,90.1|Chest Name"
     # NOTE: type-level gather tracking (display name only, no coords) deliberately
     # does NOT become a waypoint — otherwise every node of that type on the map
     # would clamp itself to the minimap edge.
-    if tk in ("chest", "recipe", "chest_orb", "gather", "dungeon", "rift", "obelisk", "pos", "soulstone", "checkpoint"):
+    if tk in ("chest", "recipe", "chest_orb", "gather", "dungeon", "rift", "obelisk", "pos", "soulstone", "checkpoint", "activity"):
         if "|" in str(tid):
             try:
                 coords_part = str(tid).split("|", 1)[0]
@@ -595,7 +1031,7 @@ def is_waypoint(cv, kind, label, poi_id, wx, wy, track_pos) -> bool:
                 pass
 
     # 4. Fallback for generic waypoints
-    if tk == "pos" and track_pos:
+    if tk in ("pos", "activity") and track_pos:
         return abs(wx - track_pos[0]) < 1.0 and abs(wy - track_pos[1]) < 1.0
 
     return False
@@ -705,7 +1141,9 @@ def mark_done(cv, e):
         # ..._ChestOrb_3) so the render check in section 5 matches. Keep
         # the full elem id for the poi lookup below.
         done_id = best
-        if best_kind == "chest_orb":
+        if best_kind == "activity" and "|" in done_id:
+            done_id = done_id.split("|", 1)[-1]
+        elif best_kind == "chest_orb":
             for sep in ("_StartOrb_", "_startorb_", "_Orb_", "_orb_", "_Start_", "_start_"):
                 if sep in best:
                     done_id = best.split(sep)[0]

@@ -1357,6 +1357,43 @@ def test_one_table_decides_where_each_hud_exists():
     assert hidden("dummy", s, inside=True) is True
     s.dps_dummy_auto = True
 
+    # PVE Flag Run zone: the PVE Flag Run HUD and its dedicated map show when
+    # their card is on, for everyone (release builds too). The Entity HUD, the
+    # normal minimap and other HUDs stay hidden.
+    assert hidden("pve_flag_run", s) is True
+    assert hud_place_hidden(s, "pve_flag_run", in_instance=False, at_dummy=False,
+                            in_pve_flag_run=True) is True
+    s.open_overlay_pve_flag_run = True
+    assert hud_place_hidden(s, "pve_flag_run", in_instance=False, at_dummy=False,
+                            in_pve_flag_run=True) is False
+    s.open_overlay_pve_flag_run = False
+    assert hud_place_hidden(s, "dungeon", in_instance=False, at_dummy=False,
+                            in_pve_flag_run=True) is True
+    assert hud_place_hidden(s, "entity", in_instance=False, at_dummy=False,
+                            in_pve_flag_run=True) is True
+    # The normal minimap is hidden in the zone: the dedicated map replaces it.
+    assert hud_place_hidden(s, "map", in_instance=False, at_dummy=False,
+                            in_pve_flag_run=True) is True
+    # The dedicated PVE Flag Run map: card off = hidden, card on = shown in
+    # the zone only.
+    assert hud_place_hidden(s, "pve_flag_run_map", in_instance=False, at_dummy=False,
+                            in_pve_flag_run=True) is True
+    s.open_overlay_pve_flag_run_map = True
+    assert hud_place_hidden(s, "pve_flag_run_map", in_instance=False, at_dummy=False,
+                            in_pve_flag_run=True) is False
+    assert hud_place_hidden(s, "pve_flag_run_map", in_instance=False, at_dummy=False) is True
+    s.open_overlay_pve_flag_run_map = False
+    # The event lobby behaves the same: entity and map hidden, dedicated map
+    # appears there too.
+    assert hud_place_hidden(s, "entity", in_instance=False, at_dummy=False,
+                            in_pve_flag_run=True, in_pve_flag_run_lobby=True) is True
+    assert hud_place_hidden(s, "map", in_instance=False, at_dummy=False,
+                            in_pve_flag_run=True, in_pve_flag_run_lobby=True) is True
+    s.open_overlay_pve_flag_run_map = True
+    assert hud_place_hidden(s, "pve_flag_run_map", in_instance=False, at_dummy=False,
+                            in_pve_flag_run=True, in_pve_flag_run_lobby=True) is False
+    s.open_overlay_pve_flag_run_map = False
+
     # a key with no row has no placement opinion: the needles, anything the
     # menu rules judge on their own
     assert hud_allowed_places(s, "compass") is None
@@ -3348,6 +3385,81 @@ def test_closing_the_app_writes_no_activity_log_to_disk(moddata):
 
     assert not (Path(config_dir()) / "activity_log.txt").exists(), \
         "a clean exit created moddata/activity_log.txt"
+
+
+def test_finished_quest_auto_tracks_the_next_quest_only_when_toggle_is_on():
+    """Auto-Track Next applies to quests too: with the toggle on a finished
+    quest hands over to the next undone quest; with it off the tracker clears."""
+    import types
+
+    from farever_companion.config import Settings
+    from farever_companion.geo import activities as geo_activities
+    from farever_companion.ui.overlays.entity_gather import EntityGatherMixin
+
+    class _Empty:
+        def __iter__(self):
+            return iter([])
+
+        def __call__(self, *a, **k):
+            return []
+
+    class _Model:
+        player_addr = 0
+
+        def __getattr__(self, name):
+            return _Empty()
+
+        def live_chest_orbs(self):
+            return []
+
+    class _Tracker:
+        locked_addr = None
+
+        def __init__(self):
+            self.tracked = []
+            self.clears = []
+
+        def track(self, kind, key, addr=None):
+            self.tracked.append((kind, key))
+
+        def clear(self, reason=""):
+            self.clears.append(reason)
+
+    class _Host(EntityGatherMixin):
+        def _ranked_orbs(self, *a, **k):
+            return []
+
+        def _targets(self):
+            return [("activity", a.id) for a in getattr(self, "_activities", [])]
+
+    acts = geo_activities.undone(None, 0.0, 0.0, limit=4, done=[])
+    assert len(acts) >= 2
+    done_act = acts[0]
+
+    def run(auto_on):
+        s = Settings()
+        s.show_activities = True
+        s.show_gatherables = False
+        s.minimap_gatherables = False
+        s.auto_select_next_collectible = auto_on
+        s.track_kind = "activity"
+        s.track_id = geo_activities.track_key(done_act)
+        h = _Host()
+        h.s, h.model, h._sel = s, _Model(), None
+        h._tracker = _Tracker()
+        h._gather_data((0.0, 0.0, 0.0), "prof", [done_act.id],
+                       400.0, 400.0, False, False)
+        return h
+
+    h = run(True)
+    assert h._tracker.clears == []
+    assert h._tracker.tracked and h._tracker.tracked[-1][0] == "activity"
+    assert h._tracker.tracked[-1][1] == geo_activities.track_key(h._activities[0])
+    assert h._sel == ("activity", h._activities[0].id)
+
+    h = run(False)
+    assert h._tracker.tracked == []
+    assert h._tracker.clears == ["activity-done"]
 
 
 def test_a_hidden_companion_never_returns_to_the_hud_list():

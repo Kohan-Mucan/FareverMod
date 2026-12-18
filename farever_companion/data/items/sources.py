@@ -492,6 +492,53 @@ _SCANNED_VENDOR_TOWNS = {
 # rides `shop_price` (bare SHOP n), not `cost`; never guess a coin.
 # Each entry: vendor title, scanner id, zone, scan pos, {item_id: price}.
 _SCANNED_VENDOR_OFFERS = (
+    # Rumi (Riftstalker_Intendant): the Riftstalker quartermaster stands in
+    # all four main towns. The Z4 offer comes from
+    # merchant_npc_Riftstalker_Intendant_flat.json (2026-12-17); the Z1/Z2/Z3
+    # positions are the Riftstalker_Intendant placements in W1_Siagarta
+    # gameplayData prefabs.
+    {
+        "vendor": "Rumi, Demon Huntress",
+        "source_id": "Riftstalker_Intendant",
+        "zone": "Z1_Primevalley_Hub",
+        "pos": (-332.8, 1459.8, 49.5),
+        "items": {
+            "HM_Demon_Cache_35": 20,
+            "Mount_Demon_07": 10000,
+            "Glider_Demon_Hunters_01": 10000,
+            "Mount_Bear_Demon": 10000,
+            "Glider_Feather_Demon": 10000,
+            "TPRiftStone_Perma": 1000,
+        },
+    },
+    {
+        "vendor": "Rumi, Demon Huntress",
+        "source_id": "Riftstalker_Intendant",
+        "zone": "Z2_Azuram_Hub",
+        "pos": (1305.8, 117.9, 174.8),
+        "items": {
+            "HM_Demon_Cache_35": 20,
+            "Mount_Demon_07": 10000,
+            "Glider_Demon_Hunters_01": 10000,
+            "Mount_Bear_Demon": 10000,
+            "Glider_Feather_Demon": 10000,
+            "TPRiftStone_Perma": 1000,
+        },
+    },
+    {
+        "vendor": "Rumi, Demon Huntress",
+        "source_id": "Riftstalker_Intendant",
+        "zone": "Z3_CrimsonIsland_South",
+        "pos": (582.2, -84.9, 57.0),
+        "items": {
+            "HM_Demon_Cache_35": 20,
+            "Mount_Demon_07": 10000,
+            "Glider_Demon_Hunters_01": 10000,
+            "Mount_Bear_Demon": 10000,
+            "Glider_Feather_Demon": 10000,
+            "TPRiftStone_Perma": 1000,
+        },
+    },
     {
         "vendor": "Rumi, Demon Huntress",
         "source_id": "Riftstalker_Intendant",
@@ -567,11 +614,55 @@ _SCANNED_VENDOR_OFFERS = (
             "Recipe_ScrollOfCorruptedFaith": 1000,
         },
     },
+    # Nelly Xyr (Pilgrim_Intendant): the Pilgrim quartermaster stands in all
+    # four main towns. The Z3 offer comes from
+    # merchant_npc_Pilgrim_Intendant_flat.json (2026-12-17); the Z1/Z2/Z4
+    # positions are the Pilgrim_Intendant placements in W1_Siagarta
+    # gameplayData prefabs.
+    {
+        "vendor": "Nelly Xyr",
+        "source_id": "Pilgrim_Intendant",
+        "zone": "Z1_Primevalley_Hub",
+        "pos": (-363.9, 1451.7, 49.6),
+        "items": {
+            "Mount_Goat_07": 10000,
+            "Glider_Crimson07": 10000,
+            "SparkCube": 1000,
+            "Mount_SnowPanther_04": 10000,
+            "Glider_Feather_Green": 10000,
+        },
+    },
+    {
+        "vendor": "Nelly Xyr",
+        "source_id": "Pilgrim_Intendant",
+        "zone": "Z2_Azuram_Hub",
+        "pos": (1417.6, 166.4, 172.5),
+        "items": {
+            "Mount_Goat_07": 10000,
+            "Glider_Crimson07": 10000,
+            "SparkCube": 1000,
+            "Mount_SnowPanther_04": 10000,
+            "Glider_Feather_Green": 10000,
+        },
+    },
     {
         "vendor": "Nelly Xyr",
         "source_id": "Pilgrim_Intendant",
         "zone": "Z3_CrimsonIsland_South",
         "pos": (585.1, -72.2, 57.0),
+        "items": {
+            "Mount_Goat_07": 10000,
+            "Glider_Crimson07": 10000,
+            "SparkCube": 1000,
+            "Mount_SnowPanther_04": 10000,
+            "Glider_Feather_Green": 10000,
+        },
+    },
+    {
+        "vendor": "Nelly Xyr",
+        "source_id": "Pilgrim_Intendant",
+        "zone": "Z4_Almaz_HUB",
+        "pos": (1312.6, -1473.5, 247.5),
         "items": {
             "Mount_Goat_07": 10000,
             "Glider_Crimson07": 10000,

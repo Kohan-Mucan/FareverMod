@@ -59,6 +59,16 @@ class _TitleBar(QtWidgets.QFrame):
         self.soulstone_btn.setVisible(False)
         lay.addWidget(self.soulstone_btn, 0, QtCore.Qt.AlignVCenter)
 
+        self.quests_btn = QtWidgets.QPushButton()
+        self.quests_btn.setObjectName("Icon")
+        self.quests_btn.setIcon(QtGui.QIcon(icons.marker(
+            "activity_exclamation_green", 16,
+            accent=theme.KIND_COLOR.get("activity"))))
+        self.quests_btn.setToolTip("Open Quests")
+        self.quests_btn.clicked.connect(window._on_quests_clicked)
+        self.quests_btn.setVisible(False)
+        lay.addWidget(self.quests_btn, 0, QtCore.Qt.AlignVCenter)
+
         self.cog_btn = QtWidgets.QPushButton()
         self.cog_btn.setObjectName("Icon")
         self.cog_btn.setIcon(icons.ui_qicon("settings", theme.MUTED, 16))
@@ -302,6 +312,9 @@ class OverlayWindow(QtWidgets.QWidget):
     def _on_soulstones_clicked(self) -> None:
         self.request_page.emit("codex:Dungeons:soulstones")
 
+    def _on_quests_clicked(self) -> None:
+        self.request_page.emit("codex:Collection:quests")
+
     # --- click-through (Win32) ------------------------------------------
     def set_click_through(self, on: bool) -> None:
         if not sys.platform.startswith("win"):
@@ -486,6 +499,10 @@ class OverlayWindow(QtWidgets.QWidget):
         if self._geo_key == "minimap":
             sz = getattr(self._settings, "minimap_size", 400)
             self.move(screen.width() - sz - 40, 40)
+        elif self._geo_key == "pve_flag_run_map":
+            # Dedicated PVE Flag Run map: its own saved spot, starts top-right.
+            sz = getattr(self._settings, "minimap_size", 400)
+            self.move(screen.width() - sz - 40, 40)
         elif self._geo_key == "entity":
             self.move(40, 40)
         elif self._geo_key == "speedrun":
@@ -503,6 +520,9 @@ class OverlayWindow(QtWidgets.QWidget):
         elif self._geo_key == "dungeon":
             # Below the Run Timer's usual spot, clear of the Entity HUD.
             self.move(370, 300)
+        elif self._geo_key == "pve_flag_run":
+            # Entity HUD's usual spot: the PVE Flag Run HUD sits there in the event zone.
+            self.move(40, 40)
     def keyPressEvent(self, e):
         if e.key() == QtCore.Qt.Key_Escape:
             e.ignore()

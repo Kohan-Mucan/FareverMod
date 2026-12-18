@@ -7,14 +7,14 @@ rendered with no game attached.
 
 What is on it, and nothing else:
 
-* the STATION, five slot faces on a ring, slot 1 at the top and clockwise: the
-  glyph a player knows the buff by and the game's own name for it. The ring
-  is the game window's own arrangement. Each face is its OWN stack: click to
-  add a gift to that block (up to five), right-click to take one back off —
-  the face wears its count (×n), so the ring reads as a control as well as
-  a picture;
-* the NUMBERS, one tight table beside the ring: what each buff's luck
-  counter pays (base -> cap, off the sheet's own `luckParams`);
+* the STATION, five plain gift slots on a ring, slot 1 at the top and
+  clockwise, like the game window's five `sacrificeSlots`: an empty slot is
+  a plain square, and a slot with gifts shows its count. Each face is its
+  OWN stack: click to add a gift to that block (up to five), right-click to
+  take one back off — the face wears its count (×n), so the ring reads as a
+  control as well as a picture;
+* the NUMBERS, one tight table beside the ring: what each of the five luck
+  buffs pays (base -> cap, off the sheet's own `luckParams`);
 * the GIFTS section under the ring — the unit rate and the stacked total
   in ONE line per rarity (`3 × 12m + 15m once = 51m · +30 rep`), so what
   a gift is worth and what the stack buys are never stated twice. The
@@ -41,19 +41,20 @@ from ... import theme
 from ....data import soulwell as soulwell_data
 
 #: How many slots the station has. The game's own window dumps five
-#: `ui.win.InventorySlot`s, so the ring draws five — the shape is the station's,
-#: not a count the app chose. The sheet also grants five buffs, one face per
-#: slot; `test_the_ring_has_one_face_per_luck_buff_in_the_games_order` pins the
-#: two together, so a re-tuned sheet is a red test rather than a crowded ring.
+#: `ui.win.InventorySlot`s (`sacrificeSlots`), so the ring draws five plain
+#: gift slots — the shape is the station's, not a count the app chose. The
+#: game does not tie a slot to a buff: the five luck buffs live only in the
+#: LUCK PER BUFF table.
 _SLOT_COUNT = 5
 #: How many gifts one slot stacks: five blocks of five, twenty-five gifts in a
 #: full station. The station's own shape (five `ui.win.InventorySlot`s); the
 #: totals scale with the count, so a full ring is five times a full slot.
 _MAX_PER_SLOT = 5
-#: The glyph each of the five buffs wears. Presentation, so it is the app's
-#: pick — but keyed by the sheet's own counter id and pinned against that sheet
-#: (see the test above), so a renamed counter is a red test rather than a face
-#: naming the wrong buff. A counter this table does not know wears the fallback.
+#: The glyph each of the five buffs wears in the LUCK PER BUFF table.
+#: Presentation, so it is the app's pick — but keyed by the sheet's own counter
+#: id and pinned against that sheet, so a renamed counter is a red test rather
+#: than a row naming the wrong buff. A counter this table does not know wears
+#: the fallback.
 _BUFF_EMOJI = {
     "Luck_LegendaryWeapon": "⚔️",
     "Luck_Mount": "🐎",
@@ -62,15 +63,14 @@ _BUFF_EMOJI = {
     "Luck_PrismaticGear": "✨",
 }
 _BUFF_EMOJI_FALLBACK = "◆"
-#: One slot face: a square holding a glyph and the buff's name — two lines,
-#: so the tile stays roomy. 100 is MEASURED, not guessed, and it is the WIDTH
-#: that decides it: the widest font this dev box resolves for the app's
-#: missing 'Roboto Condensed' wraps 'Legendary Weapon' to two lines once an
-#: inner width of 88 is available. 124 leaves room to spare rather than a
-#: label Qt has to squeeze (2026-10-10: the tab was hard to read, and the
-#: card has the space, so the faces grew 100->124).
-#: `test_a_face_holds_its_glyph_and_its_name` measures exactly that, on the
-#: laid-out labels, so a size that only fits a narrow font is red here.
+#: The stone a plain gift slot shows once gifts are stacked in it. Empty slots
+#: stay blank, like the game window's empty `sacrificeSlots`.
+_SLOT_GLYPH = "◆"
+#: One plain gift slot: a square holding the gift stone and the count badge.
+#: 124 is the size the old labelled faces settled on (2026-10-10: the tab was
+#: hard to read, and the card has the space, so the faces grew 100->124); the
+#: plain slots keep it so the ring's shape does not move.
+#: `test_a_face_holds_its_glyph` measures the stone box against the cell.
 _FACE = 124
 #: The square the ring is laid out in. 440 grew with the faces (100 -> 124)
 #: so adjacent faces still clear each other. The tab's first
@@ -148,21 +148,22 @@ def _chance_text(counter_id: str | None) -> str:
 
 
 class _SlotFace(QtWidgets.QFrame):
-    """One of the station's five slots: a buff's glyph and its name.
+    """One of the station's five plain gift slots, like the game window.
 
-    Two lines, like the game's own inventory slot. It is also its OWN STACK:
-    click to add a gift to this block (up to `_MAX_PER_SLOT`), right-click to
-    take one back off. The face wears its count (×n badge), so the ring reads
-    as a control as well as a picture (`changed` -> the panel totals). The
-    counter's scope (`luck_scope` — what each buff's luck ticks on) lives in
-    the data layer and the LUCK PER BUFF table's stead, not on the tile.
+    An empty slot is a blank square with its slot number. It is its OWN
+    STACK: click to add a gift to this block (up to `_MAX_PER_SLOT`),
+    right-click to take one back off. A filled slot shows the gift stone and
+    its count (×n badge), so the ring reads as a control as well as a
+    picture (`changed` -> the panel totals). The five luck buffs are not on
+    the slots — the game does not map slots to buffs — and live only in the
+    LUCK PER BUFF table.
     """
 
     #: this slot's stack changed — the panel re-reads every face's `.count`
     #: rather than being told a number, so the faces stay the one source.
     changed = QtCore.Signal()
 
-    def __init__(self, glyph: str, label: str, index: int, parent=None):
+    def __init__(self, index: int, parent=None):
         super().__init__(parent)
         self.setObjectName("SoulwellFace")
         self.setAttribute(QtCore.Qt.WA_StyledBackground, True)
@@ -185,16 +186,13 @@ class _SlotFace(QtWidgets.QFrame):
         v = QtWidgets.QVBoxLayout(self)
         v.setContentsMargins(4, 5, 4, 4)
         v.setSpacing(1)
-        self._icon = QtWidgets.QLabel(glyph)
+        self._icon = QtWidgets.QLabel("")
         self._icon.setAlignment(QtCore.Qt.AlignCenter)
         self._icon.setMinimumHeight(_GLYPH_BOX)
         self._icon.setStyleSheet(
             f"background:transparent;font-size:{_GLYPH_PX}px;")
         v.addWidget(self._icon, 0)
-        self._name = QtWidgets.QLabel(label)
-        self._name.setWordWrap(True)
-        self._name.setAlignment(QtCore.Qt.AlignCenter)
-        v.addWidget(self._name, 1)
+        v.addStretch(1)
         self._count_badge = QtWidgets.QLabel("", self)
         self._count_badge.setGeometry(_FACE - 40, 2, 36, 16)
         self._count_badge.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignTop)
@@ -214,7 +212,7 @@ class _SlotFace(QtWidgets.QFrame):
         # the glyph, name, count and number are decoration: a click anywhere
         # in the box has to reach the face, so they are transparent to the
         # mouse rather than relying on Qt walking an ignored press up the tree
-        for lb in (self._icon, self._name, self._mark, self._count_badge):
+        for lb in (self._icon, self._mark, self._count_badge):
             lb.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
 
     @property
@@ -241,6 +239,7 @@ class _SlotFace(QtWidgets.QFrame):
         self._count = n
         self._count_badge.setText(f"×{n}" if n else "")
         self._count_badge.setVisible(bool(n))
+        self._icon.setText(_SLOT_GLYPH if n else "")
         self._refresh_tip()
         self.set_filled(bool(n), animate=animate)
         self.changed.emit()
@@ -289,9 +288,9 @@ class _SlotFace(QtWidgets.QFrame):
         """Fill or empty this slot.
 
         Each face follows its own stack: a block holding gifts takes the accent
-        tint, an empty one the dim edge. An empty slot keeps its glyph and name
-        — the buff is still a fact about the station — but wears the dim edge
-        and the dim label, while a filled one takes the accent tint.
+        tint, an empty one the dim edge. An empty slot is the plain blank
+        square the game window shows, while a filled one takes the accent tint
+        and shows the gift stone.
 
         The state changes here and now; the tint FADES to it (`_FILL_MS`) so a
         stepper move reads as the ring moving, not blinking. `animate=False` is
@@ -326,14 +325,14 @@ class _SlotFace(QtWidgets.QFrame):
         interpolate between the empty look and the filled one."""
         t = self._fill_t
         if t <= 0.0:
-            bg, edge, name = ("transparent", theme.BORDER, theme.DIM)
+            bg, edge, ink = ("transparent", theme.BORDER, theme.DIM)
         elif t >= 1.0:
-            bg, edge, name = (theme.with_alpha(theme.ACCENT, 30),
-                              theme.ACCENT_BORDER, theme.TEXT)
+            bg, edge, ink = (theme.with_alpha(theme.ACCENT, 30),
+                             theme.ACCENT_BORDER, theme.TEXT)
         else:
             bg = theme.with_alpha(theme.ACCENT, round(30 * t))
             edge = _mix(theme.BORDER, theme.ACCENT_BORDER, t)
-            name = _mix(theme.DIM, theme.TEXT, t)
+            ink = _mix(theme.DIM, theme.TEXT, t)
         # the hover rule is the affordance: the fill says what IS, the edge
         # brightening under the pointer says what the face DOES (the cursor is
         # the other half — see `__init__`)
@@ -341,13 +340,12 @@ class _SlotFace(QtWidgets.QFrame):
             f"QFrame#SoulwellFace {{ background:{bg}; border:1px solid {edge}; "
             f"border-radius:6px; }}"
             f"QFrame#SoulwellFace:hover {{ border-color:{theme.MUTED}; }}")
-        self._name.setStyleSheet(
-            f"color:{name};font-size:13px;font-weight:600;"
-            "background:transparent;")
+        self._icon.setStyleSheet(
+            f"color:{ink};font-size:{_GLYPH_PX}px;background:transparent;")
 
 
 class _SlotRing(QtWidgets.QWidget):
-    """The station's five slots on a ring, in the game's order.
+    """The station's five plain gift slots on a ring, in the game's order.
 
     Slot 1 sits at the top and the ring runs CLOCKWISE from there, which is the
     arrangement the game's window draws and the reason the faces carry their
@@ -427,8 +425,8 @@ class SoulwellPanelMixin:
     def _soulwell_sides(self) -> QtWidgets.QHBoxLayout:
         """The ring with its one table beside it: LUCK PER BUFF left.
 
-        What each slot's counter PAYS — one row per face, so it reads as an
-        annotation on the ring beside it. It sits on the ring's own centre
+        What each luck buff PAYS — the only place the five buff names and
+        chances appear. It sits on the ring's own centre
         line (`AlignVCenter`) because it is much shorter than the ring:
         top-aligned it would leave the ring's lower half with nothing
         beside it. What a gift is worth lives UNDER the ring now, merged
@@ -451,21 +449,19 @@ class SoulwellPanelMixin:
 
     # --- the station's five slots ----------------------------------------
     def _soulwell_ring(self) -> _SlotRing:
-        """The five slot faces on the ring, one per buff the sheet grants, in
-        the sheet's own order — which is the game's: `constant.json`'s
-        `Soulwell_Statuses.skills` array and `counter.json`'s row order agree on
-        it (Legendary Weapon, Mount, Glider, Rare Material, Prismatic Gear).
+        """Five plain gift slots on the ring, like the game window's five
+        `sacrificeSlots` (the new scan names them; they are generic inventory
+        slots with no buff on them).
 
-        The order is NOT a scan result: the client bytecode never names one of
-        these buffs (`ai/workspace/soulwell_offer/CONCLUSION.md`), so the sheets
-        are the only order the game carries.
+        The game never maps a slot to a luck buff: the server picks the buffs
+        when the offering is made (`ai/workspace/soulwell_offer/CONCLUSION.md`).
+        So the slots are plain stack controls here, and the five luck buffs
+        stay only in the LUCK PER BUFF table beside the ring.
         """
         self._soulwell_ring_w = _SlotRing()
         self._soulwell_faces: list[_SlotFace] = []
-        for i, buff in enumerate(soulwell_data.luck_buffs(), 1):
-            face = _SlotFace(_BUFF_EMOJI.get(buff.counter_id or "",
-                                             _BUFF_EMOJI_FALLBACK),
-                             buff.label, i)
+        for i in range(1, _SLOT_COUNT + 1):
+            face = _SlotFace(i)
             face.changed.connect(self._soulwell_refresh_totals)
             self._soulwell_faces.append(face)
             self._soulwell_ring_w.add_face(face)
@@ -473,7 +469,8 @@ class SoulwellPanelMixin:
 
     # --- what each buff pays ------------------------------------------------
     def _soulwell_luck_table(self) -> QtWidgets.QVBoxLayout:
-        rows = [(b.label, _chance_text(b.counter_id))
+        rows = [(f"{_BUFF_EMOJI.get(b.counter_id or '', _BUFF_EMOJI_FALLBACK)}"
+                 f" {b.label}", _chance_text(b.counter_id))
                 for b in soulwell_data.luck_buffs()]
         return self._soulwell_table("LUCK PER BUFF", rows)
 

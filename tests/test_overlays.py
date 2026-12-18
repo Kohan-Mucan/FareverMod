@@ -19,9 +19,7 @@ from __future__ import annotations
 import pytest
 from farever_companion.ui.overlays.dungeon_overlay import DungeonOverlay
 from PySide6 import QtWidgets
-from farever_companion.ui.overlays.entity_overlay import (
-    EntityOverlay, _ENTITY_SECTION_TOGGLES, _ENTITY_TOGGLES_BY_KEY,
-)
+from farever_companion.ui.overlays.entity_overlay import EntityOverlay
 from farever_companion.ui.overlays.entity_gather import EntityGatherMixin
 from farever_companion.ui.overlays.entity_render import EntityRenderMixin
 import os
@@ -451,12 +449,6 @@ def test_elite_enemies_get_the_silver_icon_box_border(settings, monkeypatch):
     assert borders[("enemy", "Boss_1")] == theme.GOLD
 
 
-def test_toggle_table_maps_to_real_settings_attrs(settings):
-    assert [k for k, *_ in _ENTITY_SECTION_TOGGLES] == ["rift", "loot"]
-    attrs = [spec[0] for spec in _ENTITY_TOGGLES_BY_KEY.values()]
-    assert attrs == ["entity_show_rift", "show_loot"]
-    assert settings.entity_show_rift is True      # sections default visible
-    assert settings.show_loot is True
 def test_closed_live_chest_does_not_erase_persisted_collection(settings):
     """A transient closed read during zoning must not re-show a collected POI."""
     class E:
@@ -479,17 +471,16 @@ def test_closed_live_chest_does_not_erase_persisted_collection(settings):
     h._tracker = None
     done = ["Z1_World_Greenlands_WorldChest_10"]
     assert h._sync_done_state((0.0, 0.0, 0.0), "Mage", done, 0.0) == done
-def test_entity_overlay_constructs_with_section_buttons(settings):
+def test_entity_overlay_titlebar_has_quests_link(settings):
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     ov = EntityOverlay(model=None, settings=settings)
+    got = []
+    ov.request_page.connect(got.append)
     try:
-        assert sorted(ov._section_btns) == ["loot", "rift"]
-        assert ov._section_btns["rift"].toolTip() == "Hide rift timer"
-        ov.set_show_section("rift", False)
-        assert settings.entity_show_rift is False
-        assert ov._section_btns["rift"].toolTip() == "Show rift timer"
-        ov.set_show_section("rift", True)
-        assert settings.entity_show_rift is True
+        assert ov.titlebar.quests_btn.isVisibleTo(ov)
+        assert ov.titlebar.quests_btn.toolTip() == "Open Quests"
+        ov.titlebar.quests_btn.click()
+        assert got == ["codex:Collection:quests"]
     finally:
         ov._timer.stop()
         ov.close()
@@ -560,33 +551,6 @@ def test_a_simple_row_marker_mode_narrows_the_entity_hud(settings):
         ov.close()
 
 
-def _overlay_host(s):
-    """__new__-built EntityOverlay with just the section-button surface."""
-    ov = EntityOverlay.__new__(EntityOverlay)
-    ov.s = s
-    ov._section_btns = {}
-    ov._tick = lambda: None
-    return ov
-def test_loot_toggle_writes_through_the_layer_prop_map(settings):
-    ov = _overlay_host(settings)
-    ov.set_show_section("loot", False)
-    assert settings.show_loot is False
-    assert "loot" not in settings.entity_layers     # the real store
-    ov.set_show_section("loot", True)
-    assert settings.show_loot is True
-    assert "loot" in settings.entity_layers
-    # unknown key is a no-op, not a crash
-    ov.set_show_section("nope", False)
-def test_rift_toggle_leaves_the_global_mode_untouched(settings):
-    """Toggling the section must not rewrite the Off/Active/Always mode."""
-    settings.show_rift_timer = "Active"
-    ov = _overlay_host(settings)
-    ov.set_show_section("rift", False)
-    assert settings.entity_show_rift is False
-    assert settings.show_rift_timer == "Active"
-    ov.set_show_section("rift", True)
-    assert settings.entity_show_rift is True
-    assert settings.show_rift_timer == "Active"
 def test_rift_card_needs_both_gates(settings, monkeypatch):
     """Section off hides the card with NO rift read at all; on, the card
     renders its row (state read through game_state)."""

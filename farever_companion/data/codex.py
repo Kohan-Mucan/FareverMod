@@ -150,7 +150,7 @@ def find_unit_region(unit_id: str | None) -> str | None:
     dict hit after the first call per unit."""
     if not unit_id:
         return None
-    for rid in (*zone_region_ids(), "Bosses", "Pets", "Z0"):
+    for rid in (*zone_region_ids(), "Bosses", "Pets", "Mounts", "Gliders", "Z0"):
         for it in units_by_region(rid, ingame_order=True):
             if it.get("id") == unit_id:
                 return rid
@@ -513,20 +513,26 @@ def is_unreleased(item: dict) -> bool:
 
 def belongs_in_others(item: dict) -> bool:
     """True when an item belongs in the Others bucket — the 'no home yet'
-    list: cash-shop items, content not released yet, and todo placeholders.
+    list: ungrouped content not released yet (todo / unreleased placeholders).
 
-    Released mounts/gliders (world drops and achievement rewards) are
-    obtainable and live on the Collection tab's Mounts/Gliders views, so they
-    must never render under Other. Shared predicate between the Others tab's
-    'All' sub-view and the global search view so the two can't drift.
+    Mounts, gliders and pets have a home on the Collection tab regardless of
+    their source (cash shop, achievement, unreleased variant), so they must
+    never render under Other. Shared predicate between the Others tab's 'All'
+    sub-view and the global search view so the two can't drift.
     """
-    if is_shop_item(item):
+    itype = (item.get("type") or "").lower()
+    if itype in ("mount", "mounts", "glider", "gliders",
+                 "pet", "pets", "critter", "companion"):
+        return False
+    uid = (item.get("id") or "").lower()
+    if uid.startswith(("mount_", "glider_")):
+        return False
+    if uid.startswith("todo_") or "todo" in uid:
         return True
     if is_unreleased(item):
         return True
-    uid = (item.get("id") or "").lower()
     uname = (item.get("name") or "").lower()
-    return "todo" in uid or "todo" in uname
+    return "todo" in uname
 
 
 def _valid_coords(coords) -> list[dict]:
@@ -1178,11 +1184,10 @@ def units_by_region(region_id: str, ingame_order: bool = True) -> list[dict]:
     # --- STRICT IN-GAME SEQUENCE ---
     # Build the list from compiled raw_codex data.
     if region_id == "Z0":
-        order_entries = []
-        for k in ("Z0", "Mounts", "Gliders"):
-            val = order_data.get(k)
-            if isinstance(val, list):
-                order_entries.extend(val)
+        # Others is only the ungrouped Z0 rows (TODO / next-update
+        # placeholders); mounts and gliders live in their own regions and on
+        # the Collection tab.
+        order_entries = order_data.get("Z0")
     else:
         order_entries = order_data.get(region_id)
         if not order_entries and order_data:
@@ -1352,27 +1357,10 @@ def units_by_region(region_id: str, ingame_order: bool = True) -> list[dict]:
 
     # --- STANDARD LOGIC (ONLY IF INGAME_ORDER IS OFF OR SPECIAL TAB) ---
     if region_id == "Z0":
-        # Automatic catch-all for anything not classified in the main regions + Mounts & Gliders
+        # Automatic catch-all for the ungrouped Z0 rows only — mounts and
+        # gliders have their own regions and must not leak into Others.
         out = []
         seen_names = set()
-        
-        # Add Mounts & Gliders to Others
-        for cat in ("mounts", "gliders"):
-            for r in col.items(cat):
-                nm = r.get("name") or r["id"]
-                if nm and nm.lower() not in seen_names:
-                    seen_names.add(nm.lower())
-                    out.append({
-                        "id": r["id"],
-                        "name": nm,
-                        "type": cat.capitalize(),
-                        "icon": r.get("icon") or r["id"],
-                        "is_boss": False,
-                        "is_elite": False,
-                        "is_critter": True,
-                        "coords": [],
-                        "is_dungeon": False
-                    })
 
         u_regions = unit_regions()
         all_main_ids = set()

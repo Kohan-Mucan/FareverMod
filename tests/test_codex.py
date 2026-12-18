@@ -962,48 +962,35 @@ def test_schema_fields_survive_compilation():
     assert any(e.get("kind") for e in d["Z0"])
 
 
-def test_units_by_region_z0_merges_mounts_and_gliders():
+def test_units_by_region_z0_has_only_ungrouped_rows():
     z0 = codex.units_by_region("Z0")
     ids = {e["id"] for e in z0}
-    assert any(i.startswith("Mount_") for i in ids)
-    assert any(i.startswith("Glider_") for i in ids)
+    assert len(z0) == 19
+    assert not any(i.startswith("Mount_") for i in ids)
+    assert not any(i.startswith("Glider_") for i in ids)
+    assert all(e.get("type") == "Misc" for e in z0)
     # every entry has a resolvable display name
     assert all(e.get("name") for e in z0)
 
 
-def test_others_all_excludes_released_mounts_gliders():
-    """The Others tab is the 'no home yet' bucket: cash-shop items,
-    unreleased content, and todo placeholders. Released mounts/gliders
-    (world drops and achievement rewards) belong on the Collection tab, so
-    the Others 'All' sub-view must not include them."""
-    d = codex.codex_order()
+def test_others_all_excludes_mounts_gliders_and_pets():
+    """Others is only the ungrouped Z0 rows (todo / next-update
+    placeholders). Mounts, gliders and pets have a home on the Collection
+    tab — cash-shop, achievement and unreleased variants included — so none
+    of them may appear under Other."""
+    for zone in ("Mounts", "Gliders", "Pets"):
+        rows = codex.units_by_region(zone)
+        assert rows, zone
+        for e in rows:
+            assert not codex.belongs_in_others(e), e["id"]
 
-    # Every released / achievement mount & glider is excluded from Others...
-    for zone in ("Mounts", "Gliders"):
-        for e in d[zone]:
-            k = (e.get("kind") or "").lower()
-            if k in ("unreleased", "todo"):
-                continue  # not released yet — belongs in Others
-            # shop items are buyable NOW, so they stay in Others (Shop view)
-            if codex.is_shop_item(e):
-                assert codex.belongs_in_others(e), e["id"]
-            else:
-                assert not codex.belongs_in_others(e), e["id"]
-
-    # ...and the merged Z0 rows the Others tab renders carry only shop /
-    # unreleased / todo rows once the released mounts & gliders are removed.
     others_all = [e for e in codex.units_by_region("Z0") if codex.belongs_in_others(e)]
     assert others_all
     for e in others_all:
-        assert (codex.is_shop_item(e)
-                or (e.get("kind") or "").lower() in ("unreleased", "todo")
-                or "todo" in (e.get("id") or "").lower()
-                or "todo" in (e.get("name") or "").lower()), e["id"]
-    # released mounts/gliders are exactly the rows Others drops
-    dropped = [e for e in codex.units_by_region("Z0") if not codex.belongs_in_others(e)]
-    assert dropped
-    assert all((e.get("kind") or "").lower() not in ("unreleased", "todo")
-               for e in dropped)
+        assert (e.get("kind") or "").lower() in ("unreleased", "todo") \
+            or "todo" in (e.get("id") or "").lower() \
+            or "todo" in (e.get("name") or "").lower(), e["id"]
+        assert not (e.get("type") or "").lower() in ("mount", "glider", "pet")
 
 
 def test_pets_grouped_by_species():
@@ -1013,13 +1000,12 @@ def test_pets_grouped_by_species():
     assert "Critter" not in species
 
 
-def test_z0_mounts_gliders_carry_species_group():
-    """Mounts/gliders keep their compiled `group` family on the merged Z0
+def test_mounts_gliders_carry_species_group():
+    """Mounts/gliders keep their compiled `group` family on their own region
     rows so the Collection Mounts/Gliders views can sub-header by species
     family just like Pets does."""
-    z0 = codex.units_by_region("Z0")
-    mounts = [e for e in z0 if e["id"].startswith("Mount_")]
-    gliders = [e for e in z0 if e["id"].startswith("Glider_")]
+    mounts = codex.units_by_region("Mounts")
+    gliders = codex.units_by_region("Gliders")
     assert mounts and gliders
     # every collectible mount/glider row carries a species family
     assert all(e.get("group") for e in mounts), [e["id"] for e in mounts if not e.get("group")]
@@ -1424,8 +1410,9 @@ class _FakeGridPage(QtCore.QObject, CodexGridMixin, CodexGroupingMixin):
 
 
 def _sub_view_items(page, sub_tag):
-    """Z0 rows the Collection sub-view actually renders (unreleased excluded)."""
-    return [it for it in codex.units_by_region("Z0", ingame_order=True)
+    """Region rows the Collection sub-view actually renders."""
+    rid = {"mounts": "Mounts", "gliders": "Gliders"}[sub_tag]
+    return [it for it in codex.units_by_region(rid, ingame_order=True)
             if page._codex_collection_ok(it, sub_tag)]
 
 
@@ -1473,16 +1460,17 @@ def test_collection_sort_and_render_group_by_family(sub_tag):
     """Mounts/Gliders sort by species family and render one sub-header per
     family (mirroring Pets' species headers) on the Collection views."""
     page = _FakeGridPage()
+    rid = "Mounts" if sub_tag == "mounts" else "Gliders"
     items = _sub_view_items(page, sub_tag)
     assert items
     matches = [(it["id"], it, True, True, 0) for it in items]
-    page._sort_codex_matches(matches, "Z0", "ALL", "", collection_tab=True)
+    page._sort_codex_matches(matches, rid, "ALL", "", collection_tab=True)
 
     groups = [_group_key(m[1], sub_tag) for m in matches]
     assert groups == sorted(groups)                      # families stay contiguous
     assert len(set(groups)) >= 5, groups
 
-    page._render_codex_region("Z0", sub_tag.capitalize(), matches, 0,
+    page._render_codex_region(rid, rid, matches, 0,
                               False, "ALL", "Pets", True)
     labels = _rendered_header_labels(page)
     assert labels, "no sub-headers rendered"
@@ -1516,19 +1504,19 @@ def test_pets_headers_use_spaced_species_labels():
 
 
 def test_others_z0_still_buckets_by_type():
-    """The Others tab keeps its Mounts/Gliders/Misc type buckets — species
-    families only group the Collection Mounts/Gliders views."""
+    """The Others tab only holds the ungrouped Z0 placeholders, which bucket
+    under MISC — no Mounts/Gliders buckets (those live on Collection)."""
     page = _FakeGridPage()
     items = [it for it in codex.units_by_region("Z0", ingame_order=True)
              if codex.belongs_in_others(it)]
+    assert items and all(it.get("type") == "Misc" for it in items)
     matches = [(it["id"], it, True, False, 0) for it in items]
     page._sort_codex_matches(matches, "Z0", "ALL", "", collection_tab=False)
     types = [page._codex_type_header("Z0", m[1].get("type")) for m in matches]
     assert types == sorted(types)
     page._render_codex_region("Z0", "Other", matches, 0, False, "ALL", "Z0", False)
     labels = _rendered_header_labels(page)
-    assert labels
-    assert all(l in ("MOUNTS", "GLIDERS", "MISC") for l in labels)
+    assert labels == ["MISC"]
 
 
 def test_group_counts_match_rendered_families():

@@ -405,15 +405,36 @@ def test_focus_loss_still_fails_closed(monkeypatch):
     mgr._combat_tick()
     assert _hidden(mgr) - {"dungeon"} == {"entity", "map", "speedrun", "dps"}
 
-def test_an_event_zone_hides_every_overlay_for_now(monkeypatch):
-    """Z4_Event (Snowflakes Realms): no overlays show in the zone."""
+def test_an_event_zone_hides_every_open_world_hud(monkeypatch):
+    """Z4_Event (Snowflakes Realms): PVE Flag Run event zone.
+
+    The normal minimap, Entity HUD, Dungeon HUD and other overlays stay
+    hidden there; only the PVE Flag Run HUD and its dedicated map (each with
+    their own card) may show.
+    """
     model = _Model()
     mgr = _manager(monkeypatch, _settings(auto_hide_menus=True), model)
     mgr._combat_tick()
     assert _hidden(mgr) <= {"dungeon", "speedrun"}
     model.in_event_zone = lambda: True
     mgr._combat_tick()
-    assert _hidden(mgr) == {"entity", "map", "speedrun", "dps", "dungeon"}
+    assert _hidden(mgr) == {"entity", "map", "speedrun", "dungeon", "dps"}
+    model.in_pve_flag_run_lobby = lambda: True
+    mgr._combat_tick()
+    assert _hidden(mgr) == {"entity", "map", "speedrun", "dungeon", "dps"}
+    model.in_pve_flag_run_lobby = lambda: False
     model.in_event_zone = lambda: False
     mgr._combat_tick()
     assert _hidden(mgr) <= {"dungeon", "speedrun"}
+
+
+def test_the_pve_flag_run_zone_works_for_everyone(monkeypatch):
+    """The PVE Flag Run zone is not dev-gated: release builds get the HUD."""
+    from types import SimpleNamespace
+
+    from farever_companion.core import game_state as gs
+    import farever_companion.config as cfg
+
+    m = SimpleNamespace(in_event_zone=lambda: True)
+    monkeypatch.setattr(cfg, "dev_launch", lambda: False)
+    assert gs.in_pve_flag_run_zone(m) is True

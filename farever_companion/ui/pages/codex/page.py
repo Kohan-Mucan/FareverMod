@@ -262,7 +262,7 @@ class CodexPageBase:
         is_zone = bool(rid and rid.startswith("Z") and rid != "Z0")
         is_dungeon = rid == "Bosses" or tab_label == "Dungeons"
         in_list = getattr(self, "_dungeon_list_mode", False) or getattr(self, "_soulstones_mode", False)
-        show_char = (kind in ("chests", "orbs") or is_zone
+        show_char = (kind in ("chests", "orbs", "quests") or is_zone
                      or (is_dungeon and not in_list))
         profile = self.model.player_profile() if (hasattr(self, "model") and self.model) else None
         if not show_char:
@@ -323,12 +323,11 @@ class CodexPageBase:
         return self._last_hidden_frame
 
     def _build_codex_others_sub_bar(self) -> QtWidgets.QFrame:
-        """All/Shop/Unreleased/Misc/NPC/Reputation toggles for the Others tab — the
-        mounts/gliders type lists moved to the Collection tab, so Others is
-        now the 'not in your collection yet' bucket: cash-shop items, content
-        not released yet, and misc/todo placeholders. Same look/logic as the
-        Dungeon view switcher: flat exclusive checkable toggles in the grid
-        header (the old boxed 2x2 sub-tab frame is gone).
+        """All/Misc/NPC/Reputation toggles for the Others tab — the
+        mounts/gliders type lists live on the Collection tab, so Others only
+        holds ungrouped next-update placeholders (TODO rows). Same look/logic
+        as the Dungeon view switcher: flat exclusive checkable toggles in the
+        grid header (the old boxed 2x2 sub-tab frame is gone).
 
         'NPC' is the one chip that swaps the grid to a LIST: the placed world
         NPCs (`npc_list.NpcListView`) have no codex cards at all, so it lists
@@ -345,8 +344,7 @@ class CodexPageBase:
         self._others_btn_group = QtWidgets.QButtonGroup(self)
         self._others_btn_group.setExclusive(True)
         self._others_sub_btns = {}
-        for label in ("All", "Shop", "Unreleased", "Misc", "NPC",
-                        "Reputation"):
+        for label in ("All", "Misc", "NPC", "Reputation"):
             btn = QtWidgets.QPushButton(label)
             btn.setCheckable(True)
             btn.setFixedHeight(24)
@@ -379,7 +377,7 @@ class CodexPageBase:
         self._collection_btn_group = QtWidgets.QButtonGroup(self)
         self._collection_btn_group.setExclusive(True)
         self._collection_sub_btns = {}
-        for label in ("All", "Pets", "Mounts", "Gliders", "Chests", "Orbs"):
+        for label in ("All", "Pets", "Mounts", "Gliders", "Chests", "Orbs", "Quests"):
             btn = QtWidgets.QPushButton(label)
             btn.setCheckable(True)
             btn.setFixedHeight(24)
@@ -394,6 +392,8 @@ class CodexPageBase:
                 btn.clicked.connect(self._on_chest_list_toggled)
             elif label == "Orbs":
                 btn.clicked.connect(self._on_orb_list_toggled)
+            elif label == "Quests":
+                btn.clicked.connect(self._on_quest_list_toggled)
             else:
                 btn.clicked.connect(self._on_collection_sub_toggled)
 

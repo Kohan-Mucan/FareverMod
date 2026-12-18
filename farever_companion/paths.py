@@ -131,6 +131,10 @@ def gatherable_locs_path() -> Path:
     """Scan-generated static gatherable node locations."""
     return _game_data_dir() / "gatherable_locs.json"
 
+def activity_locs_path() -> Path:
+    """World-map activities (quests) from the prefab scan."""
+    return _game_data_dir() / "activity_locs.json"
+
 @lru_cache(maxsize=1)
 def project_root() -> Path:
     """This project's own root (FareverMod/), for caches and config defaults."""

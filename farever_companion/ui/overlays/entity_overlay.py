@@ -20,26 +20,13 @@ from .. import theme
 from ..overlay_base import OverlayWindow, TrackerHostMixin
 from ...core import game_state
 from ...data import names
-from ...geo import orbs as geo_orbs
+from ...geo import activities as geo_activities, orbs as geo_orbs
 from .entity_gather import EntityGatherMixin
 from .entity_render import EntityRenderMixin
 from .entity_rows import (_Section, _scroll_body,
                           hud_width_for_markers)
 
 POLL_MS = 350
-
-# Titlebar section toggles (2026-09-19): the Entity HUD's own on/off buttons,
-# matching the Dungeon HUD's data-driven set. Only the sections whose switch
-# has no other home are listed — every other Entity HUD section is already a
-# World Layers matrix row. key -> (settings attr, ui_icon glyph, tip on, tip off)
-_ENTITY_SECTION_TOGGLES = (
-    ("rift", "entity_show_rift", "radio", "Hide rift timer", "Show rift timer"),
-    ("loot", "show_loot",        "box",   "Hide loot",       "Show loot"),
-)
-_ENTITY_TOGGLE_ATTR = {k: a for k, a, _i, _on, _off in _ENTITY_SECTION_TOGGLES}
-_ENTITY_TOGGLES_BY_KEY = {k: (a, i, ton, toff)
-                          for k, a, i, ton, toff in _ENTITY_SECTION_TOGGLES}
-
 
 class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
                     OverlayWindow):
@@ -58,6 +45,7 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
         self.titlebar.codex_btn.setVisible(True)
         self.titlebar.dungeon_btn.setVisible(True)
         self.titlebar.soulstone_btn.setVisible(True)
+        self.titlebar.quests_btn.setVisible(True)
         self.model = model
         self.s = settings
         self._owned: set | None = None    # account collection (None = signed out)
@@ -86,6 +74,7 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
         # label-less sections: rows speak for themselves
         for b in (self.enemy_box, self.loot_box, self.food_box):
             b.header.hide()
+        self.activity_box = _Section("QUESTS", theme.KIND_COLOR.get("activity", theme.ACCENT))
         self.static_box = _Section("WAYPOINT", theme.ACCENT)
         # The burst orbs of an open chest: their own group at the same level
         # as the others, never rows inside WAYPOINT. Absent when it holds
@@ -95,7 +84,7 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
         # but it builds no header: the row itself says "Last death", so a
         # "LAST DEATH" sub heading would only repeat it
         self.death_box = _Section("", theme.DANGER, header=False)
-        for b in (self.rift_box, self.food_box, self.death_box, self.static_box, self.enemy_box, self.spark_box, self.comp_box, self.group_box, self.gather_box, self.orb_box, self.gold_orb_box, self.chest_box, self.loot_box):
+        for b in (self.rift_box, self.food_box, self.death_box, self.static_box, self.activity_box, self.enemy_box, self.spark_box, self.comp_box, self.group_box, self.gather_box, self.orb_box, self.gold_orb_box, self.chest_box, self.loot_box):
             self._body.addWidget(b)
 
         # Add a fixed spacer at the bottom for clean padding / line break.
@@ -103,24 +92,6 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
         self._bottom_spacer = QtWidgets.QSpacerItem(0, 6, QtWidgets.QSizePolicy.Minimum, QtWidgets.QSizePolicy.Fixed)
         self._body.addSpacerItem(self._bottom_spacer)
         self._body.addStretch(1)
-
-        # Per-section titlebar toggles (RIFT TIMER / LOOT): icon-lit with the
-        # accent while the section shows, muted while hidden. Data-driven so a
-        # new section is one tuple (same shape as the Dungeon HUD's set).
-        self._section_btns: dict[str, QtWidgets.QPushButton] = {}
-        for spec in _ENTITY_SECTION_TOGGLES:
-            key, icon = spec[0], spec[2]
-            btn = QtWidgets.QPushButton()
-            btn.setObjectName("Icon")
-            btn.setFixedSize(22, 22)
-            btn.clicked.connect(
-                lambda _=False, k=key: self.set_show_section(
-                    k, not self._section_on(k)))
-            btn._entity_icon = icon
-            self._section_btns[key] = btn
-            self.titlebar.extra.insertWidget(
-                self.titlebar.extra.count() - 3, btn)
-        self._sync_section_btns()
 
         self.enable_resize_grip()
         mode = getattr(self.s, "hud_row_markers", None)
@@ -137,6 +108,7 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
     def reset_state(self) -> None:
         """Completely reset all HUD selection, entity caches, and sub-windows on relog/logout."""
         self._sel = None
+        self._last_done_act = None
         self._enemies = []
         self._spark_mobs = []
         self._group_members = []
@@ -153,6 +125,7 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
         self._loots = []
         self._foods = []
         self._static_pois = []
+        self._activities = []
         self._gold_orbs = []
 
     # --- selection -------------------------------------------------------
@@ -214,6 +187,7 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
         # the corpse row sits above WAYPOINT in the HUD, so it cycles first
         if self.s.entity_last_death and self._death_xyz is not None:
             t.append(("death", "last"))
+        t += [("activity", a.id) for a in getattr(self, "_activities", [])]
         t += [("static", p[5]) for p, _ in self._static_pois]
         # GOLD ORBS rows are selectable too (their key is "static" with the
         # orb id): without them here, a clicked goldorb's selection looks
@@ -276,6 +250,10 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
         elif kind == "death":
             if self._death_xyz:
                 self._track("death", self._last_death_key(), force=True)
+        elif kind == "activity":
+            a = next((a for a in getattr(self, "_activities", []) if a.id == key), None)
+            if a is not None:
+                self._track("activity", geo_activities.track_key(a), force=True)
         elif kind == "gather":
             # key is the display name (e.g. "Madrigold")
             self._track("gather", key, force=True)
@@ -293,7 +271,7 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
     def _do_scroll(self):
         if self._sel is None:
             return
-        for box in (self.death_box, self.static_box, self.gold_orb_box, self.enemy_box, self.spark_box, self.comp_box, self.group_box, self.gather_box, self.orb_box, self.chest_box):
+        for box in (self.death_box, self.activity_box, self.static_box, self.gold_orb_box, self.enemy_box, self.spark_box, self.comp_box, self.group_box, self.gather_box, self.orb_box, self.chest_box):
             for row in box._pool:
                 if row.isVisible() and getattr(row, "_key", None) == self._sel:
                     self._scroll.ensureWidgetVisible(row)
@@ -315,6 +293,9 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
         elif kind == "death":
             # the corpse is a fixed world spot, never a live unit
             tk, tkey = "death", self._last_death_key()
+        elif kind == "activity":
+            a = next((a for a in getattr(self, "_activities", []) if a.id == key), None)
+            tk, tkey = "activity", (geo_activities.track_key(a) if a else key)
         elif kind == "static":
             # A GOLD ORBS row is a "static" key too, but its orb lives in
             # `_gold_orbs`, not `_static_pois` — resolve it to the goldorb's
@@ -328,7 +309,13 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
                 tkey = (f"{g['x']:.1f},{g['y']:.1f},{g.get('z', 0.0):.1f}"
                         f"|{g.get('label') or key}|{key}")
             else:
-                tk, tkey = "static", key
+                p_data = next((p[0] for p in self._static_pois if p[0][5] == key), None)
+                if p_data and p_data[3] == "chest_orb":
+                    tk = "chest_orb"
+                    tkey = (f"{p_data[0]:.1f},{p_data[1]:.1f},{p_data[2]:.1f}"
+                            f"|{p_data[4]}|{key}")
+                else:
+                    tk, tkey = "static", key
         else:
             tk = "unit" if kind in ("enemy", "spark") else kind
             tkey = key
@@ -399,6 +386,10 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
             elif kind == "death":
                 if tkey:
                     self._tracker.track("death", tkey)
+            elif kind == "activity":
+                a = next((a for a in getattr(self, "_activities", []) if a.id == key), None)
+                if a is not None:
+                    self._tracker.track("activity", geo_activities.track_key(a))
             elif kind == "gather":
                 # key is now a display name for type-tracking (e.g. "Madrigold")
                 self._tracker.track("gather", key)
@@ -463,6 +454,10 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
         elif kind == "death":
             if self._death_xyz:
                 wx, wy = self._death_xyz[0], self._death_xyz[1]
+        elif kind == "activity":
+            a = next((a for a in getattr(self, "_activities", []) if a.id == key), None)
+            if a is not None:
+                wx, wy = a.x, a.y
         elif kind == "gather":
             from ...geo import gatherables as geo_gatherables
             # key is type name, find nearest instance currently in self._gatherables
@@ -518,44 +513,7 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
 
     def _retint(self, accent: str) -> None:
         # selected-row / icon-tile accents are read live each refresh
-        self._sync_section_btns()
-
-    # --- titlebar section toggles -------------------------------------------
-    def _section_on(self, key: str) -> bool:
-        """Is this section currently shown? (reads the live setting)"""
-        attr = _ENTITY_TOGGLE_ATTR.get(key)
-        return bool(getattr(self.s, attr, True)) if attr else False
-
-    def set_show_section(self, key: str, on: bool) -> None:
-        """Persist one Entity HUD section's visibility + re-render now.
-        Unknown keys are a no-op, so a stale button can never crash a tick."""
-        attr = _ENTITY_TOGGLE_ATTR.get(key)
-        if attr is None:
-            return
-        setattr(self.s, attr, bool(on))
-        self.s.save()
-        self._sync_section_btns()
-        self._tick()
-
-    def _sync_section_btns(self) -> None:
-        for key, btn in getattr(self, "_section_btns", {}).items():
-            self._update_section_btn(key, btn)
-
-    def _update_section_btn(self, key: str,
-                            btn: QtWidgets.QPushButton,
-                            icon: str | None = None) -> None:
-        from ...data import icons
-        spec = _ENTITY_TOGGLES_BY_KEY.get(key)
-        if spec is None:
-            return
-        _attr, icon_default, tip_on, tip_off = spec
-        glyph = icon or getattr(btn, "_entity_icon", None) or icon_default
-        on = self._section_on(key)
-        btn.setIcon(QtGui.QIcon(icons.ui_icon(
-            glyph, self.s.hud_accent if on else theme.MUTED, 18)))
-        btn.setIconSize(QtCore.QSize(18, 18))
-        btn.setToolTip(tip_on if on else tip_off)
-
+        pass
 
     def set_collection_owned(self, owned: set | None) -> None:
         self._owned = owned
@@ -584,6 +542,33 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
         else:
             profile = self.model.player_profile()
             self.s.toggle_companion_hidden(unit_id, True, profile)
+        self._refresh()
+
+    def _toggle_activity_done(self, aid: str, name: str = ""):
+        """Right-click on a quest row: mark it done for this profile (same
+        saved done list as chests/orbs). Click again = undone."""
+        profile = self.model.player_profile() if self.model is not None else None
+        if not callable(getattr(self.s, "toggle_done", None)):
+            return
+        was = bool(self.s.is_done(aid, profile))
+        self.s.toggle_done(aid, profile)
+        if not was:
+            self._last_done_act = (aid, name or aid)
+            tr = getattr(self, "_tracker", None)
+            if (tr is not None and getattr(self.s, "track_kind", "") == "activity"
+                    and str(getattr(self.s, "track_id", "") or "").rsplit("|", 1)[-1] == aid):
+                tr.clear(reason="activity-done")
+        elif getattr(self, "_last_done_act", None) and self._last_done_act[0] == aid:
+            self._last_done_act = None
+        self._refresh()
+
+    def _undo_last_activity_done(self):
+        last = getattr(self, "_last_done_act", None)
+        if not last:
+            return
+        profile = self.model.player_profile() if self.model is not None else None
+        self.s.toggle_done(last[0], profile)
+        self._last_done_act = None
         self._refresh()
 
     # --- helpers ---------------------------------------------------------
@@ -645,6 +630,8 @@ class EntityOverlay(EntityRenderMixin, EntityGatherMixin, TrackerHostMixin,
             len(self._static_pois), wp_fingerprint, has_undo_u, has_undo_c, rift_vis,
             len(self._gold_orbs),
             tuple(str(o.get("id")) for o in self._gold_orbs),
+            len(self._activities),
+            tuple(str(a.id) for a in self._activities),
             self._sel,
             self.s.icon_size, self.s.entity_font_size, self.s.entity_width,
             mode,

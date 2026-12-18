@@ -614,7 +614,8 @@ def test_pos_waypoint_needs_the_same_level():
         tr.track("pos", "5.0,0.0,300.0|Aqua Aromabug · Spawn|StinkBug_Blue")
         assert tr._target() is not None      # 5m away, a floor up
         tr.track("pos", "5.0,0.0,2.0|Aqua Aromabug · Spawn|StinkBug_Blue")
-        assert tr._target() is None          # 5m away, our floor: arrived
+        # 5m away, our floor: arrived, so the waypoint clears
+        assert not tr.is_tracked("pos", "5.0,0.0,2.0|Aqua Aromabug · Spawn|StinkBug_Blue")
     finally:
         tr.shutdown()
 def test_death_waypoint_needs_the_same_level():
@@ -628,7 +629,8 @@ def test_death_waypoint_needs_the_same_level():
         tr.track("death", f"{near:.1f},0.0,300.0|Last death")
         assert tr._target() is not None      # close in plan, a floor away
         tr.track("death", f"{near:.1f},0.0,1.0|Last death")
-        assert tr._target() is None          # same floor: arrived
+        # same floor: arrived, so the corpse waypoint clears
+        assert not tr.is_tracked("death", f"{near:.1f},0.0,1.0|Last death")
     finally:
         tr.shutdown()
 def test_waypoint_boundary_exactly_15m_clears():
@@ -690,12 +692,13 @@ def test_an_open_world_waypoint_dies_when_the_player_zones_in():
         assert tr._target() is None, (
             "the overworld waypoint survived the zone-in - the needle keeps "
             "pointing at an open-world spot inside the instance")
-        # and the real tick drops it, not just the resolve: the needle hides,
-        # Settings no longer carries the target, `changed` fires for the HUD row
+        # and the real tick drops it, not just the resolve: the target clears
+        # and the needle falls back to the always-on harvest loop.
+        from farever_companion.ui.tracker import GATHER_NEXT
         assert tr._needle is not None and tr._needle.isVisible()
         tr._tick()
         assert not tr.is_tracked("pos", key)
-        assert tr.s.track_kind == "" and tr.s.track_id == ""
+        assert (tr.s.track_kind, tr.s.track_id) == ("gather", GATHER_NEXT)
     finally:
         tr.shutdown()
 
@@ -792,7 +795,6 @@ def test_the_gather_lock_is_one_node_for_map_and_hud():
     far = _LiveNode(30.0, 0.0, 0.0, "CopperOre_Large_Generic", 0x9202)
     s = _Settings()
     s.show_gatherable_types = ["copperore"]
-    s.gather_assist = False
     tr = TrackController(s)
     tr.set_model(_GatherModel(live=[near, far]))
     try:
@@ -1634,7 +1636,6 @@ def test_gather_assist_skips_a_size_tier_that_is_switched_off():
     s.show_gatherable_types = ["copperore"]
     s.show_gatherable_sizes = {"flowers": ["small", "medium", "large"],
                                "ore": ["large"]}
-    s.gather_assist = False
     model = _GatherModel(live=[
         _LiveNode(2.0, 0.0, 0.0, "CopperOre_Small_Generic", 0x9101),
         _LiveNode(40.0, 0.0, 0.0, "CopperOre_Large_Generic", 0x9102)])
@@ -1660,7 +1661,6 @@ def test_gather_assist_walks_the_ticked_types_and_drops_a_picked_node():
 
     s = _Settings()
     s.show_gatherable_types = ["chrome"]
-    s.gather_assist = False
     model = _GatherModel(live=[_LiveNode(5.0, 0.0, 0.0, "Chrome_Rare", 0x9001),
                                _LiveNode(1.0, 0.0, 0.0, "Everweiss_Small", 0x9002)])
     tr = TrackController(s)
@@ -1668,7 +1668,6 @@ def test_gather_assist_walks_the_ticked_types_and_drops_a_picked_node():
     try:
         tr.track("gather", GATHER_NEXT)
         assert (s.track_kind, s.track_id) == ("gather", GATHER_NEXT)
-        assert s.gather_assist is True        # the switch follows the target
         tgt = tr._target()
         assert tgt[:3] == (5.0, 0.0, 0.0), tgt   # Everweiss is nearer, unticked
         assert tgt[3] == "Chrome"
@@ -1704,7 +1703,6 @@ def test_gather_assist_trusts_the_scene_scan_over_the_node_table():
                 if geo.get_type_key(n.name) == geo.get_type_key("Chrome_Rare"))
     s = _Settings()
     s.show_gatherable_types = ["chrome"]
-    s.gather_assist = False
     model = _GatherModel(xyz=(node.x + 8.0, node.y, node.z),
                          live=[_LiveNode(60.0, 0.0, 0.0, "Chrome_Rare", 0x9005)])
     tr = TrackController(s)
@@ -1730,7 +1728,6 @@ def test_gather_assist_falls_back_to_the_table_when_the_scene_is_empty():
 
     s = _Settings()
     s.show_gatherable_types = ["chrome"]
-    s.gather_assist = False
     tr = TrackController(s)
     tr.set_model(_GatherModel(live=[]))
     try:
@@ -1745,25 +1742,95 @@ def test_gather_assist_falls_back_to_the_table_when_the_scene_is_empty():
         tr.shutdown()
 
 
-def test_clearing_turns_the_gather_assist_switch_off():
-    """The switch is the target, so dropping the target drops the switch."""
+def test_clearing_falls_back_to_the_gather_loop():
+    """The harvest loop is always on: no target means the loop is the target."""
     from farever_companion.ui.tracker import GATHER_NEXT, TrackController
 
     s = _Settings()
-    s.gather_assist = False
     tr = TrackController(s)
     try:
         tr.track("gather", GATHER_NEXT)
-        assert s.gather_assist is True
+        assert (s.track_kind, s.track_id) == ("gather", GATHER_NEXT)
         tr.clear()
-        assert s.gather_assist is False
-        assert (s.track_kind, s.track_id) == ("", "")
-        # ... and any other target means the same thing.
-        tr.track("gather", GATHER_NEXT)
+        assert (s.track_kind, s.track_id) == ("gather", GATHER_NEXT)
+        # Any other target is tracked instead of the loop...
         tr.track("pos", "1.0,2.0,3.0|Someone|NPC_1")
-        assert s.gather_assist is False
+        assert s.track_id != GATHER_NEXT
+        # ... and clearing it goes back to the loop.
+        tr.clear()
+        assert (s.track_kind, s.track_id) == ("gather", GATHER_NEXT)
     finally:
         tr.shutdown()
+def test_clearing_an_activity_does_not_fall_back_to_gathers_when_layer_is_off():
+    """A finished quest must not leak into the harvest loop while the
+    Gatherables layer is off on the Entity HUD and the minimap."""
+    from farever_companion.ui.tracker import TrackController
+
+    s = _Settings()
+    s.show_gatherables = False
+    s.minimap_gatherables = False
+    s.show_gatherable_types = ["everweiss"]
+    tr = TrackController(s)
+    try:
+        tr.track("activity", "1.0,2.0,3.0|A Quest|W1_Siagarta_ChestOrb_1")
+        tr.clear(reason="activity-done")
+        assert (s.track_kind, s.track_id) == ("", "")
+        assert not tr._timer.isActive()
+        # With the layer on, the same clear still restores the loop.
+        s.show_gatherables = True
+        tr.track("activity", "1.0,2.0,3.0|A Quest|W1_Siagarta_ChestOrb_1")
+        tr.clear(reason="activity-done")
+        assert (s.track_kind, s.track_id) == ("gather", "*")
+    finally:
+        tr.shutdown()
+
+
+def test_a_switched_off_group_never_falls_back_to_another_group():
+    """Every target kind follows the same layer rule: if its own layer is off,
+    clearing it must leave the tracker empty, even when gatherables is on."""
+    from farever_companion.ui.tracker import GATHER_NEXT, TrackController
+
+    cases = [
+        ("chest", "1.0,2.0,3.0|Chest|Chest_X",
+         {"show_chests": False, "minimap_chests": False}),
+        ("orb", "orb_x",
+         {"show_orbs": False, "minimap_orbs": False}),
+        ("activity", "1.0,2.0,3.0|Quest|W1_Siagarta_ChestOrb_1",
+         {"show_activities": False, "minimap_activities": False}),
+        ("gather", GATHER_NEXT,
+         {"show_gatherables": False, "minimap_gatherables": False}),
+    ]
+    for kind, key, off_layers in cases:
+        s = _Settings()
+        s.show_gatherables = True
+        s.minimap_gatherables = False
+        s.show_gatherable_types = ["everweiss"]
+        for attr, value in off_layers.items():
+            setattr(s, attr, value)
+        tr = TrackController(s)
+        try:
+            s.track_kind, s.track_id = kind, key
+            assert tr._target() is None, (kind, "tracked while its layer is off")
+            tr.clear(reason="layer-off")
+            assert (s.track_kind, s.track_id) == ("", ""), (
+                kind, "fell back to another group with its layer off")
+        finally:
+            tr.shutdown()
+
+    # The same clear still restores the loop when the cleared kind is on.
+    s = _Settings()
+    s.show_gatherables = True
+    s.minimap_gatherables = False
+    s.show_gatherable_types = ["everweiss"]
+    tr = TrackController(s)
+    try:
+        s.track_kind, s.track_id = "chest", "1.0,2.0,3.0|Chest|Chest_X"
+        tr.clear(reason="layer-off")
+        assert (s.track_kind, s.track_id) == ("gather", GATHER_NEXT)
+    finally:
+        tr.shutdown()
+
+
 def test_gather_assist_never_points_at_a_picked_node_in_the_players_area():
     """The ghost bug: a table node in YOUR area that the scan does not have.
 
@@ -1779,7 +1846,6 @@ def test_gather_assist_never_points_at_a_picked_node_in_the_players_area():
                 if geo.get_type_key(n.name) == "chrome")
     s = _Settings()
     s.show_gatherable_types = ["chrome"]
-    s.gather_assist = False
     model = _GatherModel(xyz=(spot.x + 8.0, spot.y, spot.z), live=[])
     tr = TrackController(s)
     tr.set_model(model)
@@ -1806,7 +1872,6 @@ def test_a_clicked_gather_type_resolves_from_the_scan_not_the_table():
                 if geo.get_type_key(n.name) == "everweiss")
     s = _Settings()
     s.show_gatherable_types = ["chrome"]     # the click wins over the tick set
-    s.gather_assist = False
     model = _GatherModel(xyz=(spot.x + 6.0, spot.y, spot.z),
                          live=[_LiveNode(80.0, 0.0, 0.0, "Everweiss_Small", 0x9006),
                                _LiveNode(2.0, 0.0, 0.0, "Chrome_Rare", 0x9007)])
@@ -1830,7 +1895,6 @@ def test_a_picked_gatherable_is_not_a_target_any_more():
 
     s = _Settings()
     s.show_gatherable_types = ["chrome"]
-    s.gather_assist = False
     model = _GatherModel(
         live=[_LiveNode(2.0, 0.0, 0.0, "Chrome_Picked", 0x9001, hp=0.0),
               _LiveNode(40.0, 0.0, 0.0, "Chrome_Fine", 0x9002)])

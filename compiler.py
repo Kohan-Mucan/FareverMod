@@ -822,6 +822,8 @@ LOC_FIELDS = {
     # world mob spawns — the Items page resolves 'unknown location' drop
     # rows against these zones (items/sources.py reads the compiled list)
     "mob_locs": ["unit", "units", "zone"],
+    # world-map activities (quests): id -> name/kind/zone/position
+    "activity_locs": ["id", "name", "kind", "zone", "x", "y", "z"],
 }
 
 # --- Instance-row guard ------------------------------------------------------
@@ -894,6 +896,7 @@ def _compile_loc_datasets(data_new: Path, data_clean: Path) -> dict:
         ("orb_positions.json", "orb_positions"),
         ("critter_locs.json", "critter_locs"),
         ("mob_locs.json", "mob_locs"),
+        ("activity_locs.json", "activity_locs"),
     ]:
         p = data_new / loc_name
         if not p.exists():
@@ -904,7 +907,7 @@ def _compile_loc_datasets(data_new: Path, data_clean: Path) -> dict:
                 rows = (jdata.get(key) or jdata.get("pois")
                         or jdata.get("chests") or jdata.get("gatherables")
                         or jdata.get("critters") or jdata.get("mobs")
-                        or jdata)
+                        or jdata.get("activities") or jdata)
 
                 rows = _drop_instance_rows(key, rows)
 
@@ -1338,6 +1341,8 @@ def compile_to_py(raw_data_path: Path, manifest_path: Path, output_file: Path,
     items_atlas = _load_atlas_map(atlas_dir, "items")
     skills_atlas = _load_atlas_map(atlas_dir, "skills")
     collection_atlas = _load_atlas_map(atlas_dir, "collection")
+    pets_atlas = {k: v for k, v in collection_atlas.items()
+                  if str(v.get("category", "")).lower().startswith("collection_pets")}
     minimap_atlas = _load_atlas_map(atlas_dir, "minimap")
 
     # Combine all for a general lookup if needed
@@ -1980,6 +1985,8 @@ def compile_to_py(raw_data_path: Path, manifest_path: Path, output_file: Path,
         ("gatherable_locs", "gatherable_locs.json"),
         ("critter_locs", "critter_locs.json"),
         ("orb_positions", "orb_positions.json"),
+        ("activity_locs", "activity_locs.json"),
+        ("dialog_quests", "dialog_quests.json"),
     ]:
         lp = data_new / loc_name
         if not lp.exists():
@@ -1987,6 +1994,9 @@ def compile_to_py(raw_data_path: Path, manifest_path: Path, output_file: Path,
         if lp.exists():
             try:
                 parsed = json.loads(lp.read_text(encoding="utf-8"))
+                if (loc_key == "dialog_quests" and isinstance(parsed, dict)
+                        and "quests" in parsed):
+                    parsed = parsed["quests"]
                 locs_data[loc_key] = _drop_instance_rows(loc_key, parsed)
             except Exception as e:
                 print(f"Warning: failed to load {loc_name}: {e}")
@@ -1996,7 +2006,7 @@ def compile_to_py(raw_data_path: Path, manifest_path: Path, output_file: Path,
     write_data_file("raw_units.py", {
         "units": all_data.pop("units", []),
         "lootTable": all_data.pop("lootTable", []),
-        "atlas": {k: v for k, v in all_atlas.items() if k in unit_ids or k in enemies_atlas or k in dungeons_atlas}
+        "atlas": {k: v for k, v in all_atlas.items() if k in unit_ids or k in enemies_atlas or k in dungeons_atlas or k in pets_atlas}
     })
     write_data_file("raw_items.py", {
         "items": all_data.pop("items", []),
@@ -2028,7 +2038,7 @@ def compile_to_py(raw_data_path: Path, manifest_path: Path, output_file: Path,
     })
     
     # Core data: contains "Misc" atlas data (minimap, collections, etc.)
-    misc_atlas = {k: v for k, v in all_atlas.items() if k in collection_atlas or k in minimap_atlas or k in dungeons_atlas or v.get("category") == "misc"}
+    misc_atlas = {k: v for k, v in all_atlas.items() if k in collection_atlas or k in pets_atlas or k in minimap_atlas or k in dungeons_atlas or v.get("category") == "misc"}
     all_data["ATLAS_DATA"] = misc_atlas
     write_data_file("raw_data.py", all_data)
 
@@ -2062,7 +2072,8 @@ def prune_unused_jsons(data_dir: Path):
         "codex.json", "ach.json", "codex_order.json",
         "dungeons.json", "poi_locs.json", "chest_locs.json",
         "gatherable_locs.json", "orb_positions.json", "critter_locs.json",
-        "mob_locs.json", "faction.json", "_version.json",
+        "mob_locs.json", "activity_locs.json", "dialog_quests.json",
+        "faction.json", "_version.json",
     }
     
     deleted = 0

@@ -228,6 +228,7 @@ entity_overlay.py, entity_gather.py    Tactical/Entity HUD: nearby enemies, sele
 entity_render.py, entity_rows.py       RowSpec builders + reusable row widgets
 loot_rows.py                           shared loot-row builder + dungeon loot section
 dummy_overlay.py                      "dummy" HUD wired through _OVERLAY_SOURCES
+pve_flag_run_overlay.py               PVE Flag Run HUD (event zone, all players)
 minimap.py, minimap_render.py          minimap/radar overlay (pure paint/hit-test)
 speedrun_overlay.py
                                        speedrun timer (automatic, no keys)

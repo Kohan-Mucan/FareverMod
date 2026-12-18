@@ -310,14 +310,15 @@ def has_icon(sheet: str, id_: str) -> bool:
 
 
 def _is_mount_or_glider(item_id: str) -> bool:
-    """A mount or glider belongs on the `collection` icon sheet, like the
-    codex's companion rows (see `data/codex.py` `Mounts`/`Gliders` groups).
+    """A mount or glider belongs on the `collection` icon sheet (codex only).
 
     The raw `item` sheet is for sellable gear; the `collection` sheet is the
-    one the game uses for craftable/companion-ish units. Mounts and gliders
-    do not appear on `item`, so a loot/companion row that only knows the item
-    id would silently fall back to the `units` sheet (or a blank box). Reuse
-    the same sheet both HUDs render by."""
+    one the game uses for craftable mounts/gliders. Mounts and gliders do not
+    appear on `item`, so a loot/companion row that only knows the item id
+    would silently fall back to the `units` sheet (or a blank box). Pets
+    (companions) are NOT here — they live on their own `pets` sheet because
+    the Entity HUD draws them too (see `map_icon_sheet`).
+    """
     if not item_id:
         return False
     # TWO id shapes carry mount/glider art: the ITEM family with the
@@ -337,22 +338,25 @@ def _is_mount_or_glider(item_id: str) -> bool:
 def map_icon_sheet(item_id: str) -> str:
     """Return the idiomatically-correct icon sheet for `item_id`.
 
-    Companions use the `collection` sheet already; mounts and gliders share
-    that sheet now. Everything else keeps its existing sheet lookup.
+    Companions (pets) use their own `pets` sheet because the Entity HUD also
+    draws them. Mounts and gliders stay on the codex-only `collection` sheet.
+    Everything else keeps its existing sheet lookup.
 
     VERIFIED, not just intended: the chosen sheet must actually hold art for
     the id. The prefix test alone can miss a shape (`MountWolf_01`), and a row
     whose sheet has no sprite draws a bare placeholder box — so a miss falls
-    through to whichever sheet does hold the art. Same three attempts
-    `item_tile` walks, in one place, so every caller keeps agreeing.
+    through to whichever sheet does hold the art. Same attempts `item_tile`
+    walks, in one place, so every caller keeps agreeing.
     """
-    if _is_mount_or_glider(item_id) or units.is_companion(item_id):
+    if units.is_companion(item_id):
+        chosen = "pets"
+    elif _is_mount_or_glider(item_id):
         chosen = "collection"
     else:
         chosen = "item"
     if has_icon(chosen, item_id):
         return chosen
-    for alt in ("collection", "item", "units"):
+    for alt in ("pets", "collection", "item", "units"):
         if alt != chosen and has_icon(alt, item_id):
             return alt
     return chosen
@@ -631,7 +635,8 @@ def _disk_offsets(r: int):
 
 @lru_cache(maxsize=512)
 def outlined(sheet: str | None, id_: str | None, size: int, accent: str,
-             border: int = 2, trim: bool = False):
+             border: int = 2, trim: bool = False,
+             art_alpha: float = 1.0):
     """Game icon drawn as itself with an accent border. With `trim=True`
     the sprite's transparent margins are cut first so small sprites fill
     the box instead of floating tiny in empty space."""
@@ -655,7 +660,10 @@ def outlined(sheet: str | None, id_: str | None, size: int, accent: str,
     for dx, dy in _disk_offsets(b + 1): p.drawPixmap(ox + dx, oy + dy, keyline)
 
     for dx, dy in _disk_offsets(b): p.drawPixmap(ox + dx, oy + dy, ring)
-    p.drawPixmap(ox, oy, g); p.end()
+    if art_alpha < 1.0:
+        p.setOpacity(art_alpha)
+    p.drawPixmap(ox, oy, g)
+    p.end()
     return out
 
 
@@ -1161,6 +1169,77 @@ def tile_ui(name: str, size: int, accent: str):
 
 
 @lru_cache(maxsize=256)
+@lru_cache(maxsize=16)
+def done_overlay(size: int, accent: str, glyph: str = "check"):
+    """A glyph (check by default) on a dark disc, made to sit ON TOP of a
+    card's art tile."""
+    QtGui, QtCore = _qt()
+    pm = QtGui.QPixmap(size, size)
+    pm.fill(QtGui.QColor(0, 0, 0, 0))
+    p = QtGui.QPainter(pm)
+    p.setRenderHint(QtGui.QPainter.Antialiasing)
+    p.setPen(QtCore.Qt.NoPen)
+    p.setBrush(QtGui.QColor(11, 14, 20, 180))
+    p.drawEllipse(QtCore.QRectF(0.5, 0.5, size - 1, size - 1))
+    p.setBrush(QtCore.Qt.NoBrush)
+    p.setPen(QtGui.QPen(QtGui.QColor(accent), max(1.5, size * 0.06)))
+    p.drawEllipse(QtCore.QRectF(1.25, 1.25, size - 2.5, size - 2.5))
+    g = ui_icon(glyph, accent, int(size * 0.62))
+    if g is not None and not g.isNull():
+        p.drawPixmap((size - g.width()) // 2, (size - g.height()) // 2, g)
+    p.end()
+    return pm
+
+
+def hidden_tile(sheet: str | None, id_: str | None, size: int, accent: str,
+                glyph: str = "eye-off", glyph_accent: str | None = None,
+                outlined_border: int = 0, fade: float = 0.62,
+                glyph_alpha: float = 0.95, flat: bool = False):
+    """Card art FADED under the hidden ("done") glyph.
+
+    The picture is drawn at `fade` strength (washed out, still visible), so a
+    hidden card reads as collected without hiding the picture. The card's own
+    outline is kept as it is: the tile's stylesheet border stays, and
+    `outlined_border` > 0 draws the same organic outline `outlined()` makes,
+    at full strength. With `flat=True` no square tile is painted behind the
+    art (the card supplies a round ring instead). A small glyph sits centred
+    over the faded picture,
+    drawn at `glyph_alpha` strength (near-opaque by default) on a dark
+    halo so the eye-off stays easy to read over the faded picture.
+    """
+    QtGui, QtCore = _qt()
+    out = QtGui.QPixmap(size, size)
+    out.fill(QtGui.QColor(0, 0, 0, 0))
+    p = QtGui.QPainter(out)
+    p.setRenderHint(QtGui.QPainter.Antialiasing)
+    p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
+    if outlined_border > 0:
+        p.drawPixmap(0, 0, outlined(sheet, id_, size, accent,
+                                    border=outlined_border, art_alpha=fade))
+    elif flat:
+        # No square tile behind the art: the card draws its own round ring
+        # around this pixmap (compact "Outline" view), so only the faded art
+        # and the glyph are painted here on a transparent background.
+        p.drawPixmap(0, 0, outlined(sheet, id_, size, accent,
+                                    border=0, art_alpha=fade))
+    else:
+        p.setOpacity(fade)
+        p.drawPixmap(0, 0, tile(sheet, id_, size, accent))
+        p.setOpacity(1.0)
+    g = ui_icon(glyph, glyph_accent or accent, int(size * 0.46))
+    if g is not None and not g.isNull():
+        ox, oy = (size - g.width()) // 2, (size - g.height()) // 2
+        halo = _silhouette(g, "#0b0e14")
+        p.setOpacity(0.85)
+        for dx, dy in _disk_offsets(2):
+            p.drawPixmap(ox + dx, oy + dy, halo)
+        p.setOpacity(glyph_alpha)
+        p.drawPixmap(ox, oy, g)
+        p.setOpacity(1.0)
+    p.end()
+    return out
+
+
 def emoji_pixmap(ch: str, size: int = 18, color: str = "#ffffff"):
     """Draw a unicode glyph/emoji tinted to the given color onto a transparent QPixmap."""
     QtGui, QtCore = _qt()

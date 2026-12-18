@@ -241,28 +241,26 @@ def test_the_station_standalone_nav_page_is_gone():
 
 
 # --- the strip ------------------------------------------------------------
-def test_the_ring_has_one_face_per_luck_buff_in_the_games_order():
-    """Five faces on a RING, one per buff the sheet grants, in the game's own
-    order — slot 1 at the top and the rest clockwise from it.
+def test_the_ring_has_five_plain_gift_slots():
+    """Five plain gift slots on a RING, like the game window's
+    `sacrificeSlots`: slot 1 at the top and the rest clockwise from it.
 
-    The order and the arrangement are separate claims, so both are checked: the
-    labels come back in `luck_buffs()` order (the constant sheet's
-    `Soulwell_Statuses` array, which agrees with `counter.json`'s row order and
-    is the only order the game carries — the client bytecode never names one of
-    these buffs), and the GEOMETRY puts them around the circle in that order
-    rather than on a line. A sheet that grants a sixth buff is red either way:
-    the station has five slots.
+    The game does not map a slot to a luck buff, so the faces carry no buff
+    name, no buff glyph and no buff emoji. The five buffs live only in the
+    LUCK PER BUFF table. The GEOMETRY still puts five equal squares around
+    the circle, and a sixth slot would need a different ring.
     """
     buffs = swd.luck_buffs()
     assert len(buffs) == _SLOT_COUNT == 5
     p = _panel()
     try:
         faces = p._soulwell_faces
-        assert [f._name.text() for f in faces] == [b.label for b in buffs]
-        assert [f._icon.text() for f in faces] == [
-            _BUFF_EMOJI[b.counter_id] for b in buffs]
+        assert len(faces) == _SLOT_COUNT
+        for f in faces:
+            assert f._icon.text() == "", "an empty slot must be blank"
+            assert not hasattr(f, "_name"), "a slot must not show a buff name"
         assert [f.index for f in faces] == [1, 2, 3, 4, 5], (
-            "the faces lost the index that says where the game puts them")
+            "the faces lost the slot number the game window order shows")
         assert all((f.width(), f.height()) == (_FACE, _FACE) for f in faces)
 
         ring = p._soulwell_ring_w
@@ -306,30 +304,25 @@ def _style_px(w):
     return None
 
 
-def test_a_face_holds_its_glyph_and_its_name():
-    """The face is a fixed square, so BOTH of its lines have to fit inside
-    it: a 25px glyph and up to two 13px name lines, plus the layout's margins
-    and spacing. The old third line (the counter's scope — 'any item' where
-    the sheet scopes it to nothing) is gone: the tile is a stack control, and
-    the ×n badge is the info it shows when gifts land on it.
+def test_a_face_holds_its_glyph():
+    """The plain slot is a fixed square: its gift stone and its count badge
+    have to fit inside it.
 
-    Two checks, because each misses what the other catches: the DECLARED sizes
-    against the cell (an emoji's measured box is taller than its font size and
-    moves with the platform's font, so a hint-based budget is a flaky test —
-    which is how the 62px face passed alone and failed in the full suite), and
-    the REAL laid-out labels against their own wrapped line count, which catches
-    a squeeze the arithmetic cannot see.
+    The slot carries no buff name any more (the game window's slots are plain),
+    so the check is the DECLARED glyph size against the cell and the real
+    laid-out label heights against their own declared font sizes.
     """
     p = _panel()
     try:
         face = p._soulwell_faces[0]
-        glyph, name = _style_px(face._icon), _style_px(face._name)
-        assert (glyph, name) == (25, 13)
+        glyph = _style_px(face._icon)
+        assert glyph == 25
+        assert not hasattr(face, "_name"), \
+            "a plain slot must not carry a buff name label"
         assert not hasattr(face, "_scope"), \
-            "the scope line is gone — the face is glyph, name and count"
-        assert _FACE >= (round(glyph * 1.25) + 2 * round(name * 1.3) + 11), (
-            f"a {_FACE}px face cannot hold a {glyph}px glyph and two {name}px "
-            f"name lines")
+            "the scope line is gone — the face is a plain stack control"
+        assert _FACE >= (round(glyph * 1.25) + 11), (
+            f"a {_FACE}px face cannot hold a {glyph}px glyph")
         # every label that declares a font size must be at least that tall on
         # screen — a shorter box is a clipped line. Declared px, not metrics, so
         # whichever font the machine resolves cannot change the verdict.
@@ -340,22 +333,9 @@ def test_a_face_holds_its_glyph_and_its_name():
                 continue
             checked += 1
             assert w.height() >= px, (w.text()[:40], w.height(), px)
-        assert checked >= 10, checked       # the faces' two labels each alone
-        # the WRAPPED name fits what it actually wraps to: Qt gives a label
-        # `fm.height()` for its first line and `lineSpacing()` for each EXTRA
-        # one, so that — not `lines * lineSpacing()`, which demands a whole
-        # leading from a single line — is what the allocated height must cover.
-        # On this box the widest font it resolves wraps 'Legendary Weapon' to
-        # two lines: 31 (glyph) + 34 (name) + the layout's 11 = 76 of the
-        # face's 124, room to spare.
-        fm = face._name.fontMetrics()
-        lines = math.ceil(
-            fm.horizontalAdvance(face._name.text()) / face._name.width())
-        need = fm.height() + (lines - 1) * fm.lineSpacing()
-        assert face._name.height() >= need, \
-            (face._name.text(), face._name.height(), need, lines)
-        # the emoji is not clipped by its own label: the box it is given is the
-        # glyph box an emoji resolves to, not the font's own height
+        assert checked >= 4, checked
+        # the gift stone is not clipped by its own label: the box it is given is
+        # the glyph box an emoji resolves to, not the font's own height
         assert face._icon.height() >= round(glyph * 1.25), (
             face._icon.height(), glyph)
     finally:
@@ -688,8 +668,9 @@ def test_each_block_stacks_up_to_five_and_lights_its_own_face():
         assert lit.styleSheet() != dark.styleSheet()
         assert theme.ACCENT_BORDER in lit.styleSheet()
         assert theme.BORDER in dark.styleSheet()
-        assert theme.TEXT in lit._name.styleSheet()
-        assert theme.DIM in dark._name.styleSheet()
+        assert theme.TEXT in lit._icon.styleSheet()
+        assert theme.DIM in dark._icon.styleSheet()
+        assert lit._icon.text() != "" and dark._icon.text() == ""
         # the count badge rides on the stacked face only
         assert faces[0]._count_badge.isVisible()
         assert faces[0]._count_badge.text() == "×3"
@@ -758,8 +739,7 @@ def test_a_slot_is_a_click_target_and_not_another_button():
             tip = face.toolTip().lower()
             assert "click to add" in tip and "right-click" in tip, tip
             assert str(face.index) in tip, tip
-            for lb in (face._icon, face._name, face._mark,
-                       face._count_badge):
+            for lb in (face._icon, face._mark, face._count_badge):
                 assert lb.testAttribute(QtCore.Qt.WA_TransparentForMouseEvents), \
                     f"{lb.text()!r} would swallow a click meant for slot {face.index}"
             # …and Qt's own hit-test agrees about what sits under the pointer,
@@ -846,7 +826,8 @@ def test_the_fill_fades_to_the_new_state_instead_of_snapping_to_it():
         QtTest.QTest.qWait(_FILL_MS + 80)
         assert emptying.fill_t == 0.0, "the fade never landed"
         assert theme.BORDER in emptying.styleSheet()
-        assert theme.DIM in emptying._name.styleSheet()
+        assert theme.DIM in emptying._icon.styleSheet()
+        assert emptying._icon.text() == ""
         assert still_lit.fill_t == 1.0          # an untouched slot never moved
 
         # and the other direction, with several slots changing at once

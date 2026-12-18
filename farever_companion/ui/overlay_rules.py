@@ -49,6 +49,7 @@ The places:
 * OPEN_WORLD — the hubs and the wilds outside one.
 * DUMMY      — the open world *at a training dummy in range*, deliberately
                narrower than OPEN_WORLD: the one seat a dummy test gets.
+* PVE Flag Run        — the dev-only event PVE Flag Run zone (Z4_Event).
 
 `hud_place_hidden` is the single reader the loop calls, once per key per tick.
 The remaining fields are the exceptions a row earns, and each names a SETTING:
@@ -80,6 +81,10 @@ from dataclasses import dataclass
 INSTANCE = "instance"
 OPEN_WORLD = "open_world"
 DUMMY = "dummy"
+# PVE Flag Run event zone (Z4_Event): the PVE Flag Run HUD and its dedicated
+# map stay up there for everyone; the normal minimap does not. Not a
+# dungeon/rift instance. The zone opt-in below is `pve_flag_run`.
+PVE_FLAG_RUN = "pve_flag_run"
 ALL_PLACES = frozenset({INSTANCE, OPEN_WORLD})
 # Everywhere but an instance: the hubs and the wilds, a training dummy included.
 NOT_INSTANCE = frozenset({OPEN_WORLD, DUMMY})
@@ -104,8 +109,14 @@ class HudPlace:
 
     places: frozenset[str]
     card: str | None = None
+    #: What a MISSING card attribute answers (a headless settings double).
+    #: False everywhere except a card whose default is on (the minimap).
+    card_default: bool = False
     instances_only: str | None = None
     dummy_auto: str | None = None
+    pve_flag_run: bool = False
+    #: PVE Flag Run row that exists only in a running match, not in the event lobby.
+    pve_flag_run_match_only: bool = False
     rule_opens: bool = False
     #: True when this window's ticks do work that does not need it on screen,
     #: so the staggered build may not drop it for being out of place. Not
@@ -135,8 +146,21 @@ HUD_PLACES: dict[str, HudPlace] = {
     # dungeon that its own HUD covers instead. `rule_opens` stays False — these
     # two are toggled from the Overlays card by hand, so a click means "show it"
     # wherever the row allows it.
+    # Entity HUD stays hidden in the whole PVE Flag Run event zone (lobby and match).
     "entity": HudPlace(NOT_INSTANCE),
-    "map": HudPlace(NOT_INSTANCE),
+    # The minimap keeps its own card switch (open_overlay_map). It stays hidden
+    # in the PVE Flag Run zone: the dedicated PVE Flag Run map replaces it there.
+    "map": HudPlace(NOT_INSTANCE, card="open_overlay_map", card_default=True),
+    # The dedicated PVE Flag Run HUD: PVE Flag Run event zone and nowhere else.
+    # Its card (open_overlay_pve_flag_run, on the Overlays page) switches it on
+    # and off, so closing the window keeps it closed.
+    "pve_flag_run": HudPlace(frozenset({PVE_FLAG_RUN}), card="open_overlay_pve_flag_run",
+                    pve_flag_run=True, rule_opens=True),
+    # The dedicated PVE Flag Run map ("PVE Flag Run" title): same zone, own saved position and
+    # only the CTF markers. Toggled from a dev-only pill inside the PVE
+    # Flag Run HUD card; off by default.
+    "pve_flag_run_map": HudPlace(frozenset({PVE_FLAG_RUN}), card="open_overlay_pve_flag_run_map",
+                    pve_flag_run=True, rule_opens=True),
     # The meter: everywhere by default, narrowable to instances by its own
     # toggle. No dummy logic: the Test Dummy HUD owns the bench, so with
     # "Instances Only" on the meter stays in instances even at a dummy.
@@ -197,7 +221,7 @@ def hud_allowed_places(settings, key: str) -> frozenset[str] | None:
     place = HUD_PLACES.get(key)
     if place is None:
         return None
-    if place.card and not _flag(settings, place.card, False):
+    if place.card and not _flag(settings, place.card, place.card_default):
         return frozenset()          # card off: nowhere, whatever room we are in
     allowed = set(place.places)
     if place.instances_only and _flag(settings, place.instances_only, False):
@@ -208,17 +232,28 @@ def hud_allowed_places(settings, key: str) -> frozenset[str] | None:
 
 
 def hud_place_hidden(settings, key: str, *, in_instance: bool,
-                     at_dummy: bool) -> bool:
+                     at_dummy: bool, in_pve_flag_run: bool = False,
+                     in_pve_flag_run_lobby: bool = False) -> bool:
     """Whether the row hides this window where the player is right now.
 
     THE one placement question the visibility loop asks: the player's own places
     (the instance, else the open world plus the dummy bench while one is in
     range) against the window's row. No window name appears in it — that is the
     point of the table.
+
+    `in_pve_flag_run` is the PVE Flag Run event zone: only rows that opt in
+    (`pve_flag_run=True`: the PVE Flag Run HUD and its dedicated map) stay up
+    there. In the event lobby (`in_pve_flag_run_lobby`), rows declared
+    `pve_flag_run_match_only` stay hidden until a match starts.
     """
     allowed = hud_allowed_places(settings, key)
     if allowed is None:
         return False
+    if in_pve_flag_run:
+        place = HUD_PLACES.get(key)
+        if not (place is not None and place.pve_flag_run and bool(allowed)):
+            return True
+        return bool(in_pve_flag_run_lobby and place.pve_flag_run_match_only)
     here = {INSTANCE} if in_instance else {OPEN_WORLD}
     if at_dummy and not in_instance:
         here.add(DUMMY)
