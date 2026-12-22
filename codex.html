@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Farever Codex — Bestiary &amp; Collection | FareverMod</title>
-<meta name="description" content="Browse the Farever codex in FareverMod: zone-based unit cards and collection views for pets, mounts, gliders, chests and orbs.">
+<title>Farever Codex — Bestiary, Pets &amp; Collection Tracker | FareverMod</title>
+<meta name="description" content="Browse the Farever codex in FareverMod, a free Farever addon and companion: zone-based unit cards and collection views for pets, mounts, gliders, chests, orbs and quests.">
+<meta name="keywords" content="Farever codex, Farever bestiary, Farever collection tracker, Farever pets, Farever mounts, Farever addon, Farever mod, Farever companion, FareverMod">
 <link rel="canonical" href="https://kohan-mucan.github.io/FareverMod/codex.html">
 <link rel="icon" type="image/png" sizes="96x96" href="favicon.png">
 <link rel="stylesheet" href="styles.css">
@@ -15,10 +16,10 @@
   <aside>
     <div class="brand-row"><div class="brand"><a href="index.html" style="color:inherit;text-decoration:none">Farever<span>Mod</span></a><small>companion for Farever</small></div></div>
     <nav class="side" aria-label="FareverMod guides">
-      <a href="gear.html">Gear</a>
+      <a href="index.html#gear">Gear</a>
       <a class="on" aria-current="page" href="codex.html">Codex</a>
-      <a href="dps.html">DPS</a>
-      <a href="item.html">Item lookup</a>
+      <a href="index.html#dps">DPS</a>
+      <a href="index.html#item">Item lookup</a>
       <div class="group">FAREVERMOD</div>
       <a href="index.html">Home</a>
     </nav>
@@ -29,12 +30,26 @@
       <h1>Farever <em>Codex</em></h1>
       <p class="sub">Explore Farever’s bestiary and collectible entries with the FareverMod codex.</p>
       <h2>Units by zone, collections by type</h2>
-      <p>The Codex presents unit cards grouped by zone, with search and filters to help browse the game’s entries. Its collection view covers pets, mounts, gliders, chests and orbs.</p>
+      <p>The Codex presents unit cards grouped by zone, with search and filters to help browse the game’s entries. Its collection view covers pets, mounts, gliders, chests, orbs and quests. Data covers every zone, including The Obral Ascent.</p>
       <p>Collection cards include visible and hidden entries, plus a Missing filter that can plot unowned entries on the in-app world map. The entries are sourced from Farever’s own game data.</p>
       <div class="note">FareverMod’s codex is part of the Windows companion app; it does not provide a live web database.</div>
-      <p><a href="index.html#appui">See codex screenshots and the app overview</a> · <a href="https://github.com/Kohan-Mucan/FareverMod/releases">Download FareverMod</a></p>
+      <p><a href="index.html#appui">See codex screenshots and the app overview</a></p>
+      <h2>Screenshots</h2>
+      <div class="picker">
+        <div class="picklist" role="tablist" aria-label="Codex screenshots">
+          <a class="pick" id="pick-codex-zones" role="tab" aria-selected="true" tabindex="0" href="shots/page-codex.webp" data-alt="Codex page on the Skover Island zone tab: unit cards in a grid with a Grid / Outline toggle, search, Enable All / All (82) / Nearby / Visible (82) / Hidden (0) controls, the zone tabs (Skover Island, Valley of Eternal Autumn, Ramburg, Obral Summit, Dungeons, Collection, Other) and a world map panel with Missing (82)" data-w="1280" data-h="800" data-desc="<p>Every unit as a card, grouped by zone, on the Codex page. The Dungeons and Collection tabs live beside it, with search and filter legends above the list and a world map panel that plots the zone’s spawns.</p>
+  <p>Each card is that unit’s own card, drawn from the game’s own data — the same data the Collection tab uses when you flip over to it.</p>"><span>📖 Codex · Zones</span><small>Unit cards, per zone</small></a>
+          <a class="pick" id="pick-codex-collection" role="tab" aria-selected="false" tabindex="-1" href="shots/page-codex-collection.webp" data-alt="Codex page on the Collection tab, Pets sub-view: All / Pets / Mounts / Gliders / Chests / Orbs / Quests sub-tabs, Total 292, Visible (292) and Hidden (0) counts, a Missing (292) button and a world map panel beside the pet card grid" data-w="1280" data-h="800" data-desc="<p>The Codex’s Collection tab splits into <b>Pets</b>, <b>Mounts</b>, <b>Gliders</b>, <b>Chests</b>, <b>Orbs</b> and <b>Quests</b> sub-views.</p>
+  <p>Each sub-view is a card grid of every collectible in that group, with counted <b>Visible (N)</b> and <b>Hidden (N)</b> filters side by side. The Missing (N) button plots every unowned entry’s spawn as pins on the world map in one click — so a quick sweep through the level is one pane switch away. Hidden entries stay hidden until you ask for them.</p>"><span>🐱 Codex · Collection</span><small>Pets, mounts, gliders, chests</small></a>
+        </div>
+        <figure class="shot viewer" id="codex-view" role="tabpanel" aria-live="polite" hidden>
+          <div class="shotdesc"></div>
+          <img class="shotview" loading="lazy" src="shots/page-codex.webp" alt="Codex page on the Skover Island zone tab: unit cards in a grid with a Grid / Outline toggle, search, Enable All / All (82) / Nearby / Visible (82) / Hidden (0) controls, the zone tabs (Skover Island, Valley of Eternal Autumn, Ramburg, Obral Summit, Dungeons, Collection, Other) and a world map panel with Missing (82)" width="1280" height="800" aria-labelledby="pick-codex-zones">
+        </figure>
+      </div>
     </section>
   </main>
 </div>
+<script src="app.js?v=14"></script>
 </body>
 </html>

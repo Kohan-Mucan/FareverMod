@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Farever DPS Meter &amp; Analysis | FareverMod</title>
-<meta name="description" content="Track Farever combat with FareverMod’s DPS meter and encounter analysis, including player rankings, timelines and per-skill breakdowns.">
+<title>Farever DPS Meter — Damage Meter &amp; Combat Analysis | FareverMod</title>
+<meta name="description" content="Track Farever combat with the FareverMod DPS meter, a free Farever addon overlay for Windows with live group rankings, player timelines and per-skill damage breakdowns.">
+<meta name="keywords" content="Farever DPS meter, Farever damage meter, Farever addon, Farever overlay, Farever mod, FareverMod, encounter analysis, DPS HUD">
 <link rel="canonical" href="https://kohan-mucan.github.io/FareverMod/dps.html">
 <link rel="icon" type="image/png" sizes="96x96" href="favicon.png">
 <link rel="stylesheet" href="styles.css">
@@ -15,10 +16,10 @@
   <aside>
     <div class="brand-row"><div class="brand"><a href="index.html" style="color:inherit;text-decoration:none">Farever<span>Mod</span></a><small>companion for Farever</small></div></div>
     <nav class="side" aria-label="FareverMod guides">
-      <a href="gear.html">Gear</a>
-      <a href="codex.html">Codex</a>
+      <a href="index.html#gear">Gear</a>
+      <a href="index.html#codex">Codex</a>
       <a class="on" aria-current="page" href="dps.html">DPS</a>
-      <a href="item.html">Item lookup</a>
+      <a href="index.html#item">Item lookup</a>
       <div class="group">FAREVERMOD</div>
       <a href="index.html">Home</a>
     </nav>
@@ -30,11 +31,25 @@
       <p class="sub">Measure combat damage in Farever with the FareverMod live meter and encounter analysis.</p>
       <h2>Live meters and encounter breakdowns</h2>
       <p>The live meter ranks group damage from Farever’s per-hit combat events. Encounter Analysis adds a timeline, player rankings and per-skill totals, with segments for bosses, trash, adds or the overall fight. Saved encounters can be reviewed alongside personal-best run history.</p>
-      <p>Choose a capture mode in the app: the default hot injector, a drop-in proxy DLL, or a DLL-free memory reader. The meter uses combat events—not health polling or HP differences—and remains empty until real events arrive.</p>
-      <div class="note"><b>Capture modes matter:</b> the two DLL modes use a game hook to export combat events. The memory-reader mode is the strictly DLL-free option. As with any game hook, DLL-based modes carry normal caveats.</div>
-      <p><a href="index.html#appui">See the DPS analysis screenshot and app overview</a> · <a href="https://github.com/Kohan-Mucan/FareverMod/releases">Download FareverMod</a></p>
+      <p>Choose a capture mode in the app: the default hot injector or a drop-in proxy DLL. The meter uses combat events—not health polling or HP differences—and remains empty until real events arrive. Fights v2 picks one boss per log and splits by character.</p>
+      <div class="note"><b>Capture modes matter:</b> both working modes use a game hook to export combat events, so they carry the normal caveats of any game hook. The old DLL-free memory reader is retired on the current game build.</div>
+      <p><a href="index.html#appui">See the DPS analysis screenshot and app overview</a></p>
+      <h2>Screenshots</h2>
+      <div class="picker">
+        <div class="picklist" role="tablist" aria-label="DPS screenshots">
+          <a class="pick" id="pick-dps-analysis" role="tab" aria-selected="true" tabindex="0" href="shots/page-combat.webp" data-alt="DPS Analysis page on a live boss fight against Nepslion: the Encounter DPS Timeline with a 5,330/s burst marker, Damage / Healing / Taken / Compare / Fights / Records tabs, SEGMENT chips, a ranked player table (DemoYou Warrior 502/s, DemoRogue Rogue 466/s, DemoMage Mage 445/s), a per-skill table (Sword Base Attack, Axe Base Attack), Compare with #2 (DemoRogue), PB History and DPS Settings buttons" data-w="1280" data-h="800" data-desc="<p>The meter’s history page: the Encounter DPS Timeline, per-player rails and a SEGMENT control (Boss / Trash / Adds / Overall), then the per-skill table with SKILL, TOTAL, %, HITS, CRIT% and Avg Hit.</p>
+  <p>PB History and DPS Settings are one click away, and every number comes from the game’s own per-hit damage events, never from HP diff or polling.</p>"><span>📊 DPS Analysis</span><small>Timeline, per-skill table</small></a>
+          <a class="pick" id="pick-dps-hud" role="tab" aria-selected="false" tabindex="-1" href="shots/hud-dps.webp" data-alt="Top DPS HUD: TOP DPS · LIVE badge, DMG / HEAL / BOTH chips, BOSS FIGHT · IN COMBAT timer, group damage / healing / taken panels and three ranked players (DemoYou, DemoRogue, DemoMage)" data-w="320" data-h="420" data-desc="<p>A ranked DPS meter built from the game’s own per-hit damage events — not HP polling. It shows group damage, healing and damage taken above a ranked list, with a SOURCE badge that names the active capture mode (LIVE, CAL or IDLE).</p>
+  <p>The meter stays empty until real combat events flow in, so it is always live damage and healing, never a diff or a derived number.</p>"><span>⚔️ DPS HUD</span><small>Ranked meters, group DPS</small></a>
+        </div>
+        <figure class="shot viewer" id="dps-view" role="tabpanel" aria-live="polite" hidden>
+          <div class="shotdesc"></div>
+          <img class="shotview" loading="lazy" src="shots/page-combat.webp" alt="DPS Analysis page on a live boss fight against Nepslion: the Encounter DPS Timeline with a 5,330/s burst marker, Damage / Healing / Taken / Compare / Fights / Records tabs, SEGMENT chips, a ranked player table (DemoYou Warrior 502/s, DemoRogue Rogue 466/s, DemoMage Mage 445/s), a per-skill table (Sword Base Attack, Axe Base Attack), Compare with #2 (DemoRogue), PB History and DPS Settings buttons" width="1280" height="800" aria-labelledby="pick-dps-analysis">
+        </figure>
+      </div>
     </section>
   </main>
 </div>
+<script src="app.js?v=14"></script>
 </body>
 </html>

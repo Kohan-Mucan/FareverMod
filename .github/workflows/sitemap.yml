@@ -1,0 +1,73 @@
+name: Update sitemap dates
+
+# Writes each page's last git commit date into sitemap.xml and commits the file
+# back, so GitHub Pages serves real per-page lastmod dates without any build step.
+on:
+  push:
+    branches: [website]
+    paths:
+      - "index.html"
+      - "gear.html"
+      - "codex.html"
+      - "dps.html"
+      - "item.html"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sitemap:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Write per-page lastmod from git
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import pathlib
+          import subprocess
+
+          BASE = "https://kohan-mucan.github.io/FareverMod/"
+          PAGES = ["index.html", "gear.html", "codex.html", "dps.html", "item.html"]
+
+
+          def lastmod(f):
+              out = subprocess.run(
+                  ["git", "log", "-1", "--format=%cs", "--", f],
+                  capture_output=True, text=True, check=False,
+              ).stdout.strip()
+              return out or datetime.date.today().isoformat()
+
+
+          lines = [
+              '<?xml version="1.0" encoding="UTF-8"?>',
+              '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+          ]
+          for f in PAGES:
+              loc = BASE if f == "index.html" else BASE + f
+              lines += [
+                  "  <url>",
+                  f"    <loc>{loc}</loc>",
+                  f"    <lastmod>{lastmod(f)}</lastmod>",
+                  "  </url>",
+              ]
+          lines.append("</urlset>")
+          pathlib.Path("sitemap.xml").write_text(
+              "\n".join(lines) + "\n", encoding="utf-8", newline="\r\n"
+          )
+          print("\n".join(lines))
+          PY
+      - name: Commit sitemap.xml if it changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add sitemap.xml
+          if git diff --cached --quiet; then
+            echo "sitemap.xml already up to date"
+          else
+            git commit -m "Update sitemap lastmod dates"
+            git push
+          fi

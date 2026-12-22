@@ -1,29 +1,34 @@
 // Pane router: one visible section, hash-synced, no page scroll.
-const links = [...document.querySelectorAll('nav.side a[data-pane]')];
-document.querySelectorAll('a[data-pane]:not(nav.side a)').forEach(a =>
-  a.addEventListener('click', () => show(a.dataset.pane)));
-const panes = [...document.querySelectorAll('.pane')];
+// Runs on the home page only (it has the #sidebar); the guide pages keep
+// their own single static section and only use the pickers / theme below.
 const main = document.getElementById('main');
-function show(name, push) {
-  if (!document.getElementById('pane-' + name)) name = 'overview';
-  panes.forEach(p => p.classList.toggle('on', p.id === 'pane-' + name));
-  links.forEach(a => {
-    const on = a.dataset.pane === name;
-    a.classList.toggle('on', on);
-    if (on) a.setAttribute('aria-current', 'page');
-    else a.removeAttribute('aria-current');
-  });
-  if (push !== false && location.hash !== '#' + name) history.replaceState(null, '', '#' + name);
-  main.scrollTop = 0;
-  document.getElementById('sidebar').classList.remove('open');
+if (document.getElementById('sidebar')) {
+  const links = [...document.querySelectorAll('nav.side a[data-pane]')];
+  document.querySelectorAll('a[data-pane]:not(nav.side a)').forEach(a =>
+    a.addEventListener('click', () => show(a.dataset.pane)));
+  const panes = [...document.querySelectorAll('.pane')];
+  function show(name, push) {
+    if (!document.getElementById('pane-' + name)) name = 'overview';
+    panes.forEach(p => p.classList.toggle('on', p.id === 'pane-' + name));
+    links.forEach(a => {
+      const on = a.dataset.pane === name;
+      a.classList.toggle('on', on);
+      if (on) a.setAttribute('aria-current', 'page');
+      else a.removeAttribute('aria-current');
+    });
+    if (push !== false && location.hash !== '#' + name) history.replaceState(null, '', '#' + name);
+    main.scrollTop = 0;
+    document.getElementById('sidebar').classList.remove('open');
+  }
+  // Nav clicks route instantly; the hash change would do it a tick later anyway.
+  links.forEach(a => a.addEventListener('click', () => show(a.dataset.pane)));
+  window.addEventListener('hashchange', () => show(location.hash.slice(1) || 'overview', false));
+  show(location.hash.slice(1) || 'overview', false);
 }
-// Nav clicks route instantly; the hash change would do it a tick later anyway.
-links.forEach(a => a.addEventListener('click', () => show(a.dataset.pane)));
-window.addEventListener('hashchange', () => show(location.hash.slice(1) || 'overview', false));
-show(location.hash.slice(1) || 'overview', false);
 // Theme toggle, persisted.
 const t = document.getElementById('themeBtn');
 function paintThemeBtn() {
+  if (!t) return;
   const dark = document.documentElement.dataset.theme === 'dark';
   t.textContent = dark ? '☾' : '☀';
   t.setAttribute('aria-label', dark ? 'Switch to light theme' : 'Switch to dark theme');
@@ -31,18 +36,20 @@ function paintThemeBtn() {
 const saved = localStorage.getItem('fm-theme');
 if (saved) document.documentElement.dataset.theme = saved;
 paintThemeBtn();
-t.onclick = () => {
+if (t) t.onclick = () => {
   const el = document.documentElement;
   el.dataset.theme = el.dataset.theme === 'dark' ? 'light' : 'dark';
   localStorage.setItem('fm-theme', el.dataset.theme);
   paintThemeBtn();
 };
-document.getElementById('menuBtn').onclick = e => {
+const menuBtn = document.getElementById('menuBtn');
+if (menuBtn) menuBtn.onclick = e => {
   const open = document.getElementById('sidebar').classList.toggle('open');
   e.currentTarget.setAttribute('aria-expanded', open ? 'true' : 'false');
 };
 // Skip link: focus main without touching the hash (unknown hashes fall back to Overview).
-document.querySelector('.skip').addEventListener('click', e => {
+const skipLink = document.querySelector('.skip');
+if (skipLink) skipLink.addEventListener('click', e => {
   e.preventDefault();
   main.focus();
 });
@@ -87,47 +94,13 @@ document.querySelectorAll('.picker').forEach(picker => {
   selectShot(picks[0], false);
   allPicks.push(...picks);
 });
-// Overview carousel: prev/next cycles the app-page shots (data reused from the
-// picker entries, so the two never drift apart).
-(function () {
-  const fig = document.getElementById('ov-shot');
-  if (!fig) return;
-  const img = fig.querySelector('img');
-  const cap = document.getElementById('ov-cap');
-  // Carousel order follows the app's own sidebar (nav_registry.NAV), not the
-  // Screenshots picker's listing: Overlays → Settings → Codex → Codex · Collection →
-  // DPS Analysis → Player Inspect → Gear → Craft → Server Ping.
-  const OV_ORDER = ['pick-page-overlays','pick-page-settings-rift','pick-page-codex',
-                    'pick-page-codex-collection','pick-page-combat','pick-page-party',
-                    'pick-page-gear','pick-page-craft','pick-page-server'];
-  const byId = Object.fromEntries(allPicks.filter(p => p.id && p.id.startsWith('pick-page-'))
-                                .map(p => [p.id, p]));
-  const pagePicks = OV_ORDER.map(id => byId[id]).filter(Boolean);
-  let i = 0;
-  function render() {
-    const p = pagePicks[i];
-    img.src = p.getAttribute('href');
-    img.alt = p.dataset.alt;
-    img.width = p.dataset.w;
-    img.height = p.dataset.h;
-    img.setAttribute('aria-labelledby', p.id);
-    // caption derives from the pick's own visible text — no data-* duplication
-    const label = p.querySelector('span').textContent.trim();
-    const sp = label.indexOf(' ');
-    const icon = sp < 0 ? '' : label.slice(0, sp);
-    const title = sp < 0 ? label : label.slice(sp + 1);
-    cap.innerHTML = (icon ? icon + ' ' : '') + '<b>' + title + '</b> ' + p.querySelector('small').textContent;
-  }
-  function step(d) { i = (i + d + pagePicks.length) % pagePicks.length; render(); }
-  document.getElementById('ov-prev').onclick = () => step(-1);
-  document.getElementById('ov-next').onclick = () => step(1);
-})();
 // Release tiles and the combined Releases pane share one fetch per window.
 (function () {
-  const KEY = 'fm-rel7';
+  const KEY = 'fm-rel8';
   const isVer = t => /^v?\d+\.\d+/i.test(t || '');
   const put = (id, value, url) => {
     const el = document.getElementById(id);
+    if (!el) return;
     if (value) el.textContent = value;
     if (url) el.closest('a').href = url;
   };
@@ -189,7 +162,7 @@ document.querySelectorAll('.picker').forEach(picker => {
     box.append(section);
   }
   const apply = data => {
-    put('verLatest', data.latest, data.latestUrl); put('verPre', data.pre, data.preUrl);
+    put('verLatest', data.latest, data.latestUrl);
     render(data.releases);
   };
   try { const cached = JSON.parse(sessionStorage.getItem(KEY)); if (cached) { apply(cached); return; } } catch (e) {}
@@ -197,16 +170,47 @@ document.querySelectorAll('.picker').forEach(picker => {
     .then(r => r.ok ? r.json() : Promise.reject(r.status))
     .then(list => {
       const stable = list.find(r => !r.prerelease && isVer(r.tag_name));
-      const pre = list.find(r => /pre-release/i.test(r.tag_name) || r.prerelease);
       const data = {
         latest: (list.find(r => !r.prerelease && isVer(r.tag_name)) || {}).tag_name,
         latestUrl: stable && stable.html_url,
-        pre: pre && (isVer(pre.name) ? pre.name.match(/v?\d+(?:\.\d+)+/i)[0].replace(/^(v?0\.3)\.72$/i, '$1.7.2') : (list.find(r => r.prerelease && isVer(r.tag_name)) || {}).tag_name),
-        preUrl: pre && pre.html_url,
         releases: list.slice(0, 10)
       };
       apply(data);
       try { sessionStorage.setItem(KEY, JSON.stringify(data)); } catch (e) {}
     })
     .catch(() => {}); // release links and notes remain available on GitHub
+})();
+
+// Lightbox: click any screenshot to open it large. Esc, the close button or a click outside closes it.
+(function () {
+  const box = document.createElement('dialog');
+  box.className = 'lightbox';
+  const card = document.createElement('div');
+  card.className = 'lb-card';
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'lb-close';
+  close.setAttribute('aria-label', 'Close');
+  close.textContent = '✕';
+  const big = document.createElement('img');
+  const cap = document.createElement('p');
+  cap.className = 'lb-cap';
+  const hint = document.createElement('p');
+  hint.className = 'lb-hint';
+  hint.textContent = 'Click outside the picture or press Esc to close';
+  card.append(close, big, cap, hint);
+  box.append(card);
+  document.body.append(box);
+  close.addEventListener('click', () => box.close());
+  document.addEventListener('click', e => {
+    const img = e.target.closest('.shot img');
+    if (!img || img.closest('dialog') || img.closest('#ov-shot')) return;
+    big.src = img.currentSrc || img.src;
+    big.alt = img.alt || '';
+    const first = img.closest('figure') && img.closest('figure').querySelector('.shotdesc p');
+    cap.textContent = first ? first.textContent : (img.alt || '');
+    cap.hidden = !cap.textContent;
+    box.showModal();
+  });
+  box.addEventListener('click', e => { if (e.target === box) box.close(); });
 })();

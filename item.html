@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Farever Item Lookup — Weapons, Armor &amp; Loot | FareverMod</title>
-<meta name="description" content="Look up Farever weapons, armor, gear and loot sources in FareverMod, using item and acquisition data from the game.">
+<title>Farever Item Lookup — Weapons, Armor &amp; Loot Sources | FareverMod</title>
+<meta name="description" content="Look up Farever weapons, armor, gear and loot sources in FareverMod, a free Farever mod and addon companion, using item and acquisition data from the game.">
+<meta name="keywords" content="Farever item lookup, Farever weapons, Farever armor, Farever loot, Farever gear, Farever addon, Farever mod, Farever companion, FareverMod">
 <link rel="canonical" href="https://kohan-mucan.github.io/FareverMod/item.html">
 <link rel="icon" type="image/png" sizes="96x96" href="favicon.png">
 <link rel="stylesheet" href="styles.css">
@@ -15,9 +16,9 @@
   <aside>
     <div class="brand-row"><div class="brand"><a href="index.html" style="color:inherit;text-decoration:none">Farever<span>Mod</span></a><small>companion for Farever</small></div></div>
     <nav class="side" aria-label="FareverMod guides">
-      <a href="gear.html">Gear</a>
-      <a href="codex.html">Codex</a>
-      <a href="dps.html">DPS</a>
+      <a href="index.html#gear">Gear</a>
+      <a href="index.html#codex">Codex</a>
+      <a href="index.html#dps">DPS</a>
       <a class="on" aria-current="page" href="item.html">Item lookup</a>
       <div class="group">FAREVERMOD</div>
       <a href="index.html">Home</a>
@@ -29,12 +30,23 @@
       <h1>Farever <em>Item Lookup</em></h1>
       <p class="sub">Find Farever weapons, armor, gear and loot sources with FareverMod.</p>
       <h2>Item sources from Farever’s game data</h2>
-      <p>FareverMod’s item and gear views connect in-game entries with their acquisition sources. Browse gear and items, inspect farm rows, and use the planning tools for upgrades, enchantments and other build materials.</p>
+      <p>FareverMod’s item and gear views connect in-game entries with their acquisition sources. Browse gear and items, inspect farm rows, and use the planning tools for upgrades, enchantments and other build materials. The Weapons, Jewelry and Armor tables include a rarity filter and ArPen / MaPen columns.</p>
       <p>Item, mob and acquisition information shown in the companion comes from Farever’s own files and loot tables. The app describes where items can be acquired; actual drops remain server-authoritative.</p>
       <div class="note">FareverMod is a Windows companion app. This page describes its lookup features; it is not an interactive web database.</div>
-      <p><a href="index.html#features">Read about FareverMod’s features</a> · <a href="https://github.com/Kohan-Mucan/FareverMod/releases">Download FareverMod</a></p>
+      <p><a href="index.html#features">Read about FareverMod’s features</a></p>
+      <h2>Screenshots</h2>
+      <div class="picker">
+        <div class="picklist" role="tablist" aria-label="Item lookup screenshots">
+          <a class="pick" id="pick-item-list" role="tab" aria-selected="true" tabindex="0" href="shots/page-items.webp" data-alt="Items tab on the Gear page: search box, category chips All (496), Accessory, Consumable, Crafting, Misc and Merchants, a grid of item cards, and a drops panel on the right" data-w="1600" data-h="1000" data-desc="<p>The Items tab on the Gear page: search by name, type, stat or skill, filter by category, and pick an item to see its drops and max-level gear scaling.</p>"><span>🎒 Items</span><small>Item grid, drops panel</small></a>
+        </div>
+        <figure class="shot viewer" id="item-view" role="tabpanel" aria-live="polite" hidden>
+          <div class="shotdesc"></div>
+          <img class="shotview" loading="lazy" src="shots/page-items.webp" alt="Items tab on the Gear page: search box, category chips All (496), Accessory, Consumable, Crafting, Misc and Merchants, a grid of item cards, and a drops panel on the right" width="1600" height="1000" aria-labelledby="pick-item-list">
+        </figure>
+      </div>
     </section>
   </main>
 </div>
+<script src="app.js?v=14"></script>
 </body>
 </html>
